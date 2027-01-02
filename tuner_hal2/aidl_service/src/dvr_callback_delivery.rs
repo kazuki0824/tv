@@ -119,8 +119,11 @@ impl WorkerRuntimeSupervisorReapingEntry<DvrStatusNotifierKey, DvrStatusNotifier
         Self::from_supervisor_transfer(key, active, DvrStatusNotifierTransferReason::Reset)
     }
 
-    fn supervisor_is_finished(&self) -> Result<bool, WorkerRuntimeOwnerFailure> {
-        self.notifier.worker.is_finished()
+    fn supervisor_is_finished(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<bool, WorkerRuntimeOwnerFailure> {
+        self.notifier.worker.is_finished_by(deadline)
     }
 
     fn supervisor_set_restart_requested(&mut self, requested: bool) {

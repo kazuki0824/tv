@@ -73,7 +73,14 @@ where
     }
 
     pub(crate) fn collect_if_finished(&mut self) -> ThreadResultPoll<T> {
-        match self.owner.collect_if_finished() {
+        self.collect_if_finished_by(None)
+    }
+
+    pub(crate) fn collect_if_finished_by(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> ThreadResultPoll<T> {
+        match self.owner.collect_if_finished_by(deadline) {
             WorkerRuntimePoll::Running => ThreadResultPoll::Running,
             WorkerRuntimePoll::PendingFailure(error) => {
                 ThreadResultPoll::PendingFailure(error.into_hal(self.name))
@@ -87,8 +94,9 @@ where
 
     pub(crate) fn collect_terminal_if_finished(
         &mut self,
+        deadline: Option<Instant>,
     ) -> Result<Option<WorkerTerminalResult<T>>, HalError> {
-        match self.owner.collect_if_finished() {
+        match self.owner.collect_if_finished_by(deadline) {
             WorkerRuntimePoll::Running => Ok(None),
             WorkerRuntimePoll::PendingFailure(error) => Err(error.into_hal(self.name)),
             WorkerRuntimePoll::Completed(Ok(result)) => {
@@ -166,7 +174,7 @@ mod tests {
         let mut owner = ThreadResultOwner::start("collected", || Ok(7u32)).unwrap();
         assert!(owner.wait_until_finished(None).unwrap());
         assert_eq!(
-            owner.collect_terminal_if_finished(),
+            owner.collect_terminal_if_finished(None),
             Ok(Some(WorkerTerminalResult::Normal(7)))
         );
         assert_eq!(

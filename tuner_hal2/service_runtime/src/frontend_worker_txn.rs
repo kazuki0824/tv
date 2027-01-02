@@ -204,8 +204,11 @@ impl FrontendWorkerReaperTicketGroup {
         }
     }
 
-    fn try_complete(self) -> Result<Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>, Self> {
-        self.poll_with(FrontendWorkerStopTicket::try_complete)
+    fn try_complete_by(
+        self,
+        deadline: Instant,
+    ) -> Result<Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>, Self> {
+        self.poll_with(|ticket| ticket.try_complete_by(Some(deadline)))
     }
 
     fn try_complete_immediate(
@@ -282,7 +285,7 @@ impl FrontendWorkerReaperTicketGroup {
 
     fn wait_until_deadline(mut self, deadline: Instant) -> FrontendWorkerStopWaitOutcome {
         loop {
-            self = match self.try_complete() {
+            self = match self.try_complete_by(deadline) {
                 Ok(outcomes) => return FrontendWorkerStopWaitOutcome::Completed(outcomes),
                 Err(tickets) => tickets,
             };
@@ -296,7 +299,7 @@ impl FrontendWorkerReaperTicketGroup {
                     }
                 }
                 Ok(None) => {
-                    return match self.try_complete() {
+                    return match self.try_complete_by(deadline) {
                         Ok(outcomes) => FrontendWorkerStopWaitOutcome::Completed(outcomes),
                         Err(tickets) => FrontendWorkerStopWaitOutcome::TimedOut(tickets),
                     };
@@ -557,7 +560,7 @@ impl FrontendWorkerReaperJob {
             }
         };
         let outcomes = loop {
-            match self.tickets.try_complete() {
+            match self.tickets.try_complete_by(terminal_deadline) {
                 Ok(outcomes) => break outcomes,
                 Err(tickets) => self.tickets = tickets,
             }
@@ -570,7 +573,7 @@ impl FrontendWorkerReaperJob {
                 Ok(None) => {
                     // 先頭ticketの期限待機中に後続ticketが終了する場合がある。
                     // 期限を確定する直前に全未完を非ブロッキング再観測する。
-                    match self.tickets.try_complete() {
+                    match self.tickets.try_complete_by(terminal_deadline) {
                         Ok(outcomes) => break outcomes,
                         Err(tickets) => self.tickets = tickets,
                     }
@@ -17578,6 +17581,122 @@ mod scan_contract_tests {
                     .state,
                 FrontendRuntimeState::Failed
             );
+        }
+    }
+
+    #[test]
+    fn reaper_reports_deadline_before_accepting_late_physical_termination() {
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for fail in [false, true] {
+                for late in [false, true] {
+                    let frontend_id = FrontendRuntimeId(1_000_020);
+                    let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
+                    let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                    let generation = {
+                        let mut service = runtime.lock().unwrap();
+                        assert_eq!(
+                            service.boot_from_probe_results([dvb_isdbt_probe_for_test(
+                                frontend_id,
+                                0x2000_0020,
+                                &dvb_adapter,
+                            )]),
+                            ServiceBootOutcome::Ready
+                        );
+                        commit_terminal_acceptance_fixture(&mut service, frontend_id.0, kind)
+                    };
+                    let diagnostics = runtime
+                        .lock()
+                        .unwrap()
+                        .frontend_worker_cleanup_diagnostic_sink();
+                    let mut registry =
+                        frontend_worker_registry_with_diagnostics(diagnostics.clone());
+                    let (entered_tx, entered_rx) = mpsc::channel();
+                    let (release_tx, release_rx) = mpsc::channel();
+                    let (task_tx, task_rx) = mpsc::channel();
+                    start_registry_worker_fixture(
+                        &mut registry,
+                        frontend_id,
+                        kind,
+                        generation,
+                        move |_| {
+                            task_tx.send(native_worker_task_path()).unwrap();
+                            TEARDOWN.with(|slot| {
+                                *slot.borrow_mut() = Some(Teardown(entered_tx, release_rx))
+                            });
+                            if fail {
+                                Err(HalError::Unsupported("期限回収試験の終了失敗"))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                    .unwrap();
+                    let task = task_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let ticket = registry.request_stop_for_join(
+                        frontend_id,
+                        kind,
+                        FrontendWorkerCancelReason::StopRequested,
+                    );
+                    let mut tickets = FrontendWorkerReaperTicketGroup::new(vec![(kind, ticket)]);
+                    let transferred_at = Instant::now();
+                    let budget = Duration::from_millis(100);
+                    let deadline = transferred_at + budget;
+                    tickets.before_wait_hook = Some(Box::new(move || {
+                        if late {
+                            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                        }
+                        release_tx.send(()).unwrap();
+                        wait_for_native_worker_exit(&task);
+                        // 監督の再開だけは期限後にする。物理終了は独立のjoin監視側で確定する。
+                        std::thread::sleep(
+                            deadline.saturating_duration_since(Instant::now())
+                                + Duration::from_millis(30),
+                        );
+                    }));
+                    let (deadline_tx, deadline_rx) = mpsc::channel();
+                    let (completion_tx, completion_rx) = mpsc::channel();
+                    let job = FrontendWorkerReaperJob {
+                        caller: None,
+                        keys: vec![(frontend_id, kind)],
+                        tickets,
+                        accepted_completed: 0,
+                        acceptance_failure: None,
+                        transferred_at,
+                        deadline_action: Some(Box::new(move |_, group, _| {
+                            assert_eq!(group.pending.len(), 1);
+                            deadline_tx.send(()).unwrap();
+                        })),
+                        completion_action: Box::new(move |_, outcomes, acceptance| {
+                            completion_tx.send((outcomes, acceptance)).unwrap();
+                        }),
+                    };
+                    let pending = job.run(&Arc::downgrade(&runtime), budget, &diagnostics);
+                    if late {
+                        assert_eq!(deadline_rx.try_recv(), Ok(()));
+                        assert!(completion_rx.try_recv().is_err());
+                        let pending = pending.expect("同じ回収票を保持する");
+                        assert!(pending
+                            .run(&Arc::downgrade(&runtime), budget, &diagnostics)
+                            .is_none());
+                    } else {
+                        assert!(pending.is_none());
+                    }
+                    assert!(deadline_rx.try_recv().is_err());
+                    let (outcomes, acceptance) = completion_rx.try_recv().unwrap();
+                    assert!(acceptance.is_ok());
+                    assert_eq!(outcomes.len(), 1);
+                    assert_eq!(outcomes[0].0, kind);
+                    assert_eq!(
+                        matches!(
+                            &outcomes[0].1,
+                            FrontendWorkerStopOutcome::Completed { result: Err(_), .. }
+                        ),
+                        fail
+                    );
+                    assert_eq!(registry.has_cleanup_obligations(), fail);
+                }
+            }
         }
     }
 

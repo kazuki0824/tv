@@ -956,11 +956,12 @@ impl FrontendBackendSubmitTicket {
 
     pub(crate) fn try_complete_cleanup(
         &mut self,
+        deadline: Option<Instant>,
     ) -> Result<Option<Result<(), FrontendBackendSubmitFailure>>, HalError> {
         let Some(owner) = self.owner.as_mut() else {
             return Ok(None);
         };
-        let outcome = match owner.collect_if_finished() {
+        let outcome = match owner.collect_if_finished_by(deadline) {
             ThreadResultPoll::Running => return Ok(None),
             ThreadResultPoll::PendingFailure(error) => return Err(error),
             ThreadResultPoll::Completed(outcome) => outcome,
@@ -3785,6 +3786,80 @@ mod tests {
                 }
             }
         }
+        // ClaimとFailedの物理終了時刻が期限前後のどちらかを、待機側の再開時刻と区別する。
+        for failed in [false, true] {
+            for late in [false, true] {
+                let backend = FrontendBackendKind::LinuxDvb;
+                let control = FrontendControlFd::new(backend, FrontendDevicePath::new("/dev/null"));
+                let worker_control = control.clone();
+                let failure = FrontendBackendSubmitFailure {
+                    generation: 104,
+                    error: HalError::Unsupported("期限前後の投入失敗"),
+                    rollback_succeeded: true,
+                    step: Some(BackendTuneStep::ApplyChannel),
+                    rollback_failure: None,
+                };
+                let injected = failure.clone();
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let ticket = FrontendBackendSubmitTicket::start_with(104, move || {
+                    TEARDOWN
+                        .with(|slot| *slot.borrow_mut() = Some(Teardown(entered_tx, release_rx)));
+                    if failed {
+                        Err(injected)
+                    } else {
+                        Ok(FrontendBackendSession::open_session_for_test(
+                            backend,
+                            &worker_control,
+                            File::open("/dev/null").unwrap(),
+                        )
+                        .unwrap())
+                    }
+                })
+                .unwrap();
+                let deadline = Instant::now() + Duration::from_millis(100);
+                let outcome = ticket.wait_until_with(
+                    deadline,
+                    |ticket, deadline| {
+                        let deadline = deadline.unwrap();
+                        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        if late {
+                            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                        }
+                        release_tx.send(()).unwrap();
+                        assert!(ticket
+                            .wait_until_cleanup(Some(Instant::now() + Duration::from_secs(2)))
+                            .unwrap());
+                        thread::sleep(
+                            deadline.saturating_duration_since(Instant::now())
+                                + Duration::from_millis(5),
+                        );
+                        ticket.wait_until_cleanup(Some(deadline))
+                    },
+                    |error| panic!("回収監視失敗: {error:?}"),
+                );
+                match outcome {
+                    FrontendBackendSubmitWait::TimedOut(mut ticket) if late => {
+                        let cleanup =
+                            ticket.complete_cleanup(|error| panic!("回収監視失敗: {error:?}"));
+                        if failed {
+                            assert_eq!(cleanup, Err(failure));
+                        } else {
+                            assert!(cleanup.is_ok());
+                        }
+                    }
+                    FrontendBackendSubmitWait::Completed(result) if !late => {
+                        if failed {
+                            assert_eq!(result.unwrap_err(), failure);
+                        } else {
+                            result.unwrap().close().unwrap();
+                        }
+                    }
+                    other => panic!("物理終了時刻による判定が不正です: {other:?}"),
+                }
+                assert!(!control.has_active_worker().unwrap());
+            }
+        }
     }
 
     #[test]
@@ -3830,7 +3905,7 @@ mod tests {
             let result = if poll {
                 let deadline = Instant::now() + Duration::from_secs(1);
                 loop {
-                    if let Some(result) = ticket.try_complete_cleanup().unwrap() {
+                    if let Some(result) = ticket.try_complete_cleanup(None).unwrap() {
                         break result;
                     }
                     assert!(

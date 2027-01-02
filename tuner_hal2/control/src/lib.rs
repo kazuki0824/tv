@@ -278,11 +278,17 @@ impl<T> WorkerCleanupAuthority<T> {
 }
 
 // 本体結果の通知とnative joinの完了は別の事実。TLS破棄中もJoiningを維持する。
+#[derive(Clone, Copy)]
+struct WorkerJoinCompletion {
+    result: Result<(), WorkerRuntimeOwnerFailure>,
+    finished_at: std::time::Instant,
+}
+
 enum WorkerJoinState {
     Starting,
     Ready(std::thread::JoinHandle<()>),
     Joining,
-    Joined(Result<(), WorkerRuntimeOwnerFailure>),
+    Joined(WorkerJoinCompletion),
 }
 
 type WorkerJoinCallback = Box<
@@ -306,10 +312,15 @@ fn native_join(handle: std::thread::JoinHandle<()>) -> Result<(), WorkerRuntimeO
 }
 
 fn publish_native_join(join: &SharedWorkerJoin, result: Result<(), WorkerRuntimeOwnerFailure>) {
+    // joinの実終了観測時刻を、状態ロックの取得待ちより先に確定する。
+    let finished_at = std::time::Instant::now();
     let (state, wake) = &**join;
     let callback = match state.lock() {
         Ok(mut state) => {
-            state.state = WorkerJoinState::Joined(result);
+            state.state = WorkerJoinState::Joined(WorkerJoinCompletion {
+                result,
+                finished_at,
+            });
             state
                 .deferred
                 .take()
@@ -529,7 +540,7 @@ impl<T, E> WorkerHandle<T, E> {
 
     fn poll_joined_after_body_completion(
         &self,
-    ) -> Result<Option<Result<(), WorkerRuntimeOwnerFailure>>, WorkerRuntimeOwnerFailure> {
+    ) -> Result<Option<WorkerJoinCompletion>, WorkerRuntimeOwnerFailure> {
         let mut state = self
             .join
             .0
@@ -543,12 +554,19 @@ impl<T, E> WorkerHandle<T, E> {
             return Err(error);
         }
         match state.state {
-            WorkerJoinState::Joined(result) => Ok(Some(result)),
+            WorkerJoinState::Joined(completion) => Ok(Some(completion)),
             _ => Ok(None),
         }
     }
 
     pub fn collect_if_finished(&mut self) -> WorkerRuntimePoll<T, E> {
+        self.collect_if_finished_by(None)
+    }
+
+    pub fn collect_if_finished_by(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> WorkerRuntimePoll<T, E> {
         if self.collected {
             return WorkerRuntimePoll::OwnerFailure(
                 WorkerRuntimeOwnerFailure::ResultAlreadyCollected,
@@ -573,8 +591,16 @@ impl<T, E> WorkerHandle<T, E> {
             ) => {
                 return WorkerRuntimePoll::PendingFailure(error);
             }
-            Ok(Some(Ok(()))) => {}
-            Ok(Some(Err(error))) | Err(error) => {
+            Ok(Some(completion))
+                if deadline.is_some_and(|deadline| completion.finished_at > deadline) =>
+            {
+                return WorkerRuntimePoll::Running
+            }
+            Ok(Some(WorkerJoinCompletion { result: Ok(()), .. })) => {}
+            Ok(Some(WorkerJoinCompletion {
+                result: Err(error), ..
+            }))
+            | Err(error) => {
                 self.collected = true;
                 return WorkerRuntimePoll::OwnerFailure(error);
             }
@@ -613,8 +639,8 @@ impl<T, E> WorkerHandle<T, E> {
                 continue;
             }
             match &state.state {
-                WorkerJoinState::Joined(result) => {
-                    let result = *result;
+                WorkerJoinState::Joined(completion) => {
+                    let result = completion.result;
                     drop(state);
                     result?;
                     return self.take_result();
@@ -693,10 +719,10 @@ impl<T, E> WorkerHandle<T, E> {
                 return;
             }
         };
-        if let WorkerJoinState::Joined(result) = state.state {
+        if let WorkerJoinState::Joined(completion) = state.state {
             let pending = state.pending_failure.take();
             drop(state);
-            callback(result, pending);
+            callback(completion.result, pending);
             return;
         }
         // join lock内で本体完了を観測する。本体はcompletion lockを解放してから
@@ -723,12 +749,18 @@ impl<T, E> WorkerHandle<T, E> {
         self.completion.0.lock().map(|value| *value).unwrap_or(true)
     }
 
-    pub fn is_thread_finished(&self) -> Result<bool, WorkerRuntimeOwnerFailure> {
+    pub fn is_thread_finished_by(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<bool, WorkerRuntimeOwnerFailure> {
         if !self.is_body_finished() {
             return Ok(false);
         }
-        self.poll_joined_after_body_completion()
-            .map(|result| result.is_some())
+        self.poll_joined_after_body_completion().map(|result| {
+            result.is_some_and(|completion| {
+                deadline.map_or(true, |deadline| completion.finished_at <= deadline)
+            })
+        })
     }
 
     pub fn request_stop(&self) {
@@ -786,8 +818,8 @@ impl<T, E> WorkerHandle<T, E> {
             return Err(error);
         }
         loop {
-            if let WorkerJoinState::Joined(_) = state.state {
-                return Ok(true);
+            if let WorkerJoinState::Joined(completion) = state.state {
+                return Ok(deadline.map_or(true, |deadline| completion.finished_at <= deadline));
             }
             match deadline {
                 Some(deadline) => {
@@ -1001,9 +1033,16 @@ impl<T> WorkerRuntime<T> {
     }
 
     pub fn is_finished(&self) -> Result<bool, WorkerRuntimeOwnerFailure> {
+        self.is_finished_by(None)
+    }
+
+    pub fn is_finished_by(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<bool, WorkerRuntimeOwnerFailure> {
         self.handle
             .as_ref()
-            .map(|handle| handle.is_thread_finished())
+            .map(|handle| handle.is_thread_finished_by(deadline))
             .unwrap_or(Ok(true))
     }
     pub fn request_stop(&self) {
@@ -2141,7 +2180,10 @@ pub trait WorkerRuntimeSupervisorReapingEntry<K, A>: Sized {
     fn from_terminal(key: K, active: A) -> Self;
     fn from_stop(key: K, active: A) -> Self;
     fn from_reset(key: K, active: A) -> Self;
-    fn supervisor_is_finished(&self) -> Result<bool, WorkerRuntimeOwnerFailure>;
+    fn supervisor_is_finished(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<bool, WorkerRuntimeOwnerFailure>;
     fn supervisor_set_restart_requested(&mut self, requested: bool);
     fn supervisor_deadline_reported(&self) -> bool;
     fn supervisor_mark_deadline_reported(&mut self);
@@ -2438,7 +2480,15 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
                 !reaping.supervisor_deadline_reported()
                     && reaping.supervisor_transferred_at().elapsed() >= self.deadline
             };
-            let poll = |(key, reaping): (&K, &R)| match reaping.supervisor_is_finished() {
+            let poll = |(key, reaping): (&K, &R)| match reaping.supervisor_is_finished(
+                if reaping.supervisor_deadline_reported() {
+                    None
+                } else {
+                    reaping
+                        .supervisor_transferred_at()
+                        .checked_add(self.deadline)
+                },
+            ) {
                 Ok(false) if !deadline_due(reaping) => None,
                 result => Some((*key, result)),
             };
@@ -2765,7 +2815,10 @@ mod tests {
 
         fn from_reset(_key: u32, _active: ()) -> Self {}
 
-        fn supervisor_is_finished(&self) -> Result<bool, super::WorkerRuntimeOwnerFailure> {
+        fn supervisor_is_finished(
+            &self,
+            _deadline: Option<std::time::Instant>,
+        ) -> Result<bool, super::WorkerRuntimeOwnerFailure> {
             Ok(true)
         }
 
@@ -2831,7 +2884,10 @@ mod tests {
             Self::default()
         }
 
-        fn supervisor_is_finished(&self) -> Result<bool, super::WorkerRuntimeOwnerFailure> {
+        fn supervisor_is_finished(
+            &self,
+            _deadline: Option<std::time::Instant>,
+        ) -> Result<bool, super::WorkerRuntimeOwnerFailure> {
             Ok(true)
         }
 
@@ -3072,7 +3128,7 @@ mod tests {
                             && !owner.wait_until_finished(deadline).unwrap()
                     };
                     pending_tx
-                        .send(pending && !owner.is_thread_finished().unwrap())
+                        .send(pending && !owner.is_thread_finished_by(None).unwrap())
                         .unwrap();
                     assert!(owner
                         .wait_until_finished(Some(Instant::now() + Duration::from_secs(2)))
@@ -3092,6 +3148,55 @@ mod tests {
                 release_tx.send(()).unwrap();
                 assert_eq!(pending, Ok(true));
                 collector.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn native_join_deadline_uses_completion_time_even_when_caller_resumes_late() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        for late in [false, true] {
+            for fail in [false, true] {
+                let (release_tx, release_rx) = mpsc::channel();
+                let mut owner =
+                    WorkerRuntime::spawn_handle("late-join-deadline".into(), move || {
+                        release_rx.recv().unwrap();
+                        if fail {
+                            Err(23u32)
+                        } else {
+                            Ok(7u32)
+                        }
+                    })
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_millis(100);
+                assert!(!owner.is_thread_finished_by(Some(deadline)).unwrap());
+                if late {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
+                release_tx.send(()).unwrap();
+                assert!(owner
+                    .wait_until_finished(Some(Instant::now() + Duration::from_secs(2)))
+                    .unwrap());
+                std::thread::sleep(
+                    deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+                );
+                assert_eq!(owner.wait_until_finished(Some(deadline)), Ok(!late));
+                assert_eq!(owner.is_thread_finished_by(Some(deadline)), Ok(!late));
+                let expected = if fail { Err(23u32) } else { Ok(7u32) };
+                if late {
+                    assert!(matches!(
+                        owner.collect_if_finished_by(Some(deadline)),
+                        WorkerRuntimePoll::Running
+                    ));
+                    assert!(
+                        matches!(owner.collect_if_finished(), WorkerRuntimePoll::Completed(result) if result == expected)
+                    );
+                } else {
+                    assert!(
+                        matches!(owner.collect_if_finished_by(Some(deadline)), WorkerRuntimePoll::Completed(result) if result == expected)
+                    );
+                }
             }
         }
     }
@@ -3148,8 +3253,11 @@ mod tests {
             fn from_reset(key: u32, active: Active) -> Self {
                 Self::from_terminal(key, active)
             }
-            fn supervisor_is_finished(&self) -> Result<bool, super::WorkerRuntimeOwnerFailure> {
-                self.active.0.is_finished()
+            fn supervisor_is_finished(
+                &self,
+                deadline: Option<Instant>,
+            ) -> Result<bool, super::WorkerRuntimeOwnerFailure> {
+                self.active.0.is_finished_by(deadline)
             }
             fn supervisor_set_restart_requested(&mut self, _: bool) {}
             fn supervisor_deadline_reported(&self) -> bool {
@@ -3241,6 +3349,66 @@ mod tests {
             "回収義務がない監督はpollしない"
         );
 
+        // 期限前後の実終了を、監督の次回実行が期限後でも区別する。
+        for late in [false, true] {
+            let supervisor =
+                WorkerRuntime::supervisor::<u32, Active, Reaping>(2, Duration::from_millis(100));
+            let (tls_tx, tls_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let worker = WorkerRuntime::spawn(
+                "supervised-delayed-tls".into(),
+                1,
+                1,
+                move |_| {
+                    TLS_BLOCKER
+                        .with(|slot| *slot.borrow_mut() = Some(TlsBlocker(tls_tx, release_rx)));
+                    Ok(())
+                },
+                || {},
+            )
+            .unwrap();
+            tls_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            supervisor.start_supervised(1, Active(worker)).unwrap();
+            assert!(supervisor.take_supervisor_action().unwrap().0.is_none());
+            let deadline = supervisor.lock_supervisor_state().unwrap().reaping[&1].transferred_at
+                + Duration::from_millis(100);
+            if late {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+            release_tx.send(()).unwrap();
+            let observed = Instant::now() + Duration::from_secs(2);
+            while !supervisor.lock_supervisor_state().unwrap().reaping[&1]
+                .active
+                .0
+                .is_finished()
+                .unwrap()
+            {
+                assert!(Instant::now() < observed);
+                std::thread::yield_now();
+            }
+            std::thread::sleep(
+                deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+            );
+            let (action, _) = supervisor.take_supervisor_action().unwrap();
+            let action = if late {
+                assert!(matches!(
+                    action,
+                    Some(WorkerRuntimeSupervisorAction::Deadline(1))
+                ));
+                supervisor.take_supervisor_action().unwrap().0
+            } else {
+                action
+            };
+            let Some(WorkerRuntimeSupervisorAction::Completed(job)) = action else {
+                panic!("期限通知後または期限内の物理回収結果が必要です");
+            };
+            assert_eq!(
+                job.active.0.join(|error| panic!("回収監視失敗: {error:?}")),
+                super::WorkerTerminalResult::Normal(())
+            );
+            assert!(supervisor.take_supervisor_action().unwrap().0.is_none());
+        }
+
         // 監督thread自身がTLS破棄中の場合、物理terminalを捏造せず新規投入を拒否。
         let supervisor = WorkerRuntime::supervisor::<u32, (), ()>(2, Duration::from_millis(20));
         let (started_tx, started_rx) = mpsc::channel();
@@ -3298,12 +3466,12 @@ mod tests {
             fn from_reset(_: u32, _: ()) -> Self {
                 panic!("試験は回収票を直接登録するためactiveリセット移管は発生しない")
             }
-            fn supervisor_is_finished(&self) -> Result<bool, Failure> {
+            fn supervisor_is_finished(&self, deadline: Option<Instant>) -> Result<bool, Failure> {
                 if let Some(error) = self.error {
                     return Err(error);
                 }
                 match self.worker.as_ref() {
-                    Some(worker) => worker.is_finished(),
+                    Some(worker) => worker.is_finished_by(deadline),
                     None => Ok(false),
                 }
             }
@@ -3740,8 +3908,8 @@ mod tests {
                         }
                     }
                     1 => {
-                        assert_eq!(owner.is_thread_finished(), Err(error));
-                        while !owner.is_thread_finished().unwrap() {
+                        assert_eq!(owner.is_thread_finished_by(None), Err(error));
+                        while !owner.is_thread_finished_by(None).unwrap() {
                             assert!(Instant::now() < deadline);
                             std::thread::yield_now();
                         }
@@ -5280,7 +5448,7 @@ mod tests {
         let result = std::thread::scope(|scope| {
             let guard = handle.join.0.lock().unwrap();
             let (tx, rx) = mpsc::channel();
-            let query = scope.spawn(move || tx.send(handle.is_thread_finished()).unwrap());
+            let query = scope.spawn(move || tx.send(handle.is_thread_finished_by(None)).unwrap());
             let result = rx.recv_timeout(Duration::from_millis(100));
             drop(guard);
             query.join().unwrap();

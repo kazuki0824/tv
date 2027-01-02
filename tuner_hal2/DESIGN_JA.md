@@ -276,6 +276,8 @@ Frontendの隔離回収は既存の`ObjectDropLeakQuarantinePlan`が発行した
 
 AIDL cleanup reaperの容量満杯時、`aidl_service/src/cleanup_reaper.rs::CleanupReaperQueue::supervise_unqueued_owner`は既存の世代付き`ObjectCloseTxn`に受付要求を記録し、`WorkerRuntime::spawn_observed`で起動した単一の受付監督workerへwakeを送る。監督は同じcleanup義務と関連ownerの実行状態を再照会する。受付待ち0件ではstop/wakeのみを待機し、未完義務ありでは既存の再照会周期でwaitする。WorkerRuntimeの終了結果は受付監督ownerの破棄時も既存の一回限りのjoin回収へ受理を移管する。物理回収の保留を完了・異常のどちらにも読み替えず、join異常と回収観測失敗は生存するruntimeの既存TunerServiceRuntime::mark_shared_service_criticalへ伝播し、ログだけで破棄しない。監督対象の未完義務・世代・回収権限は`ObjectCloseTxn`を参照するだけで再所有せず、予約容量回復後に既存reaperへ投入する。監督workerは`WorkerRuntimeReaperQueue::check_health`で共有回収器の失敗・予約lock汚染を確認し、対象キーの予約を照会して物理回収を既存reaper laneに委譲する。`service_context.rs::AidlServiceContext::defer_cleanup_to_monitor`は既存owner・隔離report待ちを同じ受付要求へ戻す。laneは局所隔離再評価の起点を同じ予約に記録する。受付要求は予約存在中も保持し、同世代の完了・Supervisor移管後に消去する。異常終端・状態不整合は既存`ServiceFailureState`へ伝播する。独立のreaperやdomain固有cleanup状態正本を追加しない。
 
+物理joinの終了観測時刻は既存の`WorkerJoinState::Joined`に結果とともに保持する。Frontendの期限付きstop票の収集・同期投入待機、DVR監督の回収照会は同一のjoin結果を参照し、期限判定に再照会の実行時刻を使わない。期限経過後の回収は同じ票から実結果を受理し、別の回収所有者を追加しない。
+
 ワーカー管理部の失敗から`HalError`への型付き変換は`control/src/lib.rs::WorkerRuntimeOwnerFailure::into_hal`に集約する。終端への接続は`into_terminal_result`でpanic／joinの分類を維持し、それ以外を同じ変換へ委ねる。device adapterはその終端種別を保持して渡し、診断分類は既存の`WorkerFailureClassifier`へ接続する。
 
 論理契約は`../TUNER_HAL_DESIGN_JA.md`の「0-S-1. 設計原則」、0-S-3Bの`WorkerRuntime`および`WorkerFailureClassifier`、「診断可観測性の固定」を正とする。型付き情報の伝達、ロック操作、回収ワーカーの接続手順は`CODE_CONVENTION.md`の§1・§2・§12・§13を参照する。

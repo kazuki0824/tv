@@ -274,8 +274,11 @@ impl FrontendWorkerDetachedJoin {
         }
     }
 
-    fn try_complete(&mut self) -> Result<Option<FrontendWorkerStopOutcome>, HalError> {
-        let Some((completion, exit)) = self.slot.completed_result()? else {
+    fn try_complete(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<FrontendWorkerStopOutcome>, HalError> {
+        let Some((completion, exit)) = self.slot.completed_result(deadline)? else {
             return Ok(None);
         };
         Ok(Some(FrontendWorkerStopOutcome::Completed {
@@ -333,8 +336,11 @@ impl FrontendBackendSubmitDetachedJoin {
         )
     }
 
-    fn try_complete(&mut self) -> Result<Option<FrontendWorkerStopOutcome>, HalError> {
-        Ok(self.ticket.try_complete_cleanup()?.map(|result| {
+    fn try_complete(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<FrontendWorkerStopOutcome>, HalError> {
+        Ok(self.ticket.try_complete_cleanup(deadline)?.map(|result| {
             FrontendWorkerStopOutcome::backend_submit_completion(
                 self.frontend_id,
                 self.kind,
@@ -408,6 +414,7 @@ impl FrontendWorkerCleanup {
 
     fn try_complete(
         &mut self,
+        deadline: Option<std::time::Instant>,
     ) -> Result<WorkerCleanupProgress<FrontendWorkerStopOutcome>, HalError> {
         let outcome = match self {
             Self::BackendSubmitPrepared { .. } => {
@@ -415,8 +422,8 @@ impl FrontendWorkerCleanup {
                     FrontendWorkerStopOutcome::NotRunning,
                 ));
             }
-            Self::Join(join) => join.try_complete()?,
-            Self::BackendSubmitJoin(join) => join.try_complete()?,
+            Self::Join(join) => join.try_complete(deadline)?,
+            Self::BackendSubmitJoin(join) => join.try_complete(deadline)?,
             Self::Failed(outcome) => Some(outcome.share_for_recovery()),
         };
         Ok(match outcome {
@@ -806,6 +813,10 @@ impl FrontendWorkerStopTicket {
     }
 
     pub fn try_complete(self) -> FrontendWorkerStopPoll {
+        self.try_complete_by(None)
+    }
+
+    pub fn try_complete_by(self, deadline: Option<std::time::Instant>) -> FrontendWorkerStopPoll {
         let diagnostic_writer = self.diagnostic_writer;
         match self.kind {
             FrontendWorkerStopTicketKind::Immediate(outcome) => {
@@ -819,7 +830,7 @@ impl FrontendWorkerStopTicket {
                 authority,
             } => {
                 let mut pending_error = None;
-                match authority.execute(|cleanup| match cleanup.try_complete() {
+                match authority.execute(|cleanup| match cleanup.try_complete(deadline) {
                     Ok(progress) => progress,
                     Err(error) => {
                         pending_error = Some(error);
@@ -1249,6 +1260,7 @@ impl FrontendWorkerSlot {
 
     fn completed_result(
         &mut self,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Option<(FrontendWorkerCompletion, WorkerExit)>, HalError> {
         #[cfg(test)]
         if let Some(completed) = self.pending_completed.take() {
@@ -1257,7 +1269,7 @@ impl FrontendWorkerSlot {
         let Some(owner) = self.thread_result.as_mut() else {
             return Ok(None);
         };
-        let Some(terminal) = owner.collect_terminal_if_finished()? else {
+        let Some(terminal) = owner.collect_terminal_if_finished(deadline)? else {
             return Ok(None);
         };
         self.thread_result = None;
@@ -1666,7 +1678,7 @@ impl FrontendWorkerRegistry {
         }
         let mut remove_finished_success = false;
         if let Some(slot) = self.slots.get_mut(&key) {
-            match slot.completed_result().expect("test worker poll") {
+            match slot.completed_result(None).expect("test worker poll") {
                 Some((
                     FrontendWorkerCompletion {
                         result: Ok(()),
@@ -1846,7 +1858,7 @@ impl FrontendWorkerRegistry {
     ) -> Option<FrontendWorkerStopOutcome> {
         let key = FrontendWorkerKey { frontend_id, kind };
         let slot = self.slots.get_mut(&key)?;
-        let (completion, exit) = slot.completed_result().expect("test worker poll")?;
+        let (completion, exit) = slot.completed_result(None).expect("test worker poll")?;
         let generation = slot.generation;
         let retained =
             completion.cleanup_result.is_err() || slot.quarantined_live_pump.get().is_some();
@@ -1889,8 +1901,8 @@ impl FrontendWorkerRegistry {
         let keys: Vec<_> = self
             .slots
             .iter_mut()
-            .filter_map(
-                |(key, slot)| match slot.completed_result().expect("test worker poll") {
+            .filter_map(|(key, slot)| {
+                match slot.completed_result(None).expect("test worker poll") {
                     Some((
                         FrontendWorkerCompletion {
                             result: Ok(()),
@@ -1904,8 +1916,8 @@ impl FrontendWorkerRegistry {
                         None
                     }
                     None => None,
-                },
-            )
+                }
+            })
             .collect();
         for key in keys {
             self.slots.remove(&key);
