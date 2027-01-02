@@ -1850,13 +1850,11 @@ mod tests {
             &mut RuntimeExecutor(&runtime),
             &mut NoDomainCleanup,
             &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
-                let handle = AidlObjectHandle::new(
-                    command.object_kind(),
-                    command.object_id(),
-                    command.generation(),
-                );
-                finish_dvr_status_notifier_cleanup(&context, handle, &command, None)
-                    .map_err(|error| ObjectCloseCleanupFailure::new(command.step(), error))
+                // 監督から取り出し済みの実join jobを試験側が保持している。
+                finish_dvr_status_notifier_cleanup_with(&runtime, &command, None, || {
+                    Ok(Some(DvrStatusNotifierStopDisposition::Complete))
+                })
+                .map_err(|error| ObjectCloseCleanupFailure::new(command.step(), error))
             }),
         );
         assert!(report.finish(&mut runtime.lock().unwrap()).unwrap());

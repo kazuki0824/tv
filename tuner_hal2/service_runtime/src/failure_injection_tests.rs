@@ -68,6 +68,35 @@ fn runtime_poison_latches_critical_state_and_keeps_diagnostics_readable() {
 }
 
 #[test]
+fn runtime_lock_revalidation_does_not_wait_beyond_close_deadline() {
+    use std::sync::{mpsc::channel, Mutex};
+    use std::time::{Duration, Instant};
+    let runtime = Mutex::new(TunerServiceRuntime::new());
+    // runtimeを期限より長く保持し、cleanup前の照合が待機せずに失敗を返すことを確認する。
+    std::thread::scope(|scope| {
+        let (held_tx, held_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let runtime = &runtime;
+        let holder = scope.spawn(move || {
+            let _guard = runtime.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_millis(500)).is_ok()
+        });
+        held_rx.recv().unwrap();
+        let result = TunerServiceRuntime::lock_shared_by(
+            runtime,
+            Instant::now() + Duration::from_millis(30),
+            "close前照合",
+            "cleanup",
+        );
+        let _ = release_tx.send(());
+        assert!(matches!(result, Err(HalError::CleanupFailed { .. })));
+        assert!(holder.join().unwrap());
+    });
+    assert!(TunerServiceRuntime::lock_shared(&runtime, "retry").is_ok());
+}
+
+#[test]
 fn critical_service_cannot_be_reopened_by_boot_reset() {
     let mut runtime = TunerServiceRuntime::new();
     runtime.mark_service_critical();
