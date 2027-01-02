@@ -4993,7 +4993,7 @@ mod tests {
                     .unwrap()
                     .iter()
                     .all(|observer| observer.active.strong_count() == 0));
-                if (released_at <= deadline) != !late {
+                if (released_at <= deadline) == late {
                     continue;
                 }
                 assert_eq!(result.is_ok(), !late);
