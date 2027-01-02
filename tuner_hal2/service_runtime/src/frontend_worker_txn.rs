@@ -5702,6 +5702,10 @@ fn lock_runtime_by<'a>(
     deadline: Instant,
     poison_context: &'static str,
 ) -> Result<MutexGuard<'a, TunerServiceRuntime>, HalError> {
+    // 期限内に解放済みの予約を最終照会で確認した後は、待たずに再検証できる。
+    if let Some(guard) = TunerServiceRuntime::try_lock_shared(runtime, poison_context)? {
+        return Ok(guard);
+    }
     let mut acquired = None;
     if !WorkerRuntime::wait_for_reaper_release(deadline, || {
         acquired = TunerServiceRuntime::try_lock_shared(runtime, poison_context)?;
@@ -9733,6 +9737,20 @@ mod scan_contract_tests {
         );
         // 同じ公開Frontend objectの正規stop入口が再び受付可能になる。
         stop().unwrap();
+    }
+
+    #[test]
+    fn frontend_revalidation_at_expired_deadline_allows_only_immediate_lock() {
+        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let held = runtime.lock().unwrap();
+        assert!(matches!(
+            lock_runtime_by(&runtime, deadline, "再検証期限試験"),
+            Err(HalError::CleanupFailed { .. })
+        ));
+        drop(held);
+        // 最終照会で期限内の完了を確認した後は、再検証のための待機は追加しない。
+        assert!(lock_runtime_by(&runtime, deadline, "再検証期限試験").is_ok());
     }
 
     #[test]
