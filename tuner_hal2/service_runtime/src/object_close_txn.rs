@@ -378,14 +378,11 @@ impl ObjectRuntimeCleanupCommand {
         self.fence
             .validate(runtime, CleanupStep::UnregisterRuntime)?;
         let kind = self.kind();
-        let public_runtime_entries: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry_requires_public_runtime_unregister(entry)
-                    && !runtime.object_table().runtime_unregister_completed(entry)
-            })
-            .collect();
+        let mut public_runtime_entries = self.entries;
+        public_runtime_entries.retain(|entry| {
+            entry_requires_public_runtime_unregister(entry)
+                && !runtime.object_table().runtime_unregister_completed(entry)
+        });
 
         // 通常close/Drop漏れで適用する検証は異なるが、未完の全件検証を先に行う契約は共通。
         let mut preflight_collector = FirstErrorCollector::new();
@@ -404,7 +401,7 @@ impl ObjectRuntimeCleanupCommand {
         })?;
 
         let mut cleanup_collector = FirstErrorCollector::new();
-        for entry in public_runtime_entries {
+        for entry in &public_runtime_entries {
             let result = match kind {
                 ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister => {
                     runtime.unregister_public_runtime_for_closed_aidl_entry(entry)
