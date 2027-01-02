@@ -3421,7 +3421,10 @@ mod tests {
                     _ => panic!("試験入力範囲外"),
                 }
             );
-            assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(1)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
         }
 
         // callback登録時点では本体未完。初回の自動起動失敗も公開の型付き通知先へ渡る。
@@ -3442,7 +3445,10 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             (Err(e11), None)
         );
-        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]
@@ -3482,7 +3488,10 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             (Ok(WorkerTerminalResult::Normal(7)), None)
         );
-        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]
