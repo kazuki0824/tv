@@ -789,42 +789,6 @@ mod tests {
             .expect("同じFrontendへの再接続は冪等に成功する");
     }
 
-    fn runtime_with_frontend_7() -> TunerServiceRuntime {
-        use maleicacid_tuner_hal2_service_runtime::{
-            FrontendCapabilitySnapshot, FrontendProbeOutcome, FrontendRuntimeId,
-            FrontendScalarCapability, IsdbtSegmentCapability, SatellitePowerTopology,
-            ServiceBootOutcome,
-        };
-        let mut runtime = TunerServiceRuntime::new();
-        assert_eq!(
-            runtime.boot_from_probe_results([FrontendProbeOutcome::Available {
-                id: FrontendRuntimeId(7),
-                backend: FrontendBackendKind::Px4CharDevice,
-                system: FrontendSystem::IsdbT,
-                path: "/dev/null".into(),
-                lnb_physical_key: None,
-                lnb_profile: None,
-                satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                capability: FrontendCapabilitySnapshot {
-                    scalar: FrontendScalarCapability {
-                        min_frequency_hz: 473_142_857,
-                        max_frequency_hz: 473_142_857,
-                        min_symbol_rate: 0,
-                        max_symbol_rate: 0,
-                        acquire_range_hz: 0,
-                    },
-                    exclusive_group_id: 0x1000_0007,
-                    isdbt_segment: Some(IsdbtSegmentCapability {
-                        is_segment_auto: true,
-                        is_full_segment: true,
-                    }),
-                },
-            }]),
-            ServiceBootOutcome::Ready
-        );
-        runtime
-    }
-
     #[test]
     fn binder_dump_exposes_nonzero_fmq_failure_totals_from_real_ts_delivery() {
         use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::{
@@ -840,7 +804,6 @@ mod tests {
         use maleicacid_tuner_hal2_device::FrontendLivePacketSink;
         use maleicacid_tuner_hal2_service_runtime::{
             FilterEventDeliverySnapshot, FilterEventDispatcher, FrontendDemuxPacketSink,
-            FrontendRuntimeId,
         };
         use std::sync::{Arc, Mutex};
 
