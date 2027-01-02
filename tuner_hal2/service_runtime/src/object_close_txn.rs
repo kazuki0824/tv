@@ -4532,7 +4532,7 @@ mod frontend_root_reopen_tests {
             let worker = {
                 let mut service = runtime.lock().unwrap();
                 service
-                    .configure_dvr_runtime_request(
+                    .transact_configure_dvr_runtime_request(
                         dvr_id,
                         DvrConfigureRequest {
                             kind: DvrConfigureKind::Playback,
