@@ -880,16 +880,6 @@ impl<'a> ObjectDomainCleanupExecutor for AidlObjectDomainCleanupExecutor<'a> {
     }
 }
 
-fn handle_from_artifact_cleanup_command(
-    command: &ObjectArtifactCleanupCommand,
-) -> AidlObjectHandle {
-    AidlObjectHandle::new(
-        command.object_kind(),
-        command.object_id(),
-        command.generation(),
-    )
-}
-
 impl<'a> ObjectArtifactCleanupExecutor for AidlObjectArtifactCleanupExecutor<'a> {
     fn execute_callback_cleanup(
         &mut self,
@@ -929,8 +919,7 @@ impl<'a> ObjectArtifactCleanupExecutor for AidlObjectArtifactCleanupExecutor<'a>
         command: ObjectArtifactCleanupCommand,
     ) -> Result<(), ObjectCloseCleanupFailure> {
         let step = command.step();
-        let handle = handle_from_artifact_cleanup_command(&command);
-        finish_dvr_status_notifier_cleanup(self.context, handle, &command, self.dvr_wait_deadline)
+        finish_dvr_status_notifier_cleanup(self.context, &command, self.dvr_wait_deadline)
             .map_err(|error| ObjectCloseCleanupFailure::new(step, error))
     }
 }

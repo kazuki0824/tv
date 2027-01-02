@@ -197,6 +197,12 @@ impl core::fmt::Debug for CleanupReaperQueue {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ADMISSION_HANDOFFS_FOR_TEST: std::cell::RefCell<Option<Vec<AidlObjectHandle>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl CleanupReaperQueue {
     pub(crate) fn from_snapshot(snapshot: CapabilitySnapshot) -> Self {
         Self {
@@ -349,6 +355,14 @@ impl CleanupReaperQueue {
         // 予約が残る間にlaneから引き渡された要求も、同じ義務へ保持する。
         service.request_cleanup_recovery(handle)?;
         let notified = self.wake_monitor();
+        #[cfg(test)]
+        if notified.is_ok() {
+            ADMISSION_HANDOFFS_FOR_TEST.with(|slot| {
+                if let Some(handoffs) = slot.borrow_mut().as_mut() {
+                    handoffs.push(handle);
+                }
+            });
+        }
         if notified.is_err() {
             // 起動後のworker異常終端はwakeのCLOSED bitで検出する。
             maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::mark_shared_service_critical(
@@ -777,6 +791,13 @@ fn run_cleanup_job(
             ) {
                 let owners = match context.related_cleanup_recovery_owners(target.handle) {
                     Ok(owners) => owners,
+                    Err(_)
+                        if context
+                            .cleanup_retry_disposition(target.handle)
+                            .is_ok_and(AidlObjectCleanupDisposition::recovery_settled) =>
+                    {
+                        continue;
+                    }
                     Err(error) => {
                         log::error!("関連cleanup ownerの列挙失敗: {error:?}");
                         mark_cleanup_reaper_critical(&context);
@@ -1747,6 +1768,173 @@ mod tests {
         );
     }
 
+    fn wait_for_cleanup_test(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "受付監督が進行しません");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn monitor_handoff_deduplicates_equal_handles_and_keeps_distinct_owners() {
+        use maleicacid_tuner_hal2_service_runtime::{
+            close_object_use_case, finish_object_close_use_case, TunerServiceRuntime,
+        };
+        use std::sync::Mutex;
+        let mut service = TunerServiceRuntime::new();
+        let mut handles = Vec::new();
+        let mut attempts = Vec::new();
+        for _ in 0..2 {
+            let object = service
+                .root_open_txn()
+                .open_root_object(RootOpenRequest::Demux)
+                .unwrap()
+                .0;
+            let handle = AidlObjectHandle::new(
+                AidlObjectKind::Demux,
+                object.object_id(),
+                object.generation(),
+            );
+            let attempt = close_object_use_case(
+                &mut service,
+                handle.object_id(),
+                handle.generation(),
+                handle.object_kind(),
+                AidlMethodCall::DemuxClose,
+            )
+            .unwrap()
+            .begin_cleanup_attempt(&mut service)
+            .unwrap();
+            handles.push(handle);
+            attempts.push(attempt);
+        }
+        let runtime = Arc::new(Mutex::new(service));
+        let context = AidlServiceContext::from_shared_runtime_for_test(Arc::clone(&runtime));
+        let (first, second) = (handles[0], handles[1]);
+        ADMISSION_HANDOFFS_FOR_TEST.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+        context.defer_cleanup_to_monitor(first, first);
+        assert_eq!(
+            ADMISSION_HANDOFFS_FOR_TEST.with(|slot| slot.borrow_mut().take().unwrap()),
+            vec![first]
+        );
+        ADMISSION_HANDOFFS_FOR_TEST.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+        context.defer_cleanup_to_monitor(first, second);
+        assert_eq!(
+            ADMISSION_HANDOFFS_FOR_TEST.with(|slot| slot.borrow_mut().take().unwrap()),
+            vec![first, second]
+        );
+        assert!(recovery_requested(&context, first));
+        assert!(recovery_requested(&context, second));
+        for attempt in attempts {
+            finish_object_close_use_case(
+                &mut runtime.lock().unwrap(),
+                simulated_cleanup_completion(attempt, Ok(())),
+            )
+            .unwrap();
+        }
+        // 正常完了が先行しても、古い同世代の引渡しは義務を復元しない。
+        context.defer_cleanup_to_monitor(first, second);
+        assert!(context.cleanup_recovery_requests().unwrap().is_empty());
+        assert!(
+            !runtime
+                .lock()
+                .unwrap()
+                .failure_state()
+                .snapshot()
+                .service_critical
+        );
+    }
+
+    #[test]
+    fn expired_lane_hands_unconfirmed_notifier_to_monitor_once() {
+        use crate::dvr_callback_delivery::tests::start_dvr_stop_fixture_for_test;
+        use maleicacid_tuner_hal2_domain_request::DvrOpenKind;
+        use maleicacid_tuner_hal2_service_runtime::{
+            close_object_use_case, TunerServiceRuntime, WorkerRuntime,
+        };
+        use std::sync::{mpsc, Mutex};
+
+        for kind in [DvrOpenKind::Playback, DvrOpenKind::Record] {
+            for parent in [false, true] {
+                let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                let mut snapshot = runtime.lock().unwrap().capability_snapshot();
+                snapshot.cleanup_reaper_capacity = 1;
+                snapshot.cleanup_terminal_deadline_ms = 20;
+                snapshot.cleanup_retry_schedule_ms = [0, 5, 10, 20];
+                let queue = Arc::new(CleanupReaperQueue::from_snapshot(snapshot));
+                let context = AidlServiceContext::from_shared_runtime_with_cleanup_reaper_for_test(
+                    Arc::clone(&runtime),
+                    Some(Arc::clone(&queue)),
+                );
+                let (target, _dvr, stopped, finish, held_start) =
+                    start_dvr_stop_fixture_for_test(&context, kind, parent, true);
+                let _plan = close_object_use_case(
+                    &mut runtime.lock().unwrap(),
+                    target.object_id(),
+                    target.generation(),
+                    target.object_kind(),
+                    close_method(target.object_kind()).unwrap(),
+                )
+                .unwrap();
+                let weak = Arc::downgrade(&context);
+                let policy = queue.policy;
+                let (handoff_tx, handoff_rx) = mpsc::channel();
+                let runner = Arc::new(move |job: CleanupJob, pending, worker| {
+                    ADMISSION_HANDOFFS_FOR_TEST.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+                    run_cleanup_job(weak.clone(), policy, job, pending, worker);
+                    let handoffs =
+                        ADMISSION_HANDOFFS_FOR_TEST.with(|slot| slot.borrow_mut().take().unwrap());
+                    handoff_tx.send(handoffs).unwrap();
+                });
+                let reaper =
+                    WorkerRuntime::start_reaper_queue(1, "隔離受付の重複防止", runner).unwrap();
+                queue.install(reaper.clone()).unwrap();
+                let job = CleanupJob {
+                    handle: target,
+                    registered_at: Instant::now() - Duration::from_secs(1),
+                    execution_started_at: None,
+                };
+                reaper
+                    .enqueue_reserved(job, [(CleanupJobKey::from_handle(target), job)])
+                    .unwrap();
+                // 実laneによる物理隔離と停止受付未確認の引渡しは同じ対象について一回だけ。
+                assert_eq!(
+                    handoff_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    vec![target]
+                );
+                assert!(recovery_requested(&context, target));
+                assert_eq!(
+                    context.cleanup_retry_disposition(target).unwrap(),
+                    AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation
+                );
+                wait_for_cleanup_test(|| !queue.has_pending(target).unwrap());
+                held_start.unwrap().release();
+                stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+                wait_for_cleanup_test(|| {
+                    context.cleanup_retry_disposition(target).unwrap()
+                        == AidlObjectCleanupDisposition::QuarantineSupervised
+                        && !recovery_requested(&context, target)
+                });
+                finish.send(()).unwrap();
+                wait_for_cleanup_test(|| {
+                    context.cleanup_retry_disposition(target).unwrap()
+                        == AidlObjectCleanupDisposition::Closed
+                });
+                assert!(!recovery_requested(&context, target));
+                assert!(
+                    !runtime
+                        .lock()
+                        .unwrap()
+                        .failure_state()
+                        .snapshot()
+                        .service_critical
+                );
+                assert_eq!(handoff_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+            }
+        }
+    }
+
     #[test]
     fn admission_monitor_confirms_unverified_dvr_stop_after_reservation_return() {
         use crate::dvr_callback_delivery::tests::prepare_unconfirmed_stop_for_test;
@@ -1838,14 +2026,7 @@ mod tests {
                     }
                     // 予約返却後は追加の受付要求・明示wake・停止照会なしで停止する。
                     stopped.recv_timeout(Duration::from_secs(2)).unwrap();
-                    let wait_until = |condition: &dyn Fn() -> bool| {
-                        let deadline = Instant::now() + Duration::from_secs(2);
-                        while !condition() {
-                            assert!(Instant::now() < deadline, "受付監督が進行しません");
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                    };
-                    wait_until(&|| {
+                    wait_for_cleanup_test(|| {
                         context.cleanup_retry_disposition(target).unwrap()
                             == AidlObjectCleanupDisposition::QuarantineSupervised
                             && !recovery_requested(&context, target)
@@ -1854,7 +2035,7 @@ mod tests {
                     assert_eq!(duplicate_job.try_recv(), Err(mpsc::TryRecvError::Empty));
                     // 実workerの終了票が来るまでClosedにはならない。
                     finish.send(()).unwrap();
-                    wait_until(&|| {
+                    wait_for_cleanup_test(|| {
                         context.cleanup_retry_disposition(target).unwrap()
                             == AidlObjectCleanupDisposition::Closed
                     });

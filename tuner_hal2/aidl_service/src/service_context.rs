@@ -482,7 +482,7 @@ impl AidlServiceContext {
         origin: AidlObjectHandle,
         target: AidlObjectHandle,
     ) {
-        for handle in [origin, target] {
+        for handle in std::iter::once(origin).chain((target != origin).then_some(target)) {
             if let Err(error) = self
                 .cleanup_reaper_queue
                 .supervise_unqueued_owner(Arc::downgrade(self), handle)

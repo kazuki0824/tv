@@ -148,6 +148,16 @@ impl WorkerRuntimeSupervisorReapingEntry<DvrStatusNotifierKey, DvrStatusNotifier
     }
 }
 
+impl maleicacid_tuner_hal2_service_runtime::WorkerRuntimeSupervisorReapingEvidence
+    for DvrStatusNotifierReaperJob
+{
+    type Evidence = maleicacid_tuner_hal2_service_runtime::DvrNotifierStopIdentity;
+
+    fn supervisor_reaping_evidence(&self) -> Self::Evidence {
+        self.notifier.worker.stop_identity()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DvrStatusNotifierTransferReason {
     Stop,
@@ -1203,10 +1213,14 @@ pub fn stop_dvr_status_notifier(
 
 pub(crate) fn finish_dvr_status_notifier_cleanup(
     context: &SharedAidlServiceContext,
-    handle: AidlObjectHandle,
     command: &ObjectArtifactCleanupCommand,
     wait_deadline: Option<Instant>,
 ) -> Result<(), HalError> {
+    let handle = AidlObjectHandle::new(
+        command.object_kind(),
+        command.object_id(),
+        command.generation(),
+    );
     finish_dvr_status_notifier_cleanup_with(&context.runtime(), command, wait_deadline, || {
         context
             .dvr_status_notifier_supervisor()
@@ -1360,14 +1374,16 @@ pub(crate) fn confirm_quarantined_dvr_notifiers(
             id,
             generation,
         );
-        let disposition = supervisor.signal_stop(handle, true)?;
+        let receipt = supervisor
+            .runtime
+            .try_request_supervised_stop_receipt(DvrStatusNotifierKey::new(handle))?;
         let mut runtime = TunerServiceRuntime::lock_shared(runtime, "DVR停止受付の確定")?;
         confirm_quarantined_dvr_notifier_stop(
             &mut runtime,
             root.object_id(),
             root.generation(),
             (id, generation),
-            disposition,
+            receipt,
         )?;
     }
     Ok(())
@@ -2178,13 +2194,14 @@ pub(crate) mod tests {
         }
     }
 
-    // 物理隔離報告までを実登録・実workerで準備し、受付監督試験へ渡す。
-    pub(crate) fn prepare_unconfirmed_stop_for_test(
+    // 実通知登録とworkerを準備し、物理隔離前の状態で試験へ渡す。
+    pub(crate) fn start_dvr_stop_fixture_for_test(
         context: &SharedAidlServiceContext,
         kind: DvrOpenKind,
         parent: bool,
         start_pending: bool,
     ) -> (
+        AidlObjectHandle,
         AidlObjectHandle,
         std::sync::mpsc::Receiver<()>,
         std::sync::mpsc::Sender<()>,
@@ -2260,6 +2277,23 @@ pub(crate) mod tests {
             );
             None
         };
+        (target, dvr, observed_stop, release, held_start)
+    }
+
+    pub(crate) fn prepare_unconfirmed_stop_for_test(
+        context: &SharedAidlServiceContext,
+        kind: DvrOpenKind,
+        parent: bool,
+        start_pending: bool,
+    ) -> (
+        AidlObjectHandle,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+        Option<HeldNotifierStart>,
+    ) {
+        let runtime = context.runtime();
+        let (target, _dvr, observed_stop, release, held_start) =
+            start_dvr_stop_fixture_for_test(context, kind, parent, start_pending);
         let maleicacid_tuner_hal2_service_runtime::ObjectDropLeakQuarantineStart::Prepared(plan) =
             quarantine_object_drop_leak_use_case(
                 &mut runtime.lock().unwrap(),
@@ -2455,11 +2489,20 @@ pub(crate) mod tests {
                             // 物理隔離は再実行せず、監督受付と正本の確定だけを行う。
                             confirm_quarantined_dvr_notifiers(&runtime, &supervisor, target)
                                 .unwrap();
-                            assert_eq!(
-                                disposition(),
-                                AidlObjectCleanupDisposition::QuarantineSupervised
-                            );
-                            assert!(targets().is_empty());
+                            if stop_case == 3 {
+                                // job取出し後の監督欠落は移管票ではない。現世代の実join票まで待つ。
+                                assert_eq!(
+                                    disposition(),
+                                    AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation
+                                );
+                                assert_eq!(targets(), vec![(dvr.object_id(), dvr.generation())]);
+                            } else {
+                                assert_eq!(
+                                    disposition(),
+                                    AidlObjectCleanupDisposition::QuarantineSupervised
+                                );
+                                assert!(targets().is_empty());
+                            }
                         }
                         receipt
                             .unwrap_or_else(join_receipt)

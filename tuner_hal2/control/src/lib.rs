@@ -2513,6 +2513,26 @@ pub trait WorkerRuntimeSupervisorReapingEntry<K, A>: Sized {
     fn supervisor_deadline_target(&self) -> Self::DeadlineTarget;
 }
 
+/// 回収中の実entryからだけ取得できる、ドメイン固有の読取り証跡。
+pub trait WorkerRuntimeSupervisorReapingEvidence {
+    type Evidence;
+    fn supervisor_reaping_evidence(&self) -> Self::Evidence;
+}
+
+/// 停止移管済みの実entryを監督が照会した結果。列挙値から生成できない。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_control_core::WorkerRuntimeSupervisorStopReceipt;
+/// let _ = WorkerRuntimeSupervisorStopReceipt(());
+/// ```
+#[must_use]
+pub struct WorkerRuntimeSupervisorStopReceipt<E>(E);
+
+impl<E> WorkerRuntimeSupervisorStopReceipt<E> {
+    pub fn into_evidence(self) -> E {
+        self.0
+    }
+}
+
 pub trait WorkerRuntimeSupervisorStartOperation<A> {
     fn start(self) -> Result<A, maleicacid_tuner_hal2_common::HalError>;
 }
@@ -2749,7 +2769,9 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
         A: WorkerRuntimeSupervisorActiveEntry,
         R: WorkerRuntimeSupervisorReapingEntry<K, A>,
     {
-        Ok(self.request_supervised_stop_locked(key, self.lock_supervisor_state()?))
+        Ok(self
+            .request_supervised_stop_locked(key, self.lock_supervisor_state()?, |_| ())
+            .0)
     }
 
     /// 回収待機の照会から、状態ロックを待たずに既存の停止遷移を行う。
@@ -2765,6 +2787,45 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
         A: WorkerRuntimeSupervisorActiveEntry,
         R: WorkerRuntimeSupervisorReapingEntry<K, A>,
     {
+        self.try_request_supervised_stop_observed(key, |_| ())
+            .map(|result| result.map(|(disposition, ())| disposition))
+    }
+
+    /// 停止移管と同じ監督状態ロック区間で、実回収中entryの証跡を取得する。
+    /// 開始中・ロック競合・既にentryが取り出された場合には移管証跡を発行しない。
+    pub fn try_request_supervised_stop_receipt(
+        &self,
+        key: K,
+    ) -> Result<
+        Option<WorkerRuntimeSupervisorStopReceipt<R::Evidence>>,
+        maleicacid_tuner_hal2_common::HalError,
+    >
+    where
+        K: Ord + Copy,
+        A: WorkerRuntimeSupervisorActiveEntry,
+        R: WorkerRuntimeSupervisorReapingEntry<K, A> + WorkerRuntimeSupervisorReapingEvidence,
+    {
+        self.try_request_supervised_stop_observed(key, |entry| {
+            entry.map(|entry| {
+                WorkerRuntimeSupervisorStopReceipt(entry.supervisor_reaping_evidence())
+            })
+        })
+        .map(|result| result.and_then(|(_, receipt)| receipt))
+    }
+
+    fn try_request_supervised_stop_observed<T>(
+        &self,
+        key: K,
+        observe: impl FnOnce(Option<&R>) -> T,
+    ) -> Result<
+        Option<(WorkerRuntimeSupervisorStopDisposition, T)>,
+        maleicacid_tuner_hal2_common::HalError,
+    >
+    where
+        K: Ord + Copy,
+        A: WorkerRuntimeSupervisorActiveEntry,
+        R: WorkerRuntimeSupervisorReapingEntry<K, A>,
+    {
         let Some(state) = self
             .state
             .try_lock()
@@ -2772,43 +2833,51 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
         else {
             return Ok(None);
         };
-        Ok(Some(self.request_supervised_stop_locked(key, state)))
+        Ok(Some(
+            self.request_supervised_stop_locked(key, state, observe),
+        ))
     }
 
-    fn request_supervised_stop_locked(
+    fn request_supervised_stop_locked<T>(
         &self,
         key: K,
         mut state: std::sync::MutexGuard<'_, WorkerRuntimeSupervisorMaps<K, A, R>>,
-    ) -> WorkerRuntimeSupervisorStopDisposition
+        observe: impl FnOnce(Option<&R>) -> T,
+    ) -> (WorkerRuntimeSupervisorStopDisposition, T)
     where
         K: Ord + Copy,
         A: WorkerRuntimeSupervisorActiveEntry,
         R: WorkerRuntimeSupervisorReapingEntry<K, A>,
     {
-        if let Some(starting) = state.starting.get_mut(&key) {
-            let changed = starting.cancel(WorkerRuntimeSupervisorStartCancellation::Stop);
-            drop(state);
-            if changed {
-                self.worker_context.wake.notify();
-            }
-            return WorkerRuntimeSupervisorStopDisposition::StartPending;
-        }
-        if let Some(reaping) = state.reaping.get_mut(&key) {
-            let changed = reaping.supervisor_set_restart_requested(false);
-            drop(state);
-            if changed {
-                self.worker_context.wake.notify();
-            }
-            return WorkerRuntimeSupervisorStopDisposition::ReapingPending;
-        }
-        let Some(active) = state.active.remove(&key) else {
-            return WorkerRuntimeSupervisorStopDisposition::Complete;
+        let (disposition, changed) = if let Some(starting) = state.starting.get_mut(&key) {
+            (
+                WorkerRuntimeSupervisorStopDisposition::StartPending,
+                starting.cancel(WorkerRuntimeSupervisorStartCancellation::Stop),
+            )
+        } else if let Some(reaping) = state.reaping.get_mut(&key) {
+            (
+                WorkerRuntimeSupervisorStopDisposition::ReapingPending,
+                reaping.supervisor_set_restart_requested(false),
+            )
+        } else if let Some(active) = state.active.remove(&key) {
+            active.supervisor_request_stop();
+            state.reaping.insert(key, R::from_stop(key, active));
+            (WorkerRuntimeSupervisorStopDisposition::ReapingPending, true)
+        } else {
+            (WorkerRuntimeSupervisorStopDisposition::Complete, false)
         };
-        active.supervisor_request_stop();
-        state.reaping.insert(key, R::from_stop(key, active));
+        let evidence = observe(
+            if disposition == WorkerRuntimeSupervisorStopDisposition::ReapingPending {
+                state.reaping.get(&key)
+            } else {
+                None
+            },
+        );
         drop(state);
-        self.worker_context.wake.notify();
-        WorkerRuntimeSupervisorStopDisposition::ReapingPending
+        if changed {
+            self.worker_context.wake.notify();
+        }
+        (disposition, evidence)
     }
 
     pub fn request_supervised_reset(&self) -> Result<(), maleicacid_tuner_hal2_common::HalError>

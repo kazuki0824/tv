@@ -3,8 +3,9 @@ pub use maleicacid_tuner_hal2_control_core::{
     WorkerRuntime, WorkerRuntimeOwnerFailure, WorkerRuntimeReaperGroupUpdate,
     WorkerRuntimeReaperPending, WorkerRuntimeReaperQueue, WorkerRuntimeReaperReservation,
     WorkerRuntimeSupervisor, WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry,
-    WorkerRuntimeSupervisorReapingEntry, WorkerRuntimeSupervisorStartDisposition,
-    WorkerRuntimeSupervisorStartOperation, WorkerRuntimeSupervisorStopDisposition,
+    WorkerRuntimeSupervisorReapingEntry, WorkerRuntimeSupervisorReapingEvidence,
+    WorkerRuntimeSupervisorStartDisposition, WorkerRuntimeSupervisorStartOperation,
+    WorkerRuntimeSupervisorStopDisposition, WorkerRuntimeSupervisorStopReceipt,
     WorkerRuntimeWakeHandle, WorkerTerminalResult,
 };
 

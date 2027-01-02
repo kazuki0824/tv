@@ -1512,12 +1512,30 @@ impl ObjectCloseTxn {
     }
 
     pub(crate) fn matches_dvr_notifier(&self, registration: &DvrNotifierStart) -> bool {
+        self.matches_dvr_notifier_identity(
+            registration.object_id,
+            &Arc::downgrade(&registration.identity),
+        )
+    }
+
+    fn matches_dvr_notifier_identity(
+        &self,
+        object_id: AidlObjectId,
+        expected: &std::sync::Weak<()>,
+    ) -> bool {
         self.dvr_notifier_registrations
-            .get(&registration.object_id)
+            .get(&object_id)
             .is_some_and(|entry| {
                 matches!(entry, DvrNotifierRegistration::Pending(identity)
-                if identity.ptr_eq(&Arc::downgrade(&registration.identity)))
+                if identity.ptr_eq(expected))
             })
+    }
+
+    pub(crate) fn matches_dvr_notifier_stop_identity(
+        &self,
+        evidence: &DvrNotifierStopIdentity,
+    ) -> bool {
+        self.matches_dvr_notifier_identity(evidence.key.0, &evidence.identity)
     }
 
     pub(crate) fn dvr_notifier_cleanup_release(
@@ -2344,7 +2362,7 @@ pub fn confirm_quarantined_dvr_notifier_stop(
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     notifier: (AidlObjectId, AidlObjectGeneration),
-    disposition: Option<crate::WorkerRuntimeSupervisorStopDisposition>,
+    receipt: Option<crate::WorkerRuntimeSupervisorStopReceipt<DvrNotifierStopIdentity>>,
 ) -> Result<(), HalError> {
     if !runtime
         .object_table()
@@ -2358,16 +2376,18 @@ pub fn confirm_quarantined_dvr_notifier_stop(
         .dvr_notifier_cleanup_release(notifier.0, notifier.1)?
     {
         crate::WorkerReaperRelease::Pending => {
-            if matches!(
-                disposition,
-                Some(
-                    crate::WorkerRuntimeSupervisorStopDisposition::Complete
-                        | crate::WorkerRuntimeSupervisorStopDisposition::ReapingPending
-                )
-            ) {
-                runtime
-                    .object_table_mut()
-                    .confirm_quarantine_notifier_stop(object_id, generation, notifier);
+            if let Some(receipt) = receipt {
+                let evidence = receipt.into_evidence();
+                // 別DVR・別runtimeの同一数値ID・古い登録の移管票は適用しない。
+                if evidence.key == notifier
+                    && runtime
+                        .object_table()
+                        .matches_dvr_notifier_stop_identity(&evidence)
+                {
+                    runtime
+                        .object_table_mut()
+                        .confirm_quarantine_notifier_stop(object_id, generation, notifier);
+                }
             }
             Ok(())
         }
@@ -2432,6 +2452,12 @@ impl DvrNotifierStart {
     }
 }
 
+/// 実通知workerに従属する読取り証跡。登録ownerを生存させる権限は持たない。
+pub struct DvrNotifierStopIdentity {
+    key: (AidlObjectId, AidlObjectGeneration),
+    identity: std::sync::Weak<()>,
+}
+
 /// 起動権限を消費して起動した実workerだけをSupervisorへ渡す。
 #[must_use]
 pub struct DvrNotifierWorker {
@@ -2453,6 +2479,13 @@ impl DvrNotifierWorker {
 
     pub fn request_stop(&self) {
         self.worker.request_stop();
+    }
+
+    pub fn stop_identity(&self) -> DvrNotifierStopIdentity {
+        DvrNotifierStopIdentity {
+            key: self.registration.key(),
+            identity: Arc::downgrade(&self.registration.identity),
+        }
     }
 
     pub fn join(
@@ -6927,6 +6960,285 @@ mod frontend_root_reopen_tests {
             &mut NoDropLeakArtifacts,
         );
         assert!(!report.finish(&mut runtime.lock().unwrap()).0.unwrap());
+    }
+
+    type StopEvidenceKey = (AidlObjectId, AidlObjectGeneration);
+
+    struct StopEvidenceWorker(DvrNotifierWorker);
+    impl crate::WorkerRuntimeSupervisorActiveEntry for StopEvidenceWorker {
+        fn supervisor_body_completion(&self) -> crate::WorkerBodyCompletionObservation {
+            self.0.observe_body_completion()
+        }
+        fn supervisor_request_stop(&self) {
+            self.0.request_stop();
+        }
+    }
+
+    struct StopEvidenceReaping {
+        key: StopEvidenceKey,
+        worker: StopEvidenceWorker,
+        transferred_at: Instant,
+        restart: bool,
+        deadline_reported: bool,
+    }
+    impl crate::WorkerRuntimeSupervisorReapingEntry<StopEvidenceKey, StopEvidenceWorker>
+        for StopEvidenceReaping
+    {
+        type DeadlineTarget = StopEvidenceKey;
+        fn from_terminal(key: StopEvidenceKey, worker: StopEvidenceWorker) -> Self {
+            Self {
+                key,
+                worker,
+                transferred_at: Instant::now(),
+                restart: false,
+                deadline_reported: false,
+            }
+        }
+        fn from_stop(key: StopEvidenceKey, worker: StopEvidenceWorker) -> Self {
+            Self::from_terminal(key, worker)
+        }
+        fn from_reset(key: StopEvidenceKey, worker: StopEvidenceWorker) -> Self {
+            Self::from_terminal(key, worker)
+        }
+        fn supervisor_is_finished(
+            &self,
+            deadline: Option<Instant>,
+        ) -> Result<bool, crate::WorkerRuntimeOwnerFailure> {
+            self.worker.0.is_finished_by(deadline)
+        }
+        fn supervisor_set_restart_requested(&mut self, requested: bool) -> bool {
+            std::mem::replace(&mut self.restart, requested) != requested
+        }
+        fn supervisor_deadline_reported(&self) -> bool {
+            self.deadline_reported
+        }
+        fn supervisor_mark_deadline_reported(&mut self) {
+            self.deadline_reported = true;
+        }
+        fn supervisor_transferred_at(&self) -> Instant {
+            self.transferred_at
+        }
+        fn supervisor_deadline_target(&self) -> StopEvidenceKey {
+            self.key
+        }
+    }
+    impl crate::WorkerRuntimeSupervisorReapingEvidence for StopEvidenceReaping {
+        type Evidence = DvrNotifierStopIdentity;
+        fn supervisor_reaping_evidence(&self) -> Self::Evidence {
+            self.worker.0.stop_identity()
+        }
+    }
+    impl crate::WorkerRuntimeSupervisorStartOperation<StopEvidenceWorker> for StopEvidenceWorker {
+        fn start(self) -> Result<Self, HalError> {
+            Ok(self)
+        }
+    }
+
+    #[test]
+    fn quarantine_stop_receipt_matches_live_registration_and_not_other_notifiers() {
+        use crate::{AidlObjectCleanupDisposition, WorkerRuntime, WorkerRuntimeSupervisorAction};
+        use maleicacid_tuner_hal2_domain_request::DvrOpenKind;
+        use std::{sync::Mutex, time::Duration};
+        type Supervisor = crate::WorkerRuntimeSupervisor<
+            StopEvidenceKey,
+            StopEvidenceWorker,
+            StopEvidenceReaping,
+        >;
+        type Receipt = crate::WorkerRuntimeSupervisorStopReceipt<DvrNotifierStopIdentity>;
+        static_assertions::assert_not_impl_any!(Receipt: Clone, Copy);
+        struct UnconfirmedArtifacts;
+        impl ObjectArtifactCleanupExecutor for UnconfirmedArtifacts {
+            fn execute_callback_cleanup(
+                &mut self,
+                _: ObjectArtifactCleanupCommand,
+            ) -> Result<(), ObjectCloseCleanupFailure> {
+                panic!("callbackのない試験");
+            }
+            fn execute_dvr_status_notifier_cleanup(
+                &mut self,
+                command: ObjectArtifactCleanupCommand,
+            ) -> Result<(), ObjectCloseCleanupFailure> {
+                Err(ObjectCloseCleanupFailure::new(
+                    command.step(),
+                    HalError::Busy {
+                        path: None,
+                        detail: maleicacid_tuner_hal2_common::HalErrorDetail::new("停止照会競合"),
+                    },
+                ))
+            }
+        }
+        let join_one = |supervisor: &Supervisor| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(WorkerRuntimeSupervisorAction::Completed(job)) =
+                    supervisor.take_supervisor_action().unwrap().0
+                {
+                    return (job.key, job.worker.0.join(|e| panic!("{e:?}")).1);
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        };
+        let fixture = |replace: Option<usize>| {
+            let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+            let demux = runtime
+                .lock()
+                .unwrap()
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::Demux)
+                .unwrap()
+                .0;
+            let supervisor: Supervisor = WorkerRuntime::supervisor(2, Duration::from_secs(10));
+            let start = |key: StopEvidenceKey| {
+                let worker = DvrNotifierStart::register(&mut runtime.lock().unwrap(), key.0, key.1)
+                    .unwrap()
+                    .spawn(
+                        "移管票の登録照合".into(),
+                        |ctx| {
+                            while !ctx.stop_requested() {
+                                ctx.wait_until(None);
+                            }
+                            Ok(())
+                        },
+                        || {},
+                    )
+                    .unwrap();
+                supervisor
+                    .start_supervised(key, StopEvidenceWorker(worker))
+                    .unwrap();
+            };
+            let keys = [DvrOpenKind::Playback, DvrOpenKind::Record].map(|kind| {
+                let dvr = crate::tests::open_committed_test_dvr(&runtime, &demux, kind);
+                let key = (dvr.object_id(), dvr.generation());
+                start(key);
+                key
+            });
+            let stale = replace.map(|index| {
+                let key = keys[index];
+                let receipt = supervisor
+                    .try_request_supervised_stop_receipt(key)
+                    .unwrap()
+                    .unwrap();
+                let (joined, completion) = join_one(&supervisor);
+                assert_eq!(joined, key);
+                completion.finish(&mut runtime.lock().unwrap()).unwrap();
+                start(key);
+                receipt
+            });
+            let root = (demux.object_id(), demux.generation());
+            let plan =
+                quarantine_object_drop_leak_use_case(&mut runtime.lock().unwrap(), root.0, root.1)
+                    .unwrap()
+                    .expect_prepared();
+            let report = plan.execute_terminalization_report_with_executor(
+                &mut DropLeakTestExecutor(Arc::clone(&runtime)),
+                &mut DropLeakTestExecutor(Arc::clone(&runtime)),
+                &mut UnconfirmedArtifacts,
+            );
+            assert!(report.finish(&mut runtime.lock().unwrap()).0.unwrap());
+            (runtime, root, keys, supervisor, stale)
+        };
+        for selected in [0, 1] {
+            let (runtime, root, keys, supervisor, stale) = fixture(Some(selected));
+            let (foreign, foreign_root, foreign_keys, foreign_supervisor, _) = fixture(None);
+            assert_eq!(root, foreign_root);
+            assert_eq!(keys, foreign_keys);
+            let first = keys[selected];
+            let second = keys[1 - selected];
+            let targets =
+                || quarantined_dvr_notifier_stop_targets(&runtime.lock().unwrap(), root.0, root.1);
+            assert_eq!(targets(), keys);
+            let apply = |key, receipt| {
+                confirm_quarantined_dvr_notifier_stop(
+                    &mut runtime.lock().unwrap(),
+                    root.0,
+                    root.1,
+                    key,
+                    receipt,
+                )
+                .unwrap()
+            };
+            // 同じowner・数値ID・世代でも、正常join後の再登録には旧移管票を適用しない。
+            apply(first, stale);
+            assert_eq!(targets(), keys);
+            // 対象を所有していない監督のComplete相当の応答から移管票は生成しない。
+            let empty_supervisor: Supervisor =
+                WorkerRuntime::supervisor(1, Duration::from_secs(10));
+            apply(
+                first,
+                empty_supervisor
+                    .try_request_supervised_stop_receipt(first)
+                    .unwrap(),
+            );
+            assert_eq!(targets(), keys);
+            // 実Aの移管票を同じ親のBに適用しても、Bを移管済みにしない。
+            apply(
+                second,
+                supervisor
+                    .try_request_supervised_stop_receipt(first)
+                    .unwrap(),
+            );
+            assert_eq!(targets(), keys);
+            // 別runtimeの同じ数値ID・世代・実移管票も現在の登録には適用しない。
+            apply(
+                second,
+                foreign_supervisor
+                    .try_request_supervised_stop_receipt(second)
+                    .unwrap(),
+            );
+            assert_eq!(targets(), keys);
+            apply(
+                first,
+                supervisor
+                    .try_request_supervised_stop_receipt(first)
+                    .unwrap(),
+            );
+            assert_eq!(targets(), vec![second]);
+            // jobの取出し後はComplete相当でも新たな証跡を発行しない。
+            let (joined, completion) = join_one(&supervisor);
+            assert_eq!(joined, first);
+            assert!(supervisor
+                .try_request_supervised_stop_receipt(first)
+                .unwrap()
+                .is_none());
+            completion.finish(&mut runtime.lock().unwrap()).unwrap();
+            assert_eq!(targets(), vec![second]);
+            let receipt: Option<Receipt> = supervisor
+                .try_request_supervised_stop_receipt(second)
+                .unwrap();
+            assert!(receipt.is_some());
+            // 現世代joinが先着した場合は古い移管票を消費しても状態を巻き戻さない。
+            let (joined, completion) = join_one(&supervisor);
+            assert_eq!(joined, second);
+            completion.finish(&mut runtime.lock().unwrap()).unwrap();
+            apply(second, receipt);
+            assert_eq!(
+                crate::aidl_object_cleanup_disposition(
+                    &runtime.lock().unwrap(),
+                    root.0,
+                    root.1,
+                    AidlObjectKind::Demux
+                )
+                .unwrap(),
+                AidlObjectCleanupDisposition::Closed
+            );
+            assert!(
+                !runtime
+                    .lock()
+                    .unwrap()
+                    .failure_state()
+                    .snapshot()
+                    .service_critical
+            );
+            // 別runtimeの回収も正規の実joinを受理して終了させる。
+            foreign_supervisor.request_supervised_stop(first).unwrap();
+            for _ in 0..2 {
+                join_one(&foreign_supervisor)
+                    .1
+                    .finish(&mut foreign.lock().unwrap())
+                    .unwrap();
+            }
+        }
     }
 
     struct DropLeakTestExecutor(Arc<std::sync::Mutex<TunerServiceRuntime>>);

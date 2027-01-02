@@ -1230,6 +1230,14 @@ impl RuntimeObjectTable {
             .dvr_notifier_cleanup_release(object_id)
     }
 
+    pub(crate) fn matches_dvr_notifier_stop_identity(
+        &self,
+        evidence: &crate::object_close_txn::DvrNotifierStopIdentity,
+    ) -> bool {
+        self.object_close_txn
+            .matches_dvr_notifier_stop_identity(evidence)
+    }
+
     pub(crate) fn record_dvr_notifier_join_failure(
         &mut self,
         registration: &DvrNotifierStart,
