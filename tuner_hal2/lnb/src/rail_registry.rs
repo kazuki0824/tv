@@ -294,12 +294,6 @@ pub struct LnbRailRegistry {
 }
 
 impl LnbRailRegistry {
-    pub fn clear(&mut self) {
-        self.endpoints.clear();
-        self.committed_voltages.clear();
-        self.fixed_power_leases.clear();
-    }
-
     pub fn runtime(&self, id: LnbRuntimeId) -> Option<&LnbRuntime> {
         self.endpoints.get(&id).map(|endpoint| &endpoint.runtime)
     }
@@ -1574,7 +1568,7 @@ mod tests {
         assert_eq!(rails.rail_committed_voltage(LNB_3), Some(LnbVoltage::None));
 
         let old = rails.prepare_state_apply(LNB_3, POWER_15V, true).unwrap();
-        rails.clear();
+        rails = LnbRailRegistry::default();
         assert!(rails.register_endpoint(LNB_3, shared.clone()));
         assert_eq!(rails.first_endpoint_on_key(&separate), None);
         let current = rails.prepare_state_apply(LNB_3, POWER_15V, true).unwrap();
@@ -3198,7 +3192,7 @@ mod tests {
             .finish_close(LNB_2, close, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_voltage(&rails, Some(LnbVoltage::None));
-        rails.clear();
+        rails = LnbRailRegistry::default();
         assert_eq!(rails.rail_committed_voltage(LNB_1), None);
     }
 
@@ -3333,7 +3327,7 @@ mod tests {
             .reserve_fixed_power_begin(FrontendRuntimeId(9))
             .unwrap();
         // 全初期化で旧leaseの寿命を終了させても既存の票は再利用できない。
-        rails.clear();
+        rails = LnbRailRegistry::default();
         assert!(rails.register_endpoint(LNB_2, key("other")));
         assert!(rails
             .retain_fixed_power_lease(FrontendRuntimeId(9), LNB_2)

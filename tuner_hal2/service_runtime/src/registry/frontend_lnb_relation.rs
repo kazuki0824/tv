@@ -14,10 +14,6 @@ pub(crate) struct FrontendLnbRelationTxn {
 }
 
 impl FrontendLnbRelationTxn {
-    pub(super) fn clear(&mut self) {
-        self.assignment_leases.clear();
-    }
-
     pub(super) fn selected_lnb(&self, frontend_id: FrontendRuntimeId) -> Option<LnbRuntimeId> {
         self.assignment_leases.get(&frontend_id).copied()
     }

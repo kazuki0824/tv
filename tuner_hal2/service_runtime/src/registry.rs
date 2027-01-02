@@ -312,14 +312,6 @@ pub struct LnbRegistry {
 }
 
 impl LnbRegistry {
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.frontend_lnb_relation.clear();
-        self.fixed_power_release.clear();
-        self.rails.clear();
-        self.physical_io.clear();
-    }
-
     #[cfg(test)]
     pub fn rail_reference_count(&self, id: LnbRuntimeId) -> Option<usize> {
         let fixed = self.rails.fixed_power_lease_count(id)?;
@@ -845,7 +837,7 @@ impl RuntimeRegistry {
         self.frontends.clear();
         self.frontend_runtimes.clear();
         self.frontend_demux_start_in_flight.clear();
-        self.lnb_registry.clear();
+        self.lnb_registry = LnbRegistry::default();
     }
 
     pub fn clear_transient_objects(&mut self) {
