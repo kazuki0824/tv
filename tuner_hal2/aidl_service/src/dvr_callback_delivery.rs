@@ -127,8 +127,8 @@ impl WorkerRuntimeSupervisorReapingEntry<DvrStatusNotifierKey, DvrStatusNotifier
         self.notifier.worker.is_finished_by(deadline)
     }
 
-    fn supervisor_set_restart_requested(&mut self, requested: bool) {
-        self.restart_requested = requested;
+    fn supervisor_set_restart_requested(&mut self, requested: bool) -> bool {
+        std::mem::replace(&mut self.restart_requested, requested) != requested
     }
 
     fn supervisor_deadline_reported(&self) -> bool {

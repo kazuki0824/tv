@@ -2431,6 +2431,16 @@ struct WorkerRuntimeSupervisorStarting {
     restart_requested: bool,
 }
 
+impl WorkerRuntimeSupervisorStarting {
+    // 停止・リセットの取消種別と再開始要求を同じ状態で更新し、変更時だけ起床させる。
+    fn cancel(&mut self, cancellation: WorkerRuntimeSupervisorStartCancellation) -> bool {
+        let changed = self.cancellation != Some(cancellation) || self.restart_requested;
+        self.cancellation = Some(cancellation);
+        self.restart_requested = false;
+        changed
+    }
+}
+
 impl<K: Ord, A, R> WorkerRuntimeSupervisorMaps<K, A, R> {
     fn total_len(&self) -> usize {
         self.active
@@ -2478,7 +2488,8 @@ pub trait WorkerRuntimeSupervisorReapingEntry<K, A>: Sized {
         &self,
         deadline: Option<std::time::Instant>,
     ) -> Result<bool, WorkerRuntimeOwnerFailure>;
-    fn supervisor_set_restart_requested(&mut self, requested: bool);
+    /// 再開始要求が実際に変更された場合だけtrueを返す。
+    fn supervisor_set_restart_requested(&mut self, requested: bool) -> bool;
     fn supervisor_deadline_reported(&self) -> bool;
     fn supervisor_mark_deadline_reported(&mut self);
     fn supervisor_transferred_at(&self) -> std::time::Instant;
@@ -2619,9 +2630,11 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
                 }
             }
             if let Some(reaping) = state.reaping.get_mut(&key) {
-                reaping.supervisor_set_restart_requested(true);
+                let changed = reaping.supervisor_set_restart_requested(true);
                 drop(state);
-                self.worker_context.wake.notify();
+                if changed {
+                    self.worker_context.wake.notify();
+                }
                 return Ok(WorkerRuntimeSupervisorStartDisposition::ReapingPending);
             }
             if let Some(starting) = state.starting.get_mut(&key) {
@@ -2756,16 +2769,19 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
         R: WorkerRuntimeSupervisorReapingEntry<K, A>,
     {
         if let Some(starting) = state.starting.get_mut(&key) {
-            starting.cancellation = Some(WorkerRuntimeSupervisorStartCancellation::Stop);
-            starting.restart_requested = false;
+            let changed = starting.cancel(WorkerRuntimeSupervisorStartCancellation::Stop);
             drop(state);
-            self.worker_context.wake.notify();
+            if changed {
+                self.worker_context.wake.notify();
+            }
             return WorkerRuntimeSupervisorStopDisposition::StartPending;
         }
         if let Some(reaping) = state.reaping.get_mut(&key) {
-            reaping.supervisor_set_restart_requested(false);
+            let changed = reaping.supervisor_set_restart_requested(false);
             drop(state);
-            self.worker_context.wake.notify();
+            if changed {
+                self.worker_context.wake.notify();
+            }
             return WorkerRuntimeSupervisorStopDisposition::ReapingPending;
         }
         let Some(active) = state.active.remove(&key) else {
@@ -2785,20 +2801,23 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
         R: WorkerRuntimeSupervisorReapingEntry<K, A>,
     {
         let mut state = self.lock_supervisor_state()?;
+        let mut changed = false;
         for starting in state.starting.values_mut() {
-            starting.cancellation = Some(WorkerRuntimeSupervisorStartCancellation::Reset);
-            starting.restart_requested = false;
+            changed |= starting.cancel(WorkerRuntimeSupervisorStartCancellation::Reset);
         }
         for reaping in state.reaping.values_mut() {
-            reaping.supervisor_set_restart_requested(false);
+            changed |= reaping.supervisor_set_restart_requested(false);
         }
         let active = core::mem::take(&mut state.active);
+        changed |= !active.is_empty();
         for (key, worker) in active {
             worker.supervisor_request_stop();
             state.reaping.insert(key, R::from_reset(key, worker));
         }
         drop(state);
-        self.worker_context.wake.notify();
+        if changed {
+            self.worker_context.wake.notify();
+        }
         Ok(())
     }
 
@@ -3176,7 +3195,9 @@ mod tests {
             Ok(true)
         }
 
-        fn supervisor_set_restart_requested(&mut self, _requested: bool) {}
+        fn supervisor_set_restart_requested(&mut self, _requested: bool) -> bool {
+            false
+        }
 
         fn supervisor_deadline_reported(&self) -> bool {
             false
@@ -3245,8 +3266,8 @@ mod tests {
             Ok(true)
         }
 
-        fn supervisor_set_restart_requested(&mut self, requested: bool) {
-            self.restart_requested = requested;
+        fn supervisor_set_restart_requested(&mut self, requested: bool) -> bool {
+            std::mem::replace(&mut self.restart_requested, requested) != requested
         }
 
         fn supervisor_deadline_reported(&self) -> bool {
@@ -3326,6 +3347,275 @@ mod tests {
                 }
             ))
         ));
+    }
+
+    #[test]
+    fn repeated_start_pending_stop_does_not_wake_supervisor() {
+        use super::{
+            WorkerRuntimeSupervisorAction,
+            WorkerRuntimeSupervisorStartCancellation as Cancellation,
+            WorkerRuntimeSupervisorStartDisposition as Start,
+            WorkerRuntimeSupervisorStopDisposition as Stop,
+        };
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let supervisor = Arc::new(WorkerRuntime::supervisor::<u32, (), SupervisorTestReaping>(
+            2,
+            Duration::from_secs(2),
+        ));
+        let (scan_tx, scan_rx) = mpsc::channel();
+        let observed = Arc::downgrade(&supervisor);
+        supervisor
+            .start_worker(
+                "監督の重複起床試験",
+                move |ctx| {
+                    while !ctx.stop_requested() {
+                        let Some(supervisor) = observed.upgrade() else {
+                            break;
+                        };
+                        let (action, deadline) = supervisor.take_supervisor_action()?;
+                        drop(supervisor);
+                        scan_tx.send(action).unwrap();
+                        ctx.wait_until(deadline);
+                    }
+                    Ok(())
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert!(scan_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let starter = supervisor.clone();
+        let start = std::thread::spawn(move || {
+            starter.start_supervised(
+                1,
+                BlockingSupervisorStart {
+                    started: started_tx,
+                    release: release_rx,
+                },
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::StartPending
+        );
+        assert!(scan_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+
+        // 開始を100ms保留したまま実停止照会を繰り返す。監督の実走査は増えない。
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut polls = 0;
+        while Instant::now() < deadline {
+            if let Some(disposition) = supervisor.try_request_supervised_stop(1).unwrap() {
+                assert_eq!(disposition, Stop::StartPending);
+                polls += 1;
+            }
+            std::thread::yield_now();
+        }
+        let mut duplicate_scans = 0;
+        while scan_rx.recv_timeout(Duration::from_millis(20)).is_ok() {
+            duplicate_scans += 1;
+        }
+
+        // 同じ開始票で新たに要求された再開始の解除、Reset→Stopの変更は起床を失わない。
+        assert_eq!(
+            supervisor
+                .start_supervised(1, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::StartPending
+        );
+        assert!(supervisor.lock_supervisor_state().unwrap().starting[&1].restart_requested);
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::StartPending
+        );
+        assert!(scan_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+        assert!(!supervisor.lock_supervisor_state().unwrap().starting[&1].restart_requested);
+
+        supervisor.request_supervised_reset().unwrap();
+        assert!(scan_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            supervisor.lock_supervisor_state().unwrap().starting[&1].cancellation,
+            Some(Cancellation::Reset)
+        );
+        supervisor.request_supervised_reset().unwrap();
+        let duplicate_reset = scan_rx.recv_timeout(Duration::from_millis(20)).is_ok();
+        // Reset後の再開始要求も、再度のResetで解除して起床させる。
+        assert_eq!(
+            supervisor
+                .start_supervised(1, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::StartPending
+        );
+        supervisor.request_supervised_reset().unwrap();
+        assert!(scan_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+        assert!(!supervisor.lock_supervisor_state().unwrap().starting[&1].restart_requested);
+
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::StartPending
+        );
+        assert!(scan_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            supervisor.lock_supervisor_state().unwrap().starting[&1].cancellation,
+            Some(Cancellation::Stop)
+        );
+        release_tx.send(true).unwrap();
+        assert_eq!(start.join().unwrap().unwrap(), Start::ReapingPending);
+        assert!(matches!(
+            scan_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Some(WorkerRuntimeSupervisorAction::Completed(
+                SupervisorTestReaping {
+                    restart_requested: false
+                }
+            ))
+        ));
+
+        // 通常の開始完了による通知は従来どおり走査へ渡る。
+        assert_eq!(
+            supervisor
+                .start_supervised(2, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::Started
+        );
+        assert!(matches!(
+            scan_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Some(WorkerRuntimeSupervisorAction::Completed(_))
+        ));
+        if let super::SupervisorWorkerState::Running(worker) = &*supervisor.worker.lock().unwrap() {
+            worker.request_stop();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while supervisor.worker_terminal_result().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        eprintln!("開始中の停止照会={polls}, 重複走査={duplicate_scans}");
+        assert!(polls > 0);
+        assert_eq!(
+            duplicate_scans, 0,
+            "確定した取消しの再照会で監督が起床しました"
+        );
+        assert!(!duplicate_reset, "変更のないリセットで監督が起床しました");
+    }
+
+    #[test]
+    fn reaping_restart_stop_and_reset_wake_only_on_change() {
+        use super::{
+            WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorStartDisposition as Start,
+            WorkerRuntimeSupervisorStopDisposition as Stop, WorkerWake,
+        };
+        use std::sync::atomic::Ordering;
+        let supervisor = WorkerRuntime::supervisor::<u32, (), SupervisorTestReaping>(
+            2,
+            std::time::Duration::from_secs(2),
+        );
+        // 監督をまだ開始していない状態で正規wakeそのものを観測・消費する。
+        let consume_wake = || {
+            supervisor
+                .worker_context
+                .wake
+                .state
+                .fetch_and(!WorkerWake::PENDING, Ordering::AcqRel)
+                & WorkerWake::PENDING
+                != 0
+        };
+        assert_eq!(
+            supervisor
+                .start_supervised(1, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::Started
+        );
+        assert!(consume_wake());
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::ReapingPending
+        );
+        assert!(consume_wake());
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::ReapingPending
+        );
+        assert!(!consume_wake());
+
+        assert_eq!(
+            supervisor
+                .start_supervised(1, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::ReapingPending
+        );
+        assert!(consume_wake());
+        assert_eq!(
+            supervisor
+                .start_supervised(1, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::ReapingPending
+        );
+        assert!(!consume_wake());
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::ReapingPending
+        );
+        assert!(consume_wake());
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::ReapingPending
+        );
+        assert!(!consume_wake());
+
+        assert_eq!(
+            supervisor
+                .start_supervised(1, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::ReapingPending
+        );
+        assert!(consume_wake());
+        supervisor.request_supervised_reset().unwrap();
+        assert!(consume_wake());
+        supervisor.request_supervised_reset().unwrap();
+        assert!(!consume_wake());
+        assert!(matches!(
+            supervisor.take_supervisor_action().unwrap().0,
+            Some(WorkerRuntimeSupervisorAction::Completed(
+                SupervisorTestReaping {
+                    restart_requested: false
+                }
+            ))
+        ));
+        supervisor.request_supervised_reset().unwrap();
+        assert!(!consume_wake());
+        assert_eq!(
+            supervisor
+                .start_supervised(2, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::Started
+        );
+        assert!(consume_wake());
+        supervisor.request_supervised_reset().unwrap();
+        assert!(consume_wake());
+        supervisor.request_supervised_reset().unwrap();
+        assert!(!consume_wake());
     }
 
     #[test]
@@ -3879,8 +4169,8 @@ mod tests {
             ) -> Result<bool, super::WorkerRuntimeOwnerFailure> {
                 self.active.0.is_finished_by(deadline)
             }
-            fn supervisor_set_restart_requested(&mut self, requested: bool) {
-                self.restart_requested = requested;
+            fn supervisor_set_restart_requested(&mut self, requested: bool) -> bool {
+                std::mem::replace(&mut self.restart_requested, requested) != requested
             }
             fn supervisor_deadline_reported(&self) -> bool {
                 self.deadline_reported
@@ -4420,7 +4710,9 @@ mod tests {
                     None => Ok(false),
                 }
             }
-            fn supervisor_set_restart_requested(&mut self, _: bool) {}
+            fn supervisor_set_restart_requested(&mut self, _: bool) -> bool {
+                false
+            }
             fn supervisor_deadline_reported(&self) -> bool {
                 self.reported
             }
