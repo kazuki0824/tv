@@ -1,3 +1,8 @@
+# 2027-01-02 DVR開始中停止と現世代の完了票（#346）
+
+- 停止応答が開始中でも同世代の正常な実join票・正規未起動取消し票が受理済みなら、既存の回収完了照会と報告確定入口で回収を確定する。未受理の開始中は型付きBusy、異常票・照会失敗・期限後票は従来どおり拒否する。
+- 実Supervisorの開始中停止と正常／異常join・開始失敗取消し、Playback／Record × 単体／親Demux × 隔離・通常再試行・期限付きcloseの56条件、開始中／別owner／照会失敗対照10条件を検査する。未実行検証：製品Soong、Android Binder、atest、実機VTS、実受信、loom。
+
 # 2027-01-02 回収ロック競合の通常atest構成（#346）
 
 - 予約台帳・回収終端ロック競合の4回帰試験を通常のservice runtime rust_testに含める。controlの競合注入機能と、同じcrate型を共有する推移依存の試験専用rlibをこのtest targetだけで使用する。共通のソース・build設定はrust_defaultsを再利用し、本番HAL・AIDL回帰の依存閉包とホストCIの試験構成は変更しない。

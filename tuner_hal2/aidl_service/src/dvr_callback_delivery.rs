@@ -1287,12 +1287,9 @@ fn finish_dvr_status_notifier_cleanup_with(
                 "停止前に確認したDVR通知workerの登録が回収完了票なしで消失しました",
             ));
         }
-        // 停止応答を取得できなくても、現世代の実join票が受理済みなら
-        // 完了を確定できる。開始中は別の未完状態として保持する。
+        // 現世代の正常回収・未起動取消し票は古い監督応答より優先する。
+        // 票が未受理なら開始中と回収移管済みの区別を保持する。
         let release = match (release, disposition) {
-            (_, Some(WorkerRuntimeSupervisorStopDisposition::StartPending)) => {
-                WorkerReaperRelease::Pending
-            }
             (WorkerReaperRelease::Released(at), _) => WorkerReaperRelease::Released(at),
             (_, None) => WorkerReaperRelease::Contended,
             (_, Some(_)) => WorkerReaperRelease::Pending,
@@ -1321,10 +1318,10 @@ fn finish_dvr_status_notifier_cleanup_with(
         (
             WorkerReaperRelease::Pending,
             Some(WorkerRuntimeSupervisorStopDisposition::StartPending),
-        ) => Err(HalError::cleanup_failed(
-            "DVR状態通知ワーカーの後片付け",
-            "ワーカー開始処理の完了待ちです",
-        )),
+        ) => Err(HalError::Busy {
+            path: None,
+            detail: HalErrorDetail::new("DVR通知workerの開始処理の完了待ちです"),
+        }),
         (
             WorkerReaperRelease::Pending,
             Some(
@@ -1976,7 +1973,7 @@ mod tests {
     #[test]
     fn cancellation_requires_current_registration_and_start_pending_is_not_completion() {
         for kind in [DvrOpenKind::Playback, DvrOpenKind::Record] {
-            for mode in [0, 1, 2] {
+            for mode in [0, 1, 2, 3, 4] {
                 let fixture = || {
                     let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
                     let entry = runtime
@@ -2035,13 +2032,18 @@ mod tests {
                                             .dvr_notifier_cleanup_release(&runtime.lock().unwrap()),
                                         Ok(WorkerReaperRelease::Pending)
                                     ));
-                                } else {
+                                } else if mode != 3 {
                                     registration
                                         .take()
                                         .unwrap()
                                         .cancel_unstarted(&mut runtime.lock().unwrap());
                                 }
-                                Ok(if mode == 2 {
+                                if mode == 4 {
+                                    return Err(HalError::ServiceRuntimeLockPoisoned {
+                                        operation: "停止照会失敗を注入",
+                                    });
+                                }
+                                Ok(if mode >= 2 {
                                     Some(WorkerRuntimeSupervisorStopDisposition::StartPending)
                                 } else {
                                     None
@@ -2053,7 +2055,7 @@ mod tests {
                     }),
                 );
                 let (result, report) = report.finish(&mut runtime.lock().unwrap());
-                if mode == 0 {
+                if mode == 0 || mode == 2 {
                     assert!(matches!(result, Ok(false)));
                     assert!(report.first_error().is_none());
                     assert!(
@@ -2067,10 +2069,15 @@ mod tests {
                 } else {
                     assert!(result.is_err());
                     let error = report.first_error().unwrap().into_error();
-                    if mode == 1 {
-                        assert!(matches!(error, HalError::Busy { .. }));
+                    if mode == 4 {
+                        assert_eq!(
+                            error,
+                            HalError::ServiceRuntimeLockPoisoned {
+                                operation: "停止照会失敗を注入"
+                            }
+                        );
                     } else {
-                        assert!(matches!(error, HalError::CleanupFailed { .. }));
+                        assert!(matches!(error, HalError::Busy { .. }));
                     }
                 }
                 // 異なるownerの取消しでは現登録を消費しない。
@@ -2081,18 +2088,336 @@ mod tests {
         }
     }
 
-    struct TestNotifierStart {
-        notifier: DvrStatusNotifier,
+    struct TestNotifierStart<F> {
+        operation: F,
         pause: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     }
 
-    impl WorkerRuntimeSupervisorStartOperation<DvrStatusNotifier> for TestNotifierStart {
+    impl<F: FnOnce() -> Result<DvrStatusNotifier, HalError>>
+        WorkerRuntimeSupervisorStartOperation<DvrStatusNotifier> for TestNotifierStart<F>
+    {
         fn start(self) -> Result<DvrStatusNotifier, HalError> {
             if let Some((entered, resume)) = self.pause {
                 entered.send(()).unwrap();
                 resume.recv_timeout(Duration::from_secs(2)).unwrap();
             }
-            Ok(self.notifier)
+            (self.operation)()
+        }
+    }
+
+    #[test]
+    fn accepted_receipt_precedes_stale_start_pending_in_real_supervisor_cleanup() {
+        use maleicacid_tuner_hal2_service_runtime::{
+            close_object_use_case, finish_object_close_use_case,
+        };
+        use std::sync::mpsc;
+        // 経路: 隔離(0)、通常再試行(1)、期限付きclose(2)。
+        // 票: 正常join(0)、正規未起動取消し(1)、異常join(2)。
+        // 順序: 応答直前(0)、照会後(1)、期限内受理後にcallerを遅延(2)、期限後受理(3)。
+        for kind in [DvrOpenKind::Playback, DvrOpenKind::Record] {
+            for parent in [false, true] {
+                for (path, receipt_kind, order) in [
+                    (0, 0, 0),
+                    (0, 0, 1),
+                    (0, 1, 0),
+                    (0, 1, 1),
+                    (0, 2, 0),
+                    (0, 2, 1),
+                    (1, 0, 1),
+                    (1, 1, 1),
+                    (2, 0, 0),
+                    (2, 0, 2),
+                    (2, 0, 3),
+                    (2, 1, 0),
+                    (2, 1, 2),
+                    (2, 1, 3),
+                ] {
+                    let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                    let entry = runtime
+                        .lock()
+                        .unwrap()
+                        .root_open_txn()
+                        .open_root_object(RootOpenRequest::Demux)
+                        .unwrap()
+                        .0;
+                    let demux = AidlObjectHandle::new(
+                        AidlObjectKind::Demux,
+                        entry.object_id(),
+                        entry.generation(),
+                    );
+                    let dvr = open_dvr_for_test(&runtime, demux, kind);
+                    let target = if parent { demux } else { dvr };
+                    let registration = DvrNotifierStart::register(
+                        &mut runtime.lock().unwrap(),
+                        dvr.object_id(),
+                        dvr.generation(),
+                    )
+                    .unwrap();
+                    let supervisor = DvrStatusNotifierSupervisor::from_snapshot(
+                        runtime.lock().unwrap().capability_snapshot(),
+                    );
+                    let key = DvrStatusNotifierKey::new(dvr);
+                    let begin = || {
+                        let mut guard = runtime.lock().unwrap();
+                        close_object_use_case(
+                            &mut guard,
+                            target.object_id(),
+                            target.generation(),
+                            target.object_kind(),
+                            if parent {
+                                AidlMethodCall::DemuxClose
+                            } else {
+                                AidlMethodCall::DvrClose
+                            },
+                        )
+                        .unwrap()
+                        .begin_cleanup_attempt(&mut guard)
+                        .unwrap()
+                    };
+                    std::thread::scope(|scope| {
+                        let (entered_tx, entered_rx) = mpsc::channel();
+                        let (resume_tx, resume_rx) = mpsc::channel();
+                        let start_failure = HalError::Unsupported("通知worker開始失敗を注入");
+                        let supervisor_ref = &supervisor;
+                        let runtime_ref = &runtime;
+                        let (notifier, cancelled) = if receipt_kind == 1 {
+                            (None, Some(registration))
+                        } else {
+                            let worker = registration
+                                .spawn(
+                                    "開始中停止試験".into(),
+                                    |ctx| {
+                                        while !ctx.stop_requested() {
+                                            ctx.wait_until(None);
+                                        }
+                                        Ok(())
+                                    },
+                                    move || {
+                                        if receipt_kind == 2 {
+                                            panic!("実join失敗を注入")
+                                        }
+                                    },
+                                )
+                                .unwrap();
+                            (Some(DvrStatusNotifier { worker }), None)
+                        };
+                        let expected_start_failure = start_failure.clone();
+                        let start = scope.spawn(move || {
+                            supervisor_ref.runtime.start_supervised(
+                                key,
+                                TestNotifierStart {
+                                    pause: Some((entered_tx, resume_rx)),
+                                    operation: move || {
+                                        if let Some(cancelled) = cancelled {
+                                            cancelled
+                                                .cancel_unstarted(&mut runtime_ref.lock().unwrap());
+                                            Err(start_failure)
+                                        } else {
+                                            Ok(notifier.unwrap())
+                                        }
+                                    },
+                                },
+                            )
+                        });
+                        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        let mut start = Some(start);
+                        let mut resume = Some(resume_tx);
+                        let mut advance = || {
+                            resume.take().unwrap().send(()).unwrap();
+                            let started = start.take().unwrap().join().unwrap();
+                            if receipt_kind == 1 {
+                                assert_eq!(started, Err(expected_start_failure.clone()));
+                            } else {
+                                assert_eq!(
+                                    started,
+                                    Ok(WorkerRuntimeSupervisorStartDisposition::ReapingPending)
+                                );
+                                let limit = Instant::now() + Duration::from_secs(2);
+                                loop {
+                                    match supervisor.runtime.take_supervisor_action().unwrap().0 {
+                                        Some(WorkerRuntimeSupervisorAction::Completed(job)) => {
+                                            assert_eq!(job.key, key);
+                                            job.notifier
+                                                .worker
+                                                .join(|error| panic!("{error:?}"))
+                                                .1
+                                                .finish(&mut runtime.lock().unwrap())
+                                                .unwrap();
+                                            break;
+                                        }
+                                        None => {
+                                            assert!(Instant::now() < limit);
+                                            std::thread::yield_now();
+                                        }
+                                        _ => panic!("監督の回収失敗"),
+                                    }
+                                }
+                            }
+                            assert_eq!(
+                                supervisor.signal_stop(dvr, false).unwrap(),
+                                Some(WorkerRuntimeSupervisorStopDisposition::Complete)
+                            );
+                        };
+                        let mut expected_failure = None;
+                        let mut stop_calls = 0;
+                        let mut artifact = TestNotifierExecutor(
+                            |command: ObjectArtifactCleanupCommand| {
+                                let deadline = (path == 2)
+                                    .then(|| Instant::now() + Duration::from_millis(150));
+                                let result = finish_dvr_status_notifier_cleanup_with(
+                                    &runtime,
+                                    &command,
+                                    deadline,
+                                    || {
+                                        stop_calls += 1;
+                                        // 実監督が開始中取消しを受理した後に回収票を確定する。
+                                        let response = supervisor.signal_stop(dvr, true)?;
+                                        assert_eq!(response, Some(WorkerRuntimeSupervisorStopDisposition::StartPending));
+                                        if order != 1 {
+                                            if order == 3 {
+                                                std::thread::sleep(
+                                                    deadline
+                                                        .unwrap()
+                                                        .saturating_duration_since(Instant::now())
+                                                        + Duration::from_millis(10),
+                                                );
+                                            }
+                                            advance();
+                                            if let Some(deadline) = deadline {
+                                                let WorkerReaperRelease::Released(Some(at)) =
+                                                    command
+                                                        .dvr_notifier_cleanup_release(
+                                                            &runtime.lock().unwrap(),
+                                                        )
+                                                        .unwrap()
+                                                else {
+                                                    panic!("正常票を受理していません")
+                                                };
+                                                assert_eq!(at <= deadline, order != 3);
+                                                if order == 2 {
+                                                    std::thread::sleep(
+                                                        deadline.saturating_duration_since(
+                                                            Instant::now(),
+                                                        ) + Duration::from_millis(10),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Ok(response)
+                                    },
+                                );
+                                if order == 1 {
+                                    advance();
+                                }
+                                if receipt_kind == 2 {
+                                    expected_failure = Some(
+                                        command
+                                            .dvr_notifier_cleanup_release(&runtime.lock().unwrap())
+                                            .unwrap_err()
+                                            .into_error(),
+                                    );
+                                }
+                                result.map_err(|error| {
+                                    ObjectCloseCleanupFailure::new(command.step(), error)
+                                })
+                            },
+                        );
+                        if path == 0 {
+                            let maleicacid_tuner_hal2_service_runtime::ObjectDropLeakQuarantineStart::Prepared(plan) =
+                                quarantine_object_drop_leak_use_case(&mut runtime.lock().unwrap(), target.object_id(), target.generation()).unwrap()
+                            else { panic!("隔離planを準備できません") };
+                            let report = plan.execute_terminalization_report_with_executor(
+                                &mut RuntimeExecutor(&runtime),
+                                &mut NoDomainCleanup,
+                                &mut artifact,
+                            );
+                            let (result, report) = report.finish(&mut runtime.lock().unwrap());
+                            if let Some(expected) = expected_failure {
+                                assert!(
+                                    matches!(result, Err(maleicacid_tuner_hal2_service_runtime::ObjectCleanupFinishError::Failed(ref e)) if e == &expected)
+                                );
+                                assert_eq!(report.first_error().unwrap().into_error(), expected);
+                            } else {
+                                assert!(matches!(result, Ok(false)));
+                                assert!(report.first_error().is_none());
+                                assert!(
+                                    !runtime
+                                        .lock()
+                                        .unwrap()
+                                        .failure_state()
+                                        .snapshot()
+                                        .service_critical
+                                );
+                                assert!(runtime
+                                    .lock()
+                                    .unwrap()
+                                    .root_open_txn()
+                                    .open_root_object(RootOpenRequest::Demux)
+                                    .is_ok());
+                            }
+                        } else {
+                            let (completion, report) = begin()
+                                .execute_cleanup_report_with_executor(
+                                    &mut RuntimeExecutor(&runtime),
+                                    &mut NoDomainCleanup,
+                                    &mut artifact,
+                                );
+                            let result = finish_object_close_use_case(
+                                &mut runtime.lock().unwrap(),
+                                completion,
+                            );
+                            if path == 1 || order == 3 {
+                                assert!(result.is_err());
+                                let error = report.first_error().unwrap().into_error();
+                                if path == 1 {
+                                    assert!(matches!(error, HalError::Busy { .. }));
+                                } else {
+                                    assert!(matches!(error, HalError::CleanupFailed { .. }));
+                                }
+                                let (completion, report) = begin()
+                                    .execute_cleanup_report_with_executor(
+                                        &mut RuntimeExecutor(&runtime),
+                                        &mut NoDomainCleanup,
+                                        &mut TestNotifierExecutor(
+                                            |command: ObjectArtifactCleanupCommand| {
+                                                finish_dvr_status_notifier_cleanup_with(
+                                                    &runtime,
+                                                    &command,
+                                                    None,
+                                                    || panic!("受理済みの票を再照会しません"),
+                                                )
+                                                .map_err(|error| {
+                                                    ObjectCloseCleanupFailure::new(
+                                                        command.step(),
+                                                        error,
+                                                    )
+                                                })
+                                            },
+                                        ),
+                                    );
+                                assert!(report.first_error().is_none());
+                                assert!(finish_object_close_use_case(
+                                    &mut runtime.lock().unwrap(),
+                                    completion
+                                )
+                                .is_ok());
+                            } else {
+                                assert!(result.is_ok());
+                                assert!(report.first_error().is_none());
+                            }
+                            assert!(
+                                !runtime
+                                    .lock()
+                                    .unwrap()
+                                    .failure_state()
+                                    .snapshot()
+                                    .service_critical
+                            );
+                        }
+                        assert_eq!(stop_calls, 1);
+                    });
+                }
+            }
         }
     }
 
@@ -2190,7 +2515,7 @@ mod tests {
                                     .start_supervised(
                                         key,
                                         TestNotifierStart {
-                                            notifier,
+                                            operation: move || Ok(notifier),
                                             pause: Some((entered_tx, resume_rx)),
                                         },
                                     )
@@ -2204,7 +2529,7 @@ mod tests {
                                 .start_supervised(
                                     key,
                                     TestNotifierStart {
-                                        notifier,
+                                        operation: move || Ok(notifier),
                                         pause: None,
                                     },
                                 )
