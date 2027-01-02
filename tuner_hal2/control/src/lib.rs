@@ -576,7 +576,16 @@ impl<T, E> WorkerHandle<T, E> {
                 return Err(error);
             }
         }
-        self.start_join_observer(&mut state)?;
+        if let Err(error) = self.start_join_observer(&mut state) {
+            if let WorkerJoinState::Ready {
+                pending_failure, ..
+            } = &mut *state
+            {
+                // この待機が既に型付き失敗を返すため、次の待機へ二重に通知しない。
+                *pending_failure = None;
+            }
+            return Err(error);
+        }
         loop {
             if let WorkerJoinState::Joined(_) = *state {
                 return Ok(true);
@@ -2738,6 +2747,213 @@ mod tests {
                 collector.join().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn native_join_pending_supervisor_reports_deadline_and_continues_reaping() {
+        use super::{
+            WorkerRuntime, WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry,
+            WorkerRuntimeSupervisorReapingEntry, WorkerRuntimeSupervisorStartOperation,
+        };
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct TlsBlocker(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for TlsBlocker {
+            fn drop(&mut self) {
+                if self.0.send(()).is_ok() {
+                    let _ = self.1.recv();
+                }
+            }
+        }
+        thread_local! {
+            static TLS_BLOCKER: RefCell<Option<TlsBlocker>> = const { RefCell::new(None) };
+        }
+        struct Active(WorkerRuntime<()>);
+        impl WorkerRuntimeSupervisorActiveEntry for Active {
+            fn supervisor_is_finished(&self) -> bool {
+                self.0.is_body_finished()
+            }
+            fn supervisor_request_stop(&self) {
+                self.0.request_stop();
+            }
+        }
+        struct Reaping {
+            key: u32,
+            active: Active,
+            transferred_at: Instant,
+            deadline_reported: bool,
+        }
+        impl WorkerRuntimeSupervisorReapingEntry<u32, Active> for Reaping {
+            type DeadlineTarget = u32;
+            fn from_terminal(key: u32, active: Active) -> Self {
+                Self {
+                    key,
+                    active,
+                    transferred_at: Instant::now(),
+                    deadline_reported: false,
+                }
+            }
+            fn from_stop(key: u32, active: Active) -> Self {
+                Self::from_terminal(key, active)
+            }
+            fn from_reset(key: u32, active: Active) -> Self {
+                Self::from_terminal(key, active)
+            }
+            fn supervisor_is_finished(&self) -> bool {
+                self.active.0.is_finished()
+            }
+            fn supervisor_set_restart_requested(&mut self, _: bool) {}
+            fn supervisor_deadline_reported(&self) -> bool {
+                self.deadline_reported
+            }
+            fn supervisor_mark_deadline_reported(&mut self) {
+                self.deadline_reported = true;
+            }
+            fn supervisor_transferred_at(&self) -> Instant {
+                self.transferred_at
+            }
+            fn supervisor_deadline_target(&self) -> Self::DeadlineTarget {
+                self.key
+            }
+        }
+        impl WorkerRuntimeSupervisorStartOperation<Active> for Active {
+            fn start(self) -> Result<Active, maleicacid_tuner_hal2_common::HalError> {
+                Ok(self)
+            }
+        }
+
+        let supervisor =
+            WorkerRuntime::supervisor::<u32, Active, Reaping>(2, Duration::from_millis(20));
+        let (body_tx, body_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = WorkerRuntime::spawn(
+            "supervised-tls".into(),
+            1,
+            1,
+            move |_| {
+                TLS_BLOCKER
+                    .with(|slot| *slot.borrow_mut() = Some(TlsBlocker(started_tx, release_rx)));
+                Ok(())
+            },
+            move || {
+                body_tx.send(()).unwrap();
+            },
+        )
+        .unwrap();
+        body_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        // wake通知は本体完了flagより後なので、active->reapingへの移管を見逃さない。
+        assert!(worker.is_body_finished());
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        supervisor.start_supervised(1, Active(worker)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let (action, next_wait) = supervisor.take_supervisor_action().unwrap();
+            match action {
+                Some(WorkerRuntimeSupervisorAction::Deadline(1)) => break,
+                None => {
+                    assert!(next_wait.is_some());
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                _ => panic!("TLS保留中に物理完了として扱われました"),
+            }
+        }
+        let (action, next_wait) = supervisor.take_supervisor_action().unwrap();
+        assert!(
+            action.is_none() && next_wait.is_some(),
+            "期限通知後も回収義務のみ再観測"
+        );
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let (action, next_wait) = supervisor.take_supervisor_action().unwrap();
+            match action {
+                Some(WorkerRuntimeSupervisorAction::Completed(job)) => {
+                    assert_eq!(job.active.0.join(), super::WorkerTerminalResult::Normal(()));
+                    break;
+                }
+                None => {
+                    assert!(next_wait.is_some());
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                _ => panic!("期限通知を二重に発行しました"),
+            }
+        }
+        let (action, next_wait) = supervisor.take_supervisor_action().unwrap();
+        assert!(
+            action.is_none() && next_wait.is_none(),
+            "回収義務がない監督はpollしない"
+        );
+
+        // 監督thread自身がTLS破棄中の場合、物理terminalを捏造せず新規投入を拒否。
+        let supervisor = WorkerRuntime::supervisor::<u32, (), ()>(2, Duration::from_millis(20));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        supervisor
+            .start_worker(
+                "supervisor-tls",
+                move |_| {
+                    TLS_BLOCKER
+                        .with(|slot| *slot.borrow_mut() = Some(TlsBlocker(started_tx, release_rx)));
+                    Ok(())
+                },
+                |_| {},
+            )
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(supervisor.worker_terminal_result().unwrap().is_none());
+        assert!(supervisor
+            .start_supervised(1, ImmediateSupervisorStart)
+            .is_err());
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(terminal) = supervisor.worker_terminal_result().unwrap() {
+                assert_eq!(terminal, super::WorkerTerminalResult::Normal(()));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn pending_join_observer_failure_is_reported_without_consuming_native_handle() {
+        let owner =
+            super::WorkerRuntime::spawn_handle("join-observer-start-failure".into(), || {
+                Ok::<_, ()>(7)
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !owner.is_body_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let error = super::WorkerRuntimeOwnerFailure::JoinObserverStartFailure { errno: Some(11) };
+        {
+            let mut state = owner.join.0.lock().unwrap();
+            // spawn失敗時に保存した型付き原因だけを注入し、native handleは実物を保持。
+            let super::WorkerJoinState::Ready {
+                pending_failure, ..
+            } = &mut *state
+            else {
+                panic!("join observer未起動");
+            };
+            *pending_failure = Some(error);
+        }
+        assert_eq!(owner.wait_until_finished(Some(deadline)), Err(error));
+        assert!(matches!(
+            &*owner.join.0.lock().unwrap(),
+            super::WorkerJoinState::Ready {
+                pending_failure: None,
+                ..
+            }
+        ));
+        assert!(owner.join_after_stop().unwrap().is_ok());
     }
 
     #[test]
