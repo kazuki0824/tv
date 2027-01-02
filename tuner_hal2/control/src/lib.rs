@@ -4942,54 +4942,65 @@ mod tests {
         }
 
         for late in [false, true] {
-            let pending = WorkerRuntimeReaperPending::new(1);
-            let (held_tx, held_rx) = mpsc::channel();
-            let (proceed_tx, proceed_rx) = mpsc::channel();
-            let group = pending
-                .reserve_group([(
-                    1,
-                    ReleaseGate(Arc::new(Mutex::new(Some(ReleaseGateChannels {
-                        held: held_tx,
-                        proceed: proceed_rx,
-                    })))),
-                )])
-                .unwrap();
-            assert!(pending.any_pending([&1]).unwrap());
-            std::thread::scope(|scope| {
-                let pending_ref = &pending;
-                let release = scope.spawn(move || {
-                    pending_ref.release_group(group).unwrap();
-                    Instant::now()
+            // OSの起床遅延で試験が狙った期限前に解放できなかった場合だけ、前提を作り直す。
+            // 実際に期限前に解放したのに待機が失敗した場合は、再試行せず失敗とする。
+            let mut verified = false;
+            for _ in 0..8 {
+                let pending = WorkerRuntimeReaperPending::new(1);
+                let (held_tx, held_rx) = mpsc::channel();
+                let (proceed_tx, proceed_rx) = mpsc::channel();
+                let group = pending
+                    .reserve_group([(
+                        1,
+                        ReleaseGate(Arc::new(Mutex::new(Some(ReleaseGateChannels {
+                            held: held_tx,
+                            proceed: proceed_rx,
+                        })))),
+                    )])
+                    .unwrap();
+                assert!(pending.any_pending([&1]).unwrap());
+                let (result, released_at, deadline) = std::thread::scope(|scope| {
+                    let pending_ref = &pending;
+                    let release = scope.spawn(move || {
+                        pending_ref.release_group(group).unwrap();
+                        Instant::now()
+                    });
+                    held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let deadline = Instant::now() + Duration::from_millis(80);
+                    let proceed = scope.spawn(move || {
+                        // 実解放がstate lockを保持したまま、待機側を最終poll区間まで進める。
+                        while pending_ref.release_observers.lock().unwrap().is_empty() {
+                            assert!(Instant::now() < deadline);
+                            std::thread::yield_now();
+                        }
+                        let target = if late {
+                            deadline + Duration::from_millis(10)
+                        } else {
+                            deadline - Duration::from_millis(7)
+                        };
+                        std::thread::sleep(target.saturating_duration_since(Instant::now()));
+                        proceed_tx.send(()).unwrap();
+                    });
+                    let result = pending.wait_until_released([&1], deadline);
+                    proceed.join().unwrap();
+                    let released_at = release.join().unwrap();
+                    (result, released_at, deadline)
                 });
-                held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                let deadline = Instant::now() + Duration::from_millis(80);
-                let proceed = scope.spawn(move || {
-                    // 実解放がstate lockを保持したまま、待機側を最終poll区間まで進める。
-                    while pending_ref.release_observers.lock().unwrap().is_empty() {
-                        assert!(Instant::now() < deadline);
-                        std::thread::yield_now();
-                    }
-                    let target = if late {
-                        deadline + Duration::from_millis(10)
-                    } else {
-                        deadline - Duration::from_millis(7)
-                    };
-                    std::thread::sleep(target.saturating_duration_since(Instant::now()));
-                    proceed_tx.send(()).unwrap();
-                });
-                let result = pending.wait_until_released([&1], deadline);
-                proceed.join().unwrap();
-                let released_at = release.join().unwrap();
-                assert_eq!(released_at <= deadline, !late);
+                assert!(pending.wait_until_released([&1], Instant::now()).is_ok());
+                assert!(pending
+                    .release_observers
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|observer| observer.active.strong_count() == 0));
+                if (released_at <= deadline) != !late {
+                    continue;
+                }
                 assert_eq!(result.is_ok(), !late);
-            });
-            assert!(pending.wait_until_released([&1], Instant::now()).is_ok());
-            assert!(pending
-                .release_observers
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|observer| observer.active.strong_count() == 0));
+                verified = true;
+                break;
+            }
+            assert!(verified, "期限前後の解放条件を構成できませんでした");
         }
     }
 
