@@ -2357,7 +2357,7 @@ mod tests {
         use std::sync::Mutex;
         use std::time::Duration;
 
-        for fail_join in [false, true] {
+        for (fail_join, late_receipt) in [(false, false), (false, true), (true, false)] {
             let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
             let (demux, _) = runtime
                 .lock()
@@ -2424,8 +2424,8 @@ mod tests {
             worker.request_stop();
             let (terminal, receipt) = worker.join(|error| panic!("unexpected notice: {error:?}"));
             assert!(pending().unwrap(), "物理join後も完了票受理までは未完");
-            receipt.finish(&mut runtime.lock().unwrap()).unwrap();
             if fail_join {
+                receipt.finish(&mut runtime.lock().unwrap()).unwrap();
                 let crate::ClassifiedWorkerTerminalResult::Failure { error, .. } = terminal else {
                     panic!("実join失敗を観測する")
                 };
@@ -2437,6 +2437,40 @@ mod tests {
                 )
                 .is_err());
             } else {
+                use std::sync::mpsc;
+                let budget = Duration::from_millis(100);
+                let (start_tx, start_rx) = mpsc::channel();
+                let (locked_tx, locked_rx) = mpsc::channel();
+                let (observe_tx, observe_rx) = mpsc::channel();
+                std::thread::scope(|scope| {
+                    let runtime = &runtime;
+                    let accept = scope.spawn(move || {
+                        start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        let mut service = runtime.lock().unwrap();
+                        locked_tx.send(()).unwrap();
+                        // 再照会の開始後、状態ロックを保持したまま完了票受理を遅らせる。
+                        observe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        if late_receipt {
+                            std::thread::sleep(budget);
+                        }
+                        receipt.finish(&mut service).unwrap();
+                    });
+                    let mut first = true;
+                    let result = crate::WorkerRuntime::wait_for_reaper_release(budget, || {
+                        if first {
+                            first = false;
+                            assert!(pending()?);
+                            start_tx.send(()).unwrap();
+                            locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            Ok(true)
+                        } else {
+                            observe_tx.send(()).unwrap();
+                            pending()
+                        }
+                    });
+                    accept.join().unwrap();
+                    assert_eq!(result, Ok(!late_receipt));
+                });
                 assert!(
                     crate::WorkerRuntime::wait_for_reaper_release(Duration::ZERO, pending).unwrap()
                 );

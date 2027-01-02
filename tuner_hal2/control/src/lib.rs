@@ -530,10 +530,9 @@ impl<T, E> WorkerHandle<T, E> {
         })
     }
 
-    fn poll_joined(
+    fn poll_joined_after_body_completion(
         &self,
     ) -> Result<Option<Result<(), WorkerRuntimeOwnerFailure>>, WorkerRuntimeOwnerFailure> {
-        let completed = self.is_body_finished();
         let mut state = self
             .join
             .0
@@ -542,11 +541,9 @@ impl<T, E> WorkerHandle<T, E> {
         if let Some(failure) = state.pending_failure.take() {
             return Err(failure);
         }
-        if completed {
-            if let Err(error) = start_join_observer(&self.join, &mut state) {
-                state.pending_failure = None;
-                return Err(error);
-            }
+        if let Err(error) = start_join_observer(&self.join, &mut state) {
+            state.pending_failure = None;
+            return Err(error);
         }
         match state.state {
             WorkerJoinState::Joined(result) => Ok(Some(result)),
@@ -571,7 +568,7 @@ impl<T, E> WorkerHandle<T, E> {
         if !completed {
             return WorkerRuntimePoll::Running;
         }
-        match self.poll_joined() {
+        match self.poll_joined_after_body_completion() {
             Ok(None) => return WorkerRuntimePoll::Running,
             Err(
                 error @ (WorkerRuntimeOwnerFailure::JoinObserverStartFailure { .. }
@@ -726,7 +723,11 @@ impl<T, E> WorkerHandle<T, E> {
     }
 
     pub fn is_thread_finished(&self) -> Result<bool, WorkerRuntimeOwnerFailure> {
-        self.poll_joined().map(|result| result.is_some())
+        if !self.is_body_finished() {
+            return Ok(false);
+        }
+        self.poll_joined_after_body_completion()
+            .map(|result| result.is_some())
     }
 
     pub fn request_stop(&self) {
@@ -1444,7 +1445,10 @@ impl WorkerRuntime<()> {
         mut remains_pending: impl FnMut() -> Result<bool, maleicacid_tuner_hal2_common::HalError>,
     ) -> Result<bool, maleicacid_tuner_hal2_common::HalError> {
         let started = std::time::Instant::now();
-        while remains_pending()? {
+        if !remains_pending()? {
+            return Ok(true);
+        }
+        loop {
             let Some(remaining) = budget.checked_sub(started.elapsed()) else {
                 return Ok(false);
             };
@@ -1454,8 +1458,18 @@ impl WorkerRuntime<()> {
             std::thread::sleep(
                 remaining.min(std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS)),
             );
+            if started.elapsed() >= budget {
+                return Ok(false);
+            }
+            let pending = remains_pending()?;
+            // 再照会のロック取得に要した時間も既存の予算に含める。
+            if started.elapsed() >= budget {
+                return Ok(false);
+            }
+            if !pending {
+                return Ok(true);
+            }
         }
-        Ok(true)
     }
 
     pub fn retain_cleanup<T>(value: T) -> WorkerRuntimeCleanup<T> {
@@ -3887,6 +3901,78 @@ mod tests {
     }
 
     #[test]
+    fn reaper_release_observation_does_not_extend_pending_deadline() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let budget = Duration::from_millis(100);
+        for late in [false, true] {
+            let pending = WorkerRuntimeReaperPending::new(1);
+            let group = pending.reserve_group([(1, 1), (2, 2)]).unwrap();
+            std::thread::scope(|scope| {
+                let (start_tx, start_rx) = mpsc::channel();
+                let (locked_tx, locked_rx) = mpsc::channel();
+                let (observe_tx, observe_rx) = mpsc::channel();
+                let pending = &pending;
+                let lock_holder = scope.spawn(move || {
+                    start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let _guard = pending.lock_state().unwrap();
+                    locked_tx.send(()).unwrap();
+                    observe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    if late {
+                        std::thread::sleep(budget);
+                    }
+                });
+                let mut observed = false;
+                let result = WorkerRuntime::wait_for_reaper_release(budget, || {
+                    if observed {
+                        observe_tx.send(()).unwrap();
+                        // 実予約の解放が別スレッドの状態ロック解放を待つ。
+                        pending.release_group(group)?;
+                    } else {
+                        assert!(pending.any_pending([&1, &2])?);
+                        start_tx.send(()).unwrap();
+                        locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        observed = true;
+                        return Ok(true);
+                    }
+                    pending.any_pending([&1, &2])
+                });
+                lock_holder.join().unwrap();
+                assert_eq!(result, Ok(!late));
+            });
+            // 期限超過でも後続の回収・新規予約は妨げない。
+            assert!(pending
+                .wait_until_released([&1, &2], Duration::ZERO)
+                .is_ok());
+            let next = pending.reserve_group([(1, 3), (2, 4)]).unwrap();
+            pending.release_group(next).unwrap();
+        }
+    }
+
+    #[test]
+    fn reaper_release_observation_preserves_typed_failure() {
+        use maleicacid_tuner_hal2_common::HalError;
+        use std::time::Duration;
+
+        let budget = Duration::from_millis(100);
+        for late in [false, true] {
+            let mut observed = false;
+            let result = WorkerRuntime::wait_for_reaper_release(budget, || {
+                if observed {
+                    if late {
+                        std::thread::sleep(budget);
+                    }
+                    return Err(HalError::WorkerReaperPanicked);
+                }
+                observed = true;
+                Ok(true)
+            });
+            assert_eq!(result, Err(HalError::WorkerReaperPanicked));
+        }
+    }
+
+    #[test]
     fn continuing_reaper_reuses_reservation_and_releases_after_completion() {
         use std::sync::{mpsc, Arc};
         use std::time::Duration;
@@ -4916,6 +5002,41 @@ mod tests {
                         && !poison.counter_saturated
             ));
         }
+    }
+
+    #[test]
+    fn unfinished_worker_thread_query_does_not_wait_for_join_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = WorkerRuntime::spawn(
+            "unfinished-worker-query".into(),
+            1,
+            1,
+            move |_| {
+                release_rx.recv().unwrap();
+                Ok(())
+            },
+            || {},
+        )
+        .unwrap();
+        let handle = worker.handle.as_ref().unwrap();
+        let result = std::thread::scope(|scope| {
+            let guard = handle.join.0.lock().unwrap();
+            let (tx, rx) = mpsc::channel();
+            let query = scope.spawn(move || tx.send(handle.is_thread_finished()).unwrap());
+            let result = rx.recv_timeout(Duration::from_millis(100));
+            drop(guard);
+            query.join().unwrap();
+            result
+        });
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            worker.join(|error| panic!("回収監視失敗: {error:?}")),
+            WorkerTerminalResult::Normal(())
+        );
+        assert_eq!(result, Ok(Ok(false)));
     }
 
     #[test]
