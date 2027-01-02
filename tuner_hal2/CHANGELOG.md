@@ -1,3 +1,10 @@
+# 2027-01-02 Demux公開IDの解放確定と関連処理の簡素化（#346・#352）
+
+- Demux自動選択と指定IDで、registryの存在とobject tableの同一公開IDに対する非終端／未完後片付け義務を照合する。登録時の重複判定と同じ述語を使い、通常close・隔離中の再取得拒否、別IDの取得、全枠使用中、終端確定後の再取得を検査する。
+- Rootの公開API事前検証を共用し、LNBの起動時リセットをdefaultへの置換に統一する。service runtimeの投入準備に残った常に未指定の旧要求引数を除き、device側の巻き戻し契約は変更しない。
+- DVR／Descramblerの型付き関係変更の転送だけの4入口を除く。非null PID入力検証と診断を共用し、範囲境界・対象・phaseを検査する。公開操作試験の呼出しを共用して、非null sourceのPID・Filter・世代と解除後の不在を検査する。
+- 未実行検証：製品Soong、Android Binder、atest、実機VTS、実受信、loom。
+
 # 2027-01-02 DVR・Descramblerの関連ID照合（#346・#352）
 
 - DVR／Filter、Descrambler／source Filterの検証済みIDを既存型のまま関係変更と登録簿照合に渡し、整数化を下位DTO・診断等の境界に限定する。同一親Demuxの二重照合を除き、異親の失敗優先順位を保持する。
