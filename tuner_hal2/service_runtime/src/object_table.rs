@@ -1180,7 +1180,10 @@ impl RuntimeObjectTable {
         &mut self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-        pending: &[(AidlObjectId, AidlObjectGeneration)],
+        pending: &[(
+            (AidlObjectId, AidlObjectGeneration),
+            crate::object_close_txn::DvrNotifierStopConfirmation,
+        )],
     ) -> Result<bool, RuntimeObjectTableError> {
         let lifecycle = self.entry_checked_any(object_id, generation)?.lifecycle;
         if lifecycle != RuntimeObjectLifecycle::Quarantined {
@@ -1227,18 +1230,13 @@ impl RuntimeObjectTable {
             .dvr_notifier_cleanup_release(object_id)
     }
 
-    pub(crate) fn cancel_dvr_notifier_start(&mut self, registration: &DvrNotifierStart) {
-        self.object_close_txn
-            .record_dvr_notifier_released(registration);
-    }
-
     pub(crate) fn record_dvr_notifier_join_failure(
         &mut self,
         registration: &DvrNotifierStart,
         error: HalError,
     ) {
         self.object_close_txn
-            .record_dvr_notifier_join_failure(registration, error);
+            .record_dvr_notifier_join_failure(registration, error)
     }
 
     pub(crate) fn finish_dvr_notifier_join(
@@ -1338,8 +1336,64 @@ impl RuntimeObjectTable {
         self.entry_checked_any(object_id, generation).is_ok()
             && self
                 .object_close_txn
-                .quarantine_cleanup_is_supervised(object_id, generation)
-                == Some(false)
+                .quarantine_cleanup_is_awaiting_report(object_id, generation)
+    }
+
+    pub(crate) fn quarantine_cleanup_needs_stop_confirmation(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> bool {
+        let Ok(mut entry) = self.entry_checked_any(object_id, generation) else {
+            return false;
+        };
+        loop {
+            if let Some(supervised) = self
+                .object_close_txn
+                .quarantine_cleanup_is_supervised(entry.object_id, entry.generation)
+            {
+                return !supervised
+                    && !self
+                        .object_close_txn
+                        .quarantine_cleanup_is_awaiting_report(entry.object_id, entry.generation);
+            }
+            let Some((_, id, gen)) = entry.owner.referenced_object() else {
+                return false;
+            };
+            let Ok(owner) = self.entry_checked_any(id, gen) else {
+                return false;
+            };
+            entry = owner;
+        }
+    }
+
+    pub(crate) fn quarantine_unconfirmed_notifiers(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Vec<(AidlObjectId, AidlObjectGeneration)> {
+        self.object_close_txn
+            .quarantine_unconfirmed_notifiers(object_id, generation)
+    }
+
+    pub(crate) fn quarantine_notifier_needs_confirmation(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        notifier: (AidlObjectId, AidlObjectGeneration),
+    ) -> bool {
+        self.object_close_txn
+            .quarantine_notifier_needs_confirmation(object_id, generation, notifier)
+    }
+
+    pub(crate) fn confirm_quarantine_notifier_stop(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        notifier: (AidlObjectId, AidlObjectGeneration),
+    ) {
+        self.object_close_txn
+            .confirm_quarantine_notifier_stop(object_id, generation, notifier);
     }
 
     pub(crate) fn quarantine_cleanup_is_supervised(
@@ -1930,7 +1984,14 @@ mod qg_object_lifecycle_tests {
             .begin_quarantine_cleanup(root, generation, &[])
             .unwrap();
         table
-            .finish_quarantined_cleanup_report(root, generation, &[(child, generation)])
+            .finish_quarantined_cleanup_report(
+                root,
+                generation,
+                &[(
+                    (child, generation),
+                    crate::object_close_txn::DvrNotifierStopConfirmation::Confirmed,
+                )],
+            )
             .unwrap();
         table
             .entry_mut_checked_any(child, generation)
@@ -2530,7 +2591,14 @@ mod qg_object_lifecycle_tests {
             .begin_quarantine_cleanup(object_id, generation, &[])
             .expect("隔離遷移とObjectCloseTxn未完義務を同時確定");
         assert!(!table
-            .finish_quarantined_cleanup_report(object_id, generation, &[(object_id, generation)])
+            .finish_quarantined_cleanup_report(
+                object_id,
+                generation,
+                &[(
+                    (object_id, generation),
+                    crate::object_close_txn::DvrNotifierStopConfirmation::Confirmed
+                )]
+            )
             .expect("DVR WorkerをSupervisorに移管"));
         assert!(table
             .insert(entry(
@@ -2595,7 +2663,10 @@ mod qg_object_lifecycle_tests {
                     .finish_quarantined_cleanup_report(
                         object_id,
                         generation,
-                        &[(object_id, generation)],
+                        &[(
+                            (object_id, generation),
+                            crate::object_close_txn::DvrNotifierStopConfirmation::Confirmed,
+                        )],
                     )
                     .unwrap()
             };

@@ -637,9 +637,31 @@ pub type ObjectCleanupExecutionReport =
 /// DVR通知workerの回収権限がSupervisorへ移管済みで、他のcleanup工程と
 /// 対象runtime登録解除が成功した場合だけ、局所的な回収待ちを許す。
 /// 完全な物理cleanup成功ではなく、未完義務を保持した隔離の証拠である。
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum DvrNotifierStopConfirmation {
+    Unconfirmed,
+    Confirmed,
+}
+
+#[cfg(any(test, feature = "aidl-service-test-support"))]
 pub fn drop_leak_cleanup_supervised_targets(
     report: &ObjectCleanupExecutionReport,
 ) -> Option<Vec<(AidlObjectId, AidlObjectGeneration)>> {
+    let targets = drop_leak_cleanup_waiting_targets(report)?;
+    targets
+        .iter()
+        .all(|(_, confirmed)| *confirmed == DvrNotifierStopConfirmation::Confirmed)
+        .then(|| targets.into_iter().map(|(key, _)| key).collect())
+}
+
+fn drop_leak_cleanup_waiting_targets(
+    report: &ObjectCleanupExecutionReport,
+) -> Option<
+    Vec<(
+        (AidlObjectId, AidlObjectGeneration),
+        DvrNotifierStopConfirmation,
+    )>,
+> {
     let mut pending_owners = Vec::new();
     let mut unregistered = None;
     for outcome in report.outcomes() {
@@ -651,12 +673,20 @@ pub fn drop_leak_cleanup_supervised_targets(
                 ..
             } if matches!(
                 failure.error(),
-                HalError::WorkerCleanupFailed {
-                    kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Executing
-                }
+                HalError::Busy { .. }
+                    | HalError::WorkerCleanupFailed {
+                        kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Executing
+                    }
             ) =>
             {
-                pending_owners.push(*target);
+                pending_owners.push((
+                    *target,
+                    if matches!(failure.error(), HalError::Busy { .. }) {
+                        DvrNotifierStopConfirmation::Unconfirmed
+                    } else {
+                        DvrNotifierStopConfirmation::Confirmed
+                    },
+                ));
             }
             ObjectCleanupStepOutcome::Runtime {
                 kind: ObjectRuntimeCleanupKind::DropLeakPublicRuntimeUnregister,
@@ -671,7 +701,7 @@ pub fn drop_leak_cleanup_supervised_targets(
     }
     if pending_owners.is_empty()
         || !unregistered.is_some_and(|entries| {
-            pending_owners.iter().all(|target| {
+            pending_owners.iter().all(|(target, _)| {
                 entries.iter().any(|entry| {
                     entry.object_kind == target.object_kind()
                         && entry.object_id == target.object_id()
@@ -684,10 +714,10 @@ pub fn drop_leak_cleanup_supervised_targets(
     }
     let mut targets = pending_owners
         .into_iter()
-        .map(|target| (target.object_id(), target.generation()))
+        .map(|(target, confirmed)| ((target.object_id(), target.generation()), confirmed))
         .collect::<Vec<_>>();
     targets.sort_unstable();
-    targets.dedup();
+    targets.dedup_by_key(|(key, _)| *key);
     Some(targets)
 }
 
@@ -779,7 +809,8 @@ enum CleanupObligationProgress {
     Pending,
     Executing(u64),
     AwaitingReport(BTreeMap<(AidlObjectId, AidlObjectGeneration), bool>),
-    AwaitingJoins(BTreeSet<(AidlObjectId, AidlObjectGeneration)>),
+    // 隔離報告受理後の停止確認と実join待ちを同じ対象集合に保持する。
+    AwaitingJoins(BTreeMap<(AidlObjectId, AidlObjectGeneration), DvrNotifierStopConfirmation>),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1066,7 +1097,7 @@ impl QuarantineCleanupReport {
     }
 
     /// 報告確定時の回収完了票も反映した同じ実行報告を診断に渡す。
-    /// report受領後もSupervisorのjoin待ちが残る場合だけtrueを返す。
+    /// report受領後も停止確認またはSupervisorのjoin待ちが残る場合だけtrueを返す。
     pub fn finish(
         mut self,
         runtime: &mut TunerServiceRuntime,
@@ -1107,6 +1138,15 @@ impl QuarantineCleanupReport {
                 .dvr_notifier_cleanup_release(target.object_id(), target.generation())
             {
                 Ok(crate::WorkerReaperRelease::Released(Some(_))) => *result = Ok(()),
+                Ok(crate::WorkerReaperRelease::Released(None)) => {
+                    *result = Err(ObjectCloseCleanupFailure::new(
+                        ObjectArtifactCleanupKind::DvrStatusNotifier.step(),
+                        HalError::internal(
+                            maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                            "未完DVR通知workerの登録が回収完了票なしで消失しました",
+                        ),
+                    ));
+                }
                 Err(error) => {
                     *result = Err(ObjectCloseCleanupFailure::new(
                         ObjectArtifactCleanupKind::DvrStatusNotifier.step(),
@@ -1117,8 +1157,8 @@ impl QuarantineCleanupReport {
                 _ => {}
             }
         }
-        let supervised = drop_leak_cleanup_supervised_targets(&self.report);
-        let result = if supervised.is_none() {
+        let pending = drop_leak_cleanup_waiting_targets(&self.report);
+        let result = if pending.is_none() {
             self.report
                 .first_error()
                 .map_or(Ok(()), |failure| Err(failure.into_error()))
@@ -1131,7 +1171,7 @@ impl QuarantineCleanupReport {
                 .finish_quarantined_cleanup_report(
                     self.object_id,
                     self.generation,
-                    supervised.as_deref().unwrap_or(&[]),
+                    pending.as_deref().unwrap_or(&[]),
                 )
                 .map(|completed| !completed)
                 .map_err(object_table_error_to_hal)
@@ -1507,11 +1547,22 @@ impl ObjectCloseTxn {
         registration: &DvrNotifierStart,
         error: HalError,
     ) {
-        if self.matches_dvr_notifier(registration) {
-            self.dvr_notifier_registrations.insert(
-                registration.object_id,
-                DvrNotifierRegistration::JoinFailed(error),
-            );
+        if !self.matches_dvr_notifier(registration) {
+            return;
+        }
+        self.dvr_notifier_registrations.insert(
+            registration.object_id,
+            DvrNotifierRegistration::JoinFailed(error),
+        );
+        // 実joinの失敗票も回収ownerが試行した証拠であるが、回収完了ではない。
+        // 報告受理済みなら従来の局所隔離を維持し、未確認の停止だけを確定する。
+        let key = registration.key();
+        for obligation in self.obligations.values_mut() {
+            if let CleanupObligationProgress::AwaitingJoins(targets) = &mut obligation.progress {
+                if let Some(confirmed) = targets.get_mut(&key) {
+                    *confirmed = DvrNotifierStopConfirmation::Confirmed;
+                }
+            }
         }
     }
 
@@ -1589,10 +1640,83 @@ impl ObjectCloseTxn {
         if obligation.generation != generation {
             return None;
         }
-        match obligation.progress {
+        match &obligation.progress {
             CleanupObligationProgress::AwaitingReport(_) => Some(false),
-            CleanupObligationProgress::AwaitingJoins(_) => Some(true),
+            CleanupObligationProgress::AwaitingJoins(targets) => Some(
+                targets
+                    .values()
+                    .all(|confirmed| *confirmed == DvrNotifierStopConfirmation::Confirmed),
+            ),
             CleanupObligationProgress::Pending | CleanupObligationProgress::Executing(_) => None,
+        }
+    }
+
+    pub(crate) fn quarantine_cleanup_is_awaiting_report(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> bool {
+        self.obligations.get(&object_id).is_some_and(|obligation| {
+            obligation.generation == generation
+                && matches!(
+                    obligation.progress,
+                    CleanupObligationProgress::AwaitingReport(_)
+                )
+        })
+    }
+
+    pub(crate) fn quarantine_unconfirmed_notifiers(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Vec<(AidlObjectId, AidlObjectGeneration)> {
+        let Some(obligation) = self
+            .obligations
+            .get(&object_id)
+            .filter(|obligation| obligation.generation == generation)
+        else {
+            return Vec::new();
+        };
+        match &obligation.progress {
+            CleanupObligationProgress::AwaitingJoins(targets) => targets
+                .iter()
+                .filter_map(|(key, confirmed)| {
+                    (*confirmed == DvrNotifierStopConfirmation::Unconfirmed).then_some(*key)
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn quarantine_notifier_needs_confirmation(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        notifier: (AidlObjectId, AidlObjectGeneration),
+    ) -> bool {
+        self.obligations.get(&object_id).is_some_and(|obligation| {
+            obligation.generation == generation && matches!(&obligation.progress,
+                CleanupObligationProgress::AwaitingJoins(targets) if targets.get(&notifier) == Some(&DvrNotifierStopConfirmation::Unconfirmed))
+        })
+    }
+
+    pub(crate) fn confirm_quarantine_notifier_stop(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        notifier: (AidlObjectId, AidlObjectGeneration),
+    ) {
+        let Some(obligation) = self
+            .obligations
+            .get_mut(&object_id)
+            .filter(|obligation| obligation.generation == generation)
+        else {
+            return;
+        };
+        if let CleanupObligationProgress::AwaitingJoins(targets) = &mut obligation.progress {
+            if let Some(confirmed) = targets.get_mut(&notifier) {
+                *confirmed = DvrNotifierStopConfirmation::Confirmed;
+            }
         }
     }
 
@@ -1614,13 +1738,16 @@ impl ObjectCloseTxn {
         Ok(())
     }
 
-    /// Supervisorに移管した通知worker以外の物理cleanupが成功した場合だけ呼ぶ。
+    /// 停止受付未確認・Supervisor移管済み通知worker以外の物理cleanupが成功した場合だけ呼ぶ。
     /// 全通知workerの回収終了後に限り完了を返す。
     pub(crate) fn accept_quarantine_cleanup_report(
         &mut self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-        pending: &[(AidlObjectId, AidlObjectGeneration)],
+        pending: &[(
+            (AidlObjectId, AidlObjectGeneration),
+            DvrNotifierStopConfirmation,
+        )],
     ) -> Result<bool, ObjectCloseTxnStateError> {
         let obligation = self
             .obligations
@@ -1632,19 +1759,27 @@ impl ObjectCloseTxn {
         let CleanupObligationProgress::AwaitingReport(candidates) = &obligation.progress else {
             return Err(ObjectCloseTxnStateError::InvalidAuthority);
         };
-        let mut outstanding = BTreeSet::new();
-        for key in pending {
+        let mut outstanding = BTreeMap::new();
+        for (key, confirmed) in pending {
             let joined = candidates
                 .get(key)
                 .ok_or(ObjectCloseTxnStateError::InvalidAuthority)?;
             if !*joined {
-                outstanding.insert(*key);
+                outstanding.insert(*key, *confirmed);
             }
         }
         let finished = outstanding.is_empty();
         if finished {
             self.obligations.remove(&object_id);
         } else {
+            if outstanding
+                .values()
+                .any(|confirmed| *confirmed == DvrNotifierStopConfirmation::Unconfirmed)
+            {
+                obligation
+                    .recovery_requested_at
+                    .get_or_insert(Instant::now());
+            }
             obligation.progress = CleanupObligationProgress::AwaitingJoins(outstanding);
         }
         Ok(finished)
@@ -1662,7 +1797,7 @@ impl ObjectCloseTxn {
                 let CleanupObligationProgress::AwaitingJoins(pending) = &obligation.progress else {
                     return None;
                 };
-                (pending.len() == 1 && pending.contains(&notifier))
+                (pending.len() == 1 && pending.contains_key(&notifier))
                     .then_some((*object_id, obligation.generation))
             })
             .collect()
@@ -1683,7 +1818,7 @@ impl ObjectCloseTxn {
                     }
                 }
                 CleanupObligationProgress::AwaitingJoins(pending) => {
-                    if pending.remove(&notifier) && pending.is_empty() {
+                    if pending.remove(&notifier).is_some() && pending.is_empty() {
                         finished.push((*object_id, obligation.generation));
                     }
                 }
@@ -2192,6 +2327,56 @@ pub fn quarantine_object_drop_leak_use_case(
     ))
 }
 
+/// 物理隔離報告の受理後、停止受付だけを既存の回収監督から再照会する。
+pub fn quarantined_dvr_notifier_stop_targets(
+    runtime: &TunerServiceRuntime,
+    object_id: AidlObjectId,
+    generation: AidlObjectGeneration,
+) -> Vec<(AidlObjectId, AidlObjectGeneration)> {
+    runtime
+        .object_table()
+        .quarantine_unconfirmed_notifiers(object_id, generation)
+}
+
+pub fn confirm_quarantined_dvr_notifier_stop(
+    runtime: &mut TunerServiceRuntime,
+    object_id: AidlObjectId,
+    generation: AidlObjectGeneration,
+    notifier: (AidlObjectId, AidlObjectGeneration),
+    disposition: Option<crate::WorkerRuntimeSupervisorStopDisposition>,
+) -> Result<(), HalError> {
+    if !runtime
+        .object_table()
+        .quarantine_notifier_needs_confirmation(object_id, generation, notifier)
+    {
+        // 並行する実join／取消し票受理が既に未完義務を消費している。
+        return Ok(());
+    }
+    match runtime
+        .object_table()
+        .dvr_notifier_cleanup_release(notifier.0, notifier.1)?
+    {
+        crate::WorkerReaperRelease::Pending => {
+            if matches!(
+                disposition,
+                Some(
+                    crate::WorkerRuntimeSupervisorStopDisposition::Complete
+                        | crate::WorkerRuntimeSupervisorStopDisposition::ReapingPending
+                )
+            ) {
+                runtime
+                    .object_table_mut()
+                    .confirm_quarantine_notifier_stop(object_id, generation, notifier);
+            }
+            Ok(())
+        }
+        _ => Err(HalError::internal(
+            maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+            "停止受付未確認のDVR登録が回収義務を残したまま消失しました",
+        )),
+    }
+}
+
 /// 生存DVRに対してruntimeが一度だけ発行する通知workerの起動権限。
 #[must_use]
 #[derive(Debug)]
@@ -2238,8 +2423,11 @@ impl DvrNotifierStart {
         })
     }
     /// thread生成に失敗した起動権限だけを消費し、発行済み登録を取り消す。
-    pub fn cancel_unstarted(self, runtime: &mut TunerServiceRuntime) {
-        runtime.object_table_mut().cancel_dvr_notifier_start(&self);
+    pub fn cancel_unstarted(self, runtime: &mut TunerServiceRuntime) -> Result<(), HalError> {
+        runtime
+            .object_table_mut()
+            .finish_dvr_notifier_join(&self)
+            .map_err(object_table_error_to_hal)
     }
 }
 
@@ -2484,7 +2672,7 @@ mod tests {
                         DvrNotifierStart::register(&mut service, dvr.object_id(), dvr.generation())
                             .unwrap();
                     assert_eq!(release(&service), Ok(WorkerReaperRelease::Pending));
-                    next.cancel_unstarted(&mut service);
+                    next.cancel_unstarted(&mut service).unwrap();
                     assert!(matches!(
                         release(&service),
                         Ok(WorkerReaperRelease::Released(Some(_)))
@@ -3693,7 +3881,11 @@ mod tests {
         txn.begin_quarantined_cleanup(root, generation, [notifier])
             .expect("回収対象を一度だけ登録");
         assert!(!txn
-            .accept_quarantine_cleanup_report(root, generation, &[notifier])
+            .accept_quarantine_cleanup_report(
+                root,
+                generation,
+                &[(notifier, DvrNotifierStopConfirmation::Confirmed)]
+            )
             .expect("後片付けreportを登録"));
         assert!(txn.has_outstanding_obligation(root, generation));
         assert!(txn.issue_cleanup_authority(root, generation).is_err());
@@ -3708,7 +3900,11 @@ mod tests {
         assert!(txn.notifier_joined(notifier).is_empty());
         assert!(txn.has_outstanding_obligation(root, generation));
         assert!(txn
-            .accept_quarantine_cleanup_report(root, generation, &[notifier])
+            .accept_quarantine_cleanup_report(
+                root,
+                generation,
+                &[(notifier, DvrNotifierStopConfirmation::Confirmed)]
+            )
             .expect("先に届いたjoinを保持して完了を認める"));
         assert!(!txn.has_outstanding_obligation(root, generation));
     }
@@ -3723,7 +3919,14 @@ mod tests {
         txn.begin_quarantined_cleanup(root, generation, [first, second])
             .unwrap();
         assert!(!txn
-            .accept_quarantine_cleanup_report(root, generation, &[first, second])
+            .accept_quarantine_cleanup_report(
+                root,
+                generation,
+                &[
+                    (first, DvrNotifierStopConfirmation::Confirmed),
+                    (second, DvrNotifierStopConfirmation::Confirmed)
+                ]
+            )
             .unwrap());
         assert!(txn.notifier_joined(first).is_empty());
         assert!(txn.has_outstanding_obligation(root, generation));
@@ -3745,7 +3948,11 @@ mod tests {
         txn.begin_quarantined_cleanup(root, generation, [notifier])
             .expect("後片付けowner登録");
         assert!(!txn
-            .accept_quarantine_cleanup_report(root, generation, &[notifier])
+            .accept_quarantine_cleanup_report(
+                root,
+                generation,
+                &[(notifier, DvrNotifierStopConfirmation::Confirmed)]
+            )
             .expect("Worker回収を待つ"));
         assert!(txn
             .notifier_joined((AidlObjectId(441), AidlObjectGeneration(2)))

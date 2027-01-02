@@ -1,7 +1,7 @@
 use super::{
     execute_close_after_preflight_once, status_from_hal_error, AidlObjectArtifactCleanupExecutor,
     AidlObjectCloseRuntimeExecutor, AidlObjectDomainCleanupExecutor, AidlObjectHandle,
-    BinderResult, ObjectCloseCleanupFailure,
+    BinderResult,
 };
 use crate::service_context::SharedAidlServiceContext;
 use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, AidlObjectKind};
@@ -79,7 +79,8 @@ pub(crate) fn quarantine_drop_leak_object(
             AidlObjectCleanupDisposition::QuarantineSupervised => {
                 return Ok(DropLeakQuarantineOutcome::SupervisedPending);
             }
-            AidlObjectCleanupDisposition::QuarantineAwaitingReport => {
+            AidlObjectCleanupDisposition::QuarantineAwaitingReport
+            | AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation => {
                 return Ok(DropLeakQuarantineOutcome::OwnedByExistingCleanup);
             }
             _ => {}
@@ -114,13 +115,28 @@ pub(crate) fn quarantine_drop_leak_object(
             }
             Err(error) => (Err(error), report.report().clone()),
         };
-    let public_error = match &result {
-        Ok(false) => None,
-        Ok(true) => diagnostic
-            .first_error()
-            .map(ObjectCloseCleanupFailure::into_error),
-        Err(error) => Some(error.clone()),
-    };
+    let result = result.and_then(|pending| {
+        if !pending {
+            return Ok(DropLeakQuarantineOutcome::Completed);
+        }
+        match context.cleanup_retry_disposition(handle)? {
+            AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation => {
+                context.enqueue_cleanup_retry(handle)?;
+                Ok(DropLeakQuarantineOutcome::OwnedByExistingCleanup)
+            }
+            AidlObjectCleanupDisposition::QuarantineSupervised => {
+                Ok(DropLeakQuarantineOutcome::SupervisedPending)
+            }
+            disposition if disposition.recovery_settled() => {
+                Ok(DropLeakQuarantineOutcome::Completed)
+            }
+            _ => Err(maleicacid_tuner_hal2_common::HalError::cleanup_failed(
+                "Drop漏れ後片付け完了確定",
+                "未完DVR回収義務を確定できませんでした",
+            )),
+        }
+    });
+    let public_error = result.as_ref().err().cloned();
     if let Err(error) = context.record_object_cleanup_diagnostic_fallback(
         ObjectCleanupDiagnosticRecord::drop_leak_terminalization(
             handle.object_id(),
@@ -131,12 +147,7 @@ pub(crate) fn quarantine_drop_leak_object(
     ) {
         log::error!("drop-leak cleanupの診断記録に失敗しました: handle={handle:?} error={error:?}");
     }
-    let pending = result.map_err(status_from_hal_error)?;
-    Ok(if pending {
-        DropLeakQuarantineOutcome::SupervisedPending
-    } else {
-        DropLeakQuarantineOutcome::Completed
-    })
+    result.map_err(status_from_hal_error)
 }
 
 pub(crate) fn drop_leak_object_from_drop(

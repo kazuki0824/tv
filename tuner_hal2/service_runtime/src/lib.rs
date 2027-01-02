@@ -99,11 +99,13 @@ pub use lnb_ops::{
     record_lnb_drop_leak_after_domain_cleanup_command, send_lnb_diseqc_object_use_case,
     SharedLnbRuntime,
 };
+#[cfg(any(test, feature = "aidl-service-test-support"))]
+pub use object_close_txn::drop_leak_cleanup_supervised_targets;
 pub use object_close_txn::{
-    close_object_use_case, drop_leak_cleanup_supervised_targets, finish_object_close_use_case,
-    quarantine_object_drop_leak_use_case, related_cleanup_recovery_owners_use_case,
-    CloseCleanupAttemptCompletion, CloseCleanupAuthority, DvrNotifierJoinCompletion,
-    DvrNotifierStart, DvrNotifierWorker, ObjectArtifactCleanupCommand,
+    close_object_use_case, confirm_quarantined_dvr_notifier_stop, finish_object_close_use_case,
+    quarantine_object_drop_leak_use_case, quarantined_dvr_notifier_stop_targets,
+    related_cleanup_recovery_owners_use_case, CloseCleanupAttemptCompletion, CloseCleanupAuthority,
+    DvrNotifierJoinCompletion, DvrNotifierStart, DvrNotifierWorker, ObjectArtifactCleanupCommand,
     ObjectArtifactCleanupExecutor, ObjectArtifactCleanupKind, ObjectCleanupDiagnosticKind,
     ObjectCleanupDiagnosticRecord, ObjectCleanupDiagnosticSnapshot, ObjectCleanupExecutionKind,
     ObjectCleanupExecutionReport, ObjectCleanupFinishError, ObjectCleanupObjectTarget,

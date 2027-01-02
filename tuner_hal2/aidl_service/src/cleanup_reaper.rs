@@ -505,6 +505,20 @@ impl CleanupReaperQueue {
                             AidlObjectCleanupDisposition::QuarantineAwaitingReport => {
                                 continue;
                             }
+                            AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation => {
+                                crate::dvr_callback_delivery::confirm_quarantined_dvr_notifiers(
+                                    &context.runtime(),
+                                    &context.dvr_status_notifier_supervisor(),
+                                    handle,
+                                )?;
+                                if context
+                                    .cleanup_retry_disposition(handle)?
+                                    .recovery_settled()
+                                {
+                                    context.finish_cleanup_recovery_admission(handle)?;
+                                }
+                                continue;
+                            }
                             AidlObjectCleanupDisposition::Quarantined => {
                                 if !context.fail_cleanup_if_unsettled(handle)? {
                                     continue;
@@ -694,7 +708,10 @@ fn run_cleanup_job(
                 attempt = 0;
                 continue;
             }
-            Ok(AidlObjectCleanupDisposition::QuarantineAwaitingReport) => {
+            Ok(
+                AidlObjectCleanupDisposition::QuarantineAwaitingReport
+                | AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation,
+            ) => {
                 context.defer_cleanup_to_monitor(origin.handle, target.handle);
                 return;
             }
@@ -812,7 +829,11 @@ fn run_cleanup_job(
                 .cleanup_retry_disposition(target.handle)
                 .is_ok_and(|state| {
                     state.recovery_settled()
-                        || state == AidlObjectCleanupDisposition::QuarantineAwaitingReport
+                        || matches!(
+                            state,
+                            AidlObjectCleanupDisposition::QuarantineAwaitingReport
+                                | AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation
+                        )
                 })
             {
                 continue;

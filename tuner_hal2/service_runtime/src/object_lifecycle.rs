@@ -76,6 +76,7 @@ pub enum AidlObjectCleanupDisposition {
     Closed,
     Quarantined,
     QuarantineAwaitingReport,
+    QuarantineAwaitingStopConfirmation,
     QuarantineSupervised,
     NoCleanupPending,
     RequiresIsolation,
@@ -112,6 +113,12 @@ pub fn aidl_object_cleanup_disposition(
     Ok(match entry.lifecycle {
         RuntimeObjectLifecycle::Closed => AidlObjectCleanupDisposition::Closed,
         RuntimeObjectLifecycle::Quarantined => {
+            if runtime
+                .object_table()
+                .quarantine_cleanup_needs_stop_confirmation(object_id, generation)
+            {
+                return Ok(AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation);
+            }
             match runtime
                 .object_table()
                 .quarantine_cleanup_is_supervised(object_id, generation)

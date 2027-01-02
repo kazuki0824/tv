@@ -444,6 +444,7 @@ impl AidlServiceContext {
             match self.cleanup_retry_disposition(handle)? {
                 AidlObjectCleanupDisposition::QuarantineSupervised => return Ok(()),
                 AidlObjectCleanupDisposition::QuarantineAwaitingReport
+                | AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation
                 | AidlObjectCleanupDisposition::RequiresIsolation => {}
                 disposition if disposition.recovery_settled() => return Err(error),
                 _ => {
