@@ -4515,6 +4515,87 @@ mod tests {
     }
 
     #[test]
+    fn descrambler_non_null_source_pid_input_range_preserves_diagnostic_phase_and_identity() {
+        use maleicacid_tuner_hal2_common::{HalInvalidArgumentKind, HalInvalidStateKind};
+        let mut runtime = TunerServiceRuntime::new();
+        let demux = runtime.allocate_demux_runtime().unwrap();
+        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        runtime
+            .register_demux_filter_runtime(
+                demux.id.0,
+                filter.id.0,
+                &configured_pes_filter_request(),
+            )
+            .unwrap();
+        runtime
+            .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(0x1fff))
+            .unwrap();
+        for bound in [false, true] {
+            let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+            if bound {
+                runtime
+                    .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
+                    .unwrap();
+            }
+            for (add, phase) in [
+                (true, DescramblerDiagnosticPhase::AddPid),
+                (false, DescramblerDiagnosticPhase::RemovePid),
+            ] {
+                for pid in [0x1fff, 0x2000, u16::MAX] {
+                    let prior_count = runtime.descrambler_diagnostics().len();
+                    let mut transaction = runtime.descrambler_pid_txn();
+                    let result = if add {
+                        transaction.add_non_null_source(descrambler.id, pid, filter.id)
+                    } else {
+                        transaction.remove_non_null_source(descrambler.id, pid, filter.id)
+                    };
+                    if pid == 0x1fff && bound {
+                        result.unwrap();
+                        assert_eq!(runtime.descrambler_diagnostics().len(), prior_count);
+                        continue;
+                    }
+                    let error = result.unwrap_err();
+                    let expected = if pid == 0x1fff {
+                        assert!(matches!(
+                            error,
+                            HalError::InvalidState {
+                                kind: HalInvalidStateKind::InvalidLifecycle,
+                                ..
+                            }
+                        ));
+                        DescramblerDiagnosticRecord::PidClaimRejectedWithoutDemux {
+                            phase,
+                            descrambler_id: descrambler.id.0,
+                            pid: DescramblerPidClaim::from_demux_input(0x1fff).unwrap().pid(),
+                            filter_id: filter.id.0,
+                            error,
+                        }
+                    } else {
+                        assert!(matches!(
+                            error,
+                            HalError::InvalidArgument {
+                                kind: HalInvalidArgumentKind::NumericRange,
+                                ..
+                            }
+                        ));
+                        DescramblerDiagnosticRecord::PidClaimRejectedInvalidPidWithoutDemux {
+                            phase,
+                            descrambler_id: descrambler.id.0,
+                            input_pid: pid,
+                            filter_id: filter.id.0,
+                            error,
+                        }
+                    };
+                    assert_eq!(
+                        &runtime.descrambler_diagnostics()[prior_count..],
+                        &[expected]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn descrambler_add_pid_rejects_source_filter_from_other_demux() {
         let mut runtime = TunerServiceRuntime::new();
         let owner_demux = runtime.allocate_demux_runtime().unwrap();

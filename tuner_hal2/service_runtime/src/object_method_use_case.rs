@@ -768,6 +768,108 @@ impl ObjectMethodUseCase {
 mod execution_token_tests {
     use super::*;
 
+    fn invoke_dvr_link(
+        shared: &SharedObjectMethodRuntime,
+        (dvr, generation): (AidlObjectId, AidlObjectGeneration),
+        (filter, source_generation): (AidlObjectId, AidlObjectGeneration),
+        attach: bool,
+    ) -> Result<(), ObjectMethodUseCaseBuildError<HalError>> {
+        use maleicacid_tuner_hal2_domain_request::DvrFilterLinkRequest;
+        let request = DvrFilterLinkRequest {
+            filter_id: filter.0,
+            filter_generation: source_generation.0,
+        };
+        let mut invoked = false;
+        let result = ObjectMethodUseCase::execute_after_live(
+            shared,
+            dvr,
+            generation,
+            AidlObjectKind::Dvr,
+            || {
+                Ok((
+                    if attach {
+                        AidlMethodCall::DvrAttachFilter(request)
+                    } else {
+                        AidlMethodCall::DvrDetachFilter(request)
+                    },
+                    (),
+                ))
+            },
+            |runtime, token, ()| {
+                invoked = true;
+                if attach {
+                    runtime.attach_dvr_filter_for_object(
+                        dvr,
+                        generation,
+                        filter,
+                        source_generation,
+                        token,
+                    )
+                } else {
+                    runtime.detach_dvr_filter_for_object(
+                        dvr,
+                        generation,
+                        filter,
+                        source_generation,
+                        token,
+                    )
+                }
+            },
+        );
+        assert!(invoked);
+        result
+    }
+
+    fn invoke_descrambler_pid(
+        shared: &SharedObjectMethodRuntime,
+        (descrambler, generation): (AidlObjectId, AidlObjectGeneration),
+        (filter, source_generation): (AidlObjectId, AidlObjectGeneration),
+        pid: u16,
+        add: bool,
+    ) -> Result<(), ObjectMethodUseCaseBuildError<HalError>> {
+        let mut invoked = false;
+        let result = ObjectMethodUseCase::execute_after_live(
+            shared,
+            descrambler,
+            generation,
+            AidlObjectKind::Descrambler,
+            || {
+                Ok((
+                    if add {
+                        AidlMethodCall::DescramblerAddPid(pid)
+                    } else {
+                        AidlMethodCall::DescramblerRemovePid(pid)
+                    },
+                    (),
+                ))
+            },
+            |runtime, token, ()| {
+                invoked = true;
+                if add {
+                    runtime.add_descrambler_pid_for_object(
+                        descrambler,
+                        generation,
+                        pid,
+                        filter,
+                        source_generation,
+                        token,
+                    )
+                } else {
+                    runtime.remove_descrambler_pid_for_object(
+                        descrambler,
+                        generation,
+                        pid,
+                        filter,
+                        source_generation,
+                        token,
+                    )
+                }
+            },
+        );
+        assert!(invoked);
+        result
+    }
+
     #[test]
     fn token_consumption_projects_live_entry_and_preserves_typed_validation_errors() {
         use crate::RuntimeOwnerRelation;
@@ -851,7 +953,6 @@ mod execution_token_tests {
     #[test]
     fn source_object_validation_is_shared_by_dvr_and_descrambler_method_pairs() {
         use crate::RuntimeOwnerRelation;
-        use maleicacid_tuner_hal2_domain_request::DvrFilterLinkRequest;
         let generation = AidlObjectGeneration(1);
         let stale = AidlObjectGeneration(2);
         let demux = AidlObjectId(10);
@@ -897,48 +998,12 @@ mod execution_token_tests {
         let shared = Arc::new(Mutex::new(runtime));
         for attach in [true, false] {
             for source_generation in [generation, stale] {
-                let request = DvrFilterLinkRequest {
-                    filter_id: filter.0,
-                    filter_generation: source_generation.0,
-                };
-                let mut invoked = false;
-                let result = ObjectMethodUseCase::execute_after_live(
+                let result = invoke_dvr_link(
                     &shared,
-                    dvr,
-                    generation,
-                    AidlObjectKind::Dvr,
-                    || {
-                        Ok::<_, HalError>((
-                            if attach {
-                                AidlMethodCall::DvrAttachFilter(request)
-                            } else {
-                                AidlMethodCall::DvrDetachFilter(request)
-                            },
-                            (),
-                        ))
-                    },
-                    |runtime, token, ()| {
-                        invoked = true;
-                        if attach {
-                            runtime.attach_dvr_filter_for_object(
-                                dvr,
-                                generation,
-                                filter,
-                                source_generation,
-                                token,
-                            )
-                        } else {
-                            runtime.detach_dvr_filter_for_object(
-                                dvr,
-                                generation,
-                                filter,
-                                source_generation,
-                                token,
-                            )
-                        }
-                    },
+                    (dvr, generation),
+                    (filter, source_generation),
+                    attach,
                 );
-                assert!(invoked);
                 if source_generation == stale {
                     assert!(matches!(
                         result,
@@ -963,46 +1028,13 @@ mod execution_token_tests {
             }
         }
         for add in [true, false] {
-            let mut invoked = false;
-            let result = ObjectMethodUseCase::execute_after_live(
+            let result = invoke_descrambler_pid(
                 &shared,
-                descrambler,
-                generation,
-                AidlObjectKind::Descrambler,
-                || {
-                    Ok::<_, HalError>((
-                        if add {
-                            AidlMethodCall::DescramblerAddPid(200)
-                        } else {
-                            AidlMethodCall::DescramblerRemovePid(200)
-                        },
-                        (),
-                    ))
-                },
-                |runtime, token, ()| {
-                    invoked = true;
-                    if add {
-                        runtime.add_descrambler_pid_for_object(
-                            descrambler,
-                            generation,
-                            200,
-                            filter,
-                            stale,
-                            token,
-                        )
-                    } else {
-                        runtime.remove_descrambler_pid_for_object(
-                            descrambler,
-                            generation,
-                            200,
-                            filter,
-                            stale,
-                            token,
-                        )
-                    }
-                },
+                (descrambler, generation),
+                (filter, stale),
+                200,
+                add,
             );
-            assert!(invoked);
             assert!(matches!(
                 result,
                 Err(ObjectMethodUseCaseBuildError::Runtime(
@@ -1018,7 +1050,7 @@ mod execution_token_tests {
     fn dvr_public_attach_and_detach_mutate_the_selected_record_filter_relation() {
         use maleicacid_tuner_hal2_demux::FilterOpenType;
         use maleicacid_tuner_hal2_domain_request::{
-            DvrConfigureKind, DvrConfigureRequest, DvrDataFormat, DvrFilterLinkRequest, DvrOpenKind,
+            DvrConfigureKind, DvrConfigureRequest, DvrDataFormat, DvrOpenKind,
         };
         let shared = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         let (demux, demux_id) = shared
@@ -1067,44 +1099,11 @@ mod execution_token_tests {
         };
         assert!(relation().is_empty());
         for attach in [true, false] {
-            let request = DvrFilterLinkRequest {
-                filter_id: filter.object_id().0,
-                filter_generation: filter.generation().0,
-            };
-            ObjectMethodUseCase::execute_after_live(
+            invoke_dvr_link(
                 &shared,
-                dvr.object_id(),
-                dvr.generation(),
-                AidlObjectKind::Dvr,
-                || {
-                    Ok::<_, HalError>((
-                        if attach {
-                            AidlMethodCall::DvrAttachFilter(request)
-                        } else {
-                            AidlMethodCall::DvrDetachFilter(request)
-                        },
-                        (),
-                    ))
-                },
-                |runtime, token, ()| {
-                    if attach {
-                        runtime.attach_dvr_filter_for_object(
-                            dvr.object_id(),
-                            dvr.generation(),
-                            filter.object_id(),
-                            filter.generation(),
-                            token,
-                        )
-                    } else {
-                        runtime.detach_dvr_filter_for_object(
-                            dvr.object_id(),
-                            dvr.generation(),
-                            filter.object_id(),
-                            filter.generation(),
-                            token,
-                        )
-                    }
-                },
+                (dvr.object_id(), dvr.generation()),
+                (filter.object_id(), filter.generation()),
+                attach,
             )
             .unwrap();
             assert_eq!(
@@ -1193,42 +1192,12 @@ mod execution_token_tests {
         };
         assert_eq!(resolved_claims(), (false, None));
         for add in [true, false] {
-            ObjectMethodUseCase::execute_after_live(
+            invoke_descrambler_pid(
                 &shared,
-                descrambler.object_id(),
-                descrambler.generation(),
-                AidlObjectKind::Descrambler,
-                || {
-                    Ok::<_, HalError>((
-                        if add {
-                            AidlMethodCall::DescramblerAddPid(200)
-                        } else {
-                            AidlMethodCall::DescramblerRemovePid(200)
-                        },
-                        (),
-                    ))
-                },
-                |runtime, token, ()| {
-                    if add {
-                        runtime.add_descrambler_pid_for_object(
-                            descrambler.object_id(),
-                            descrambler.generation(),
-                            200,
-                            filter.object_id(),
-                            filter.generation(),
-                            token,
-                        )
-                    } else {
-                        runtime.remove_descrambler_pid_for_object(
-                            descrambler.object_id(),
-                            descrambler.generation(),
-                            200,
-                            filter.object_id(),
-                            filter.generation(),
-                            token,
-                        )
-                    }
-                },
+                (descrambler.object_id(), descrambler.generation()),
+                (filter.object_id(), filter.generation()),
+                200,
+                add,
             )
             .unwrap();
             let (has_claim, claims) = resolved_claims();
