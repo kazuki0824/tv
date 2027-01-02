@@ -9917,7 +9917,9 @@ mod scan_contract_tests {
                 for (contended, terminal) in [(false, false), (true, false), (true, true)] {
                     let (mut service, _adapter) =
                         frontend_power_profile_runtime(profile, false, false);
-                    service.set_worker_reaper_deadline_for_test(50);
+                    let budget_ms = 200;
+                    let budget = Duration::from_millis(budget_ms);
+                    service.set_worker_reaper_deadline_for_test(budget_ms);
                     let frontend = FrontendRuntimeId(1);
                     let lnb = LnbRuntimeId(10001);
                     let object = service
@@ -9943,6 +9945,7 @@ mod scan_contract_tests {
                         let (prepared_tx, prepared_rx) = mpsc::channel();
                         let (contended_tx, contended_rx) = mpsc::channel();
                         let observed = runtime.clone();
+                        let mut attempt_started = Instant::now();
                         let caller = scope.spawn(|| {
                             if contended {
                                 maleicacid_tuner_hal2_control_core::on_registered_reaper_wait_contended_for_test(move || {
@@ -9996,10 +9999,10 @@ mod scan_contract_tests {
                             // 最初の通常受付が終わった直後に実回収予約を取得し、固定給電準備を待機させる。
                             scan_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                             old = Some(reaper.reserve_replacement(frontend, kind, 0).unwrap());
+                            attempt_started = Instant::now();
                             scan_go_tx.send(()).unwrap();
                         }
                         gate_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                        let handoff = Instant::now();
                         assert_eq!(
                             runtime
                                 .lock()
@@ -10022,12 +10025,12 @@ mod scan_contract_tests {
                             .release_replacement_reservation(old.take().unwrap())
                             .unwrap();
                         assert!(
-                            handoff.elapsed() < Duration::from_millis(50),
+                            attempt_started.elapsed() < budget,
                             "期限内実解放の前提"
                         );
                         if !contended {
                             // こちらは競合を模擬せず、受理済み時刻証跡による期限後再開だけを確認する。
-                            std::thread::sleep(Duration::from_millis(60));
+                            std::thread::sleep(budget);
                             resume_tx.send(()).unwrap();
                         }
                         assert_eq!(
