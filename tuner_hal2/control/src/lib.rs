@@ -672,9 +672,14 @@ impl<T, E> WorkerHandle<T, E> {
         self.collected = true;
         before_join_lock();
         let (state, _) = &*self.join;
-        let Ok(mut state) = state.lock() else {
-            callback(Err(WorkerRuntimeOwnerFailure::CompletionLockPoison), None);
-            return;
+        let mut state = match state.lock() {
+            Ok(state) => state,
+            Err(poison) => {
+                // PoisonErrorもguardを所有するため、通知前に明示的に解放する。
+                drop(poison);
+                callback(Err(WorkerRuntimeOwnerFailure::CompletionLockPoison), None);
+                return;
+            }
         };
         if let WorkerJoinState::Joined(result) = state.state {
             let pending = state.pending_failure.take();
