@@ -19,7 +19,7 @@ use maleicacid_tuner_hal2_common::{
 };
 
 use super::reader::{FrontendLiveReaderDescriptor, FrontendLiveReaderDescriptorKind};
-use super::thread_result_owner::{ThreadResultOwner, ThreadResultPoll};
+use super::thread_result_owner::{ThreadResultOwner, ThreadResultPoll, ThreadResultWaitFailure};
 use super::tune_txn::{apply_backend_tune, BackendTuneOps, BackendTuneStep};
 use crate::dvb;
 use crate::dvb::abi::{
@@ -756,6 +756,10 @@ pub(super) struct FrontendBackendSubmitTicket {
 pub(super) enum FrontendBackendSubmitWait {
     Completed(Result<FrontendBackendSession, FrontendBackendSubmitFailure>),
     TimedOut(FrontendBackendSubmitTicket),
+    WaitFailed {
+        ticket: FrontendBackendSubmitTicket,
+        error: HalError,
+    },
 }
 
 impl FrontendBackendSubmitTicket {
@@ -814,7 +818,10 @@ impl FrontendBackendSubmitTicket {
         })
     }
 
-    pub fn wait(mut self) -> Result<FrontendBackendSession, FrontendBackendSubmitFailure> {
+    pub fn wait(
+        mut self,
+        on_wait_failure: impl FnOnce(HalError),
+    ) -> Result<FrontendBackendSession, FrontendBackendSubmitFailure> {
         let ready = self.ready.recv();
         if matches!(ready, Ok(FrontendBackendSubmitReady::Submitted)) {
             let _ = self
@@ -822,7 +829,7 @@ impl FrontendBackendSubmitTicket {
                 .send(FrontendBackendSubmitDisposition::Claim);
         }
         let outcome = self
-            .join_outcome()
+            .join_outcome(on_wait_failure)
             .map_err(|error| frontend_backend_submit_thread_failure(self.generation, error))?;
         match outcome {
             FrontendBackendSubmitThreadOutcome::Claimed(session) => Ok(session),
@@ -842,7 +849,20 @@ impl FrontendBackendSubmitTicket {
         }
     }
 
-    pub fn wait_until(mut self, deadline: Instant) -> FrontendBackendSubmitWait {
+    pub fn wait_until(
+        self,
+        deadline: Instant,
+        on_wait_failure: &mut dyn FnMut(HalError),
+    ) -> FrontendBackendSubmitWait {
+        self.wait_until_with(deadline, Self::wait_until_cleanup, on_wait_failure)
+    }
+
+    fn wait_until_with(
+        mut self,
+        deadline: Instant,
+        wait: impl FnOnce(&Self, Option<Instant>) -> Result<bool, ThreadResultWaitFailure>,
+        on_wait_failure: impl FnOnce(HalError),
+    ) -> FrontendBackendSubmitWait {
         let ready = match self
             .ready
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -866,10 +886,19 @@ impl FrontendBackendSubmitTicket {
                 .send(FrontendBackendSubmitDisposition::Claim);
         }
         // 準備通知の種別によらず、同じ期限内にthreadの終了を確認する。
-        if !matches!(self.wait_until_cleanup(Some(deadline)), Ok(true)) {
-            return FrontendBackendSubmitWait::TimedOut(self);
+        match wait(&self, Some(deadline)) {
+            Ok(true) => {}
+            Ok(false) => return FrontendBackendSubmitWait::TimedOut(self),
+            Err(
+                ThreadResultWaitFailure::Pending(error) | ThreadResultWaitFailure::Terminal(error),
+            ) => {
+                return FrontendBackendSubmitWait::WaitFailed {
+                    ticket: self,
+                    error,
+                }
+            }
         }
-        let error = match self.join_outcome() {
+        let error = match self.join_outcome(on_wait_failure) {
             Ok(FrontendBackendSubmitThreadOutcome::Failed(failure)) => {
                 return FrontendBackendSubmitWait::Completed(Err(failure));
             }
@@ -910,45 +939,58 @@ impl FrontendBackendSubmitTicket {
         )))
     }
 
-    pub(crate) fn wait_until_cleanup(&self, deadline: Option<Instant>) -> Result<bool, HalError> {
+    pub(crate) fn wait_until_cleanup(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<bool, ThreadResultWaitFailure> {
         self.owner
             .as_ref()
             .ok_or_else(|| {
-                HalError::internal(
+                ThreadResultWaitFailure::Terminal(HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "frontend backend submitの後片付けownerがありません",
-                )
+                ))
             })?
             .wait_until_finished(deadline)
     }
 
     pub(crate) fn try_complete_cleanup(
         &mut self,
-    ) -> Option<Result<(), FrontendBackendSubmitFailure>> {
-        let outcome = match self.owner.as_mut()?.collect_if_finished() {
-            ThreadResultPoll::Running => return None,
+    ) -> Result<Option<Result<(), FrontendBackendSubmitFailure>>, HalError> {
+        let Some(owner) = self.owner.as_mut() else {
+            return Ok(None);
+        };
+        let outcome = match owner.collect_if_finished() {
+            ThreadResultPoll::Running => return Ok(None),
+            ThreadResultPoll::PendingFailure(error) => return Err(error),
             ThreadResultPoll::Completed(outcome) => outcome,
         };
         self.owner = None;
-        Some(frontend_backend_submit_cleanup_result(
+        Ok(Some(frontend_backend_submit_cleanup_result(
             self.generation,
             outcome,
-        ))
+        )))
     }
 
-    pub(crate) fn complete_cleanup(&mut self) -> Result<(), FrontendBackendSubmitFailure> {
-        let outcome = self.join_outcome();
+    pub(crate) fn complete_cleanup(
+        &mut self,
+        on_wait_failure: impl FnOnce(HalError),
+    ) -> Result<(), FrontendBackendSubmitFailure> {
+        let outcome = self.join_outcome(on_wait_failure);
         frontend_backend_submit_cleanup_result(self.generation, outcome)
     }
 
-    fn join_outcome(&mut self) -> Result<FrontendBackendSubmitThreadOutcome, HalError> {
+    fn join_outcome(
+        &mut self,
+        on_wait_failure: impl FnOnce(HalError),
+    ) -> Result<FrontendBackendSubmitThreadOutcome, HalError> {
         let owner = self.owner.take().ok_or_else(|| {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "frontend backend submit ownerがありません",
             )
         })?;
-        owner.join_after_stop()
+        owner.join_after_stop(on_wait_failure)
     }
 }
 
@@ -2374,6 +2416,7 @@ mod tests {
             ),
             Box::new(BlockedReader(blocked, Some(entered))),
             Box::new(DiscardPackets),
+            |error| panic!("unexpected join wait failure: {error:?}"),
         )
         .unwrap();
         let progress = pump.progress();
@@ -3218,7 +3261,9 @@ mod tests {
             Err(failure)
         })
         .unwrap();
-        let failure = ticket.wait().expect_err("submitは失敗する必要があります");
+        let failure = ticket
+            .wait(|error| panic!("unexpected join wait failure: {error:?}"))
+            .expect_err("submitは失敗する必要があります");
         assert_eq!(failure, expected);
     }
 
@@ -3231,10 +3276,14 @@ mod tests {
             })
             .unwrap();
             let failure = match deadline {
-                None => ticket.wait().unwrap_err(),
-                Some(deadline) => match ticket.wait_until(deadline) {
+                None => ticket
+                    .wait(|error| panic!("unexpected join wait failure: {error:?}"))
+                    .unwrap_err(),
+                Some(deadline) => match ticket.wait_until(deadline, &mut |error| {
+                    panic!("unexpected join wait failure: {error:?}")
+                }) {
                     FrontendBackendSubmitWait::Completed(result) => result.unwrap_err(),
-                    FrontendBackendSubmitWait::TimedOut(_) => panic!("期限内の終了結果が必要です"),
+                    other => panic!("期限内の終了結果が必要です: {other:?}"),
                 },
             };
             assert_eq!(
@@ -3360,18 +3409,21 @@ mod tests {
         })
         .unwrap();
 
-        let mut ticket = match ticket.wait_until(Instant::now() + Duration::from_millis(1)) {
+        let mut ticket = match ticket
+            .wait_until(Instant::now() + Duration::from_millis(1), &mut |error| {
+                panic!("unexpected join wait failure: {error:?}")
+            }) {
             FrontendBackendSubmitWait::TimedOut(ticket) => ticket,
-            FrontendBackendSubmitWait::Completed(_) => {
-                panic!("delayed backend submit completed before its test deadline")
-            }
+            other => panic!("delayed backend submit returned before its test deadline: {other:?}"),
         };
 
         resume_tx.send(()).unwrap();
         assert!(ticket
             .wait_until_cleanup(Some(Instant::now() + Duration::from_secs(1)))
             .unwrap());
-        let failure = ticket.complete_cleanup().unwrap_err();
+        let failure = ticket
+            .complete_cleanup(|error| panic!("unexpected join wait failure: {error:?}"))
+            .unwrap_err();
         assert_eq!(failure.generation, generation);
         assert!(failure.rollback_succeeded);
         assert!(failure.cleanup_result().is_ok());
@@ -3425,7 +3477,10 @@ mod tests {
                     disposition,
                     owner: Some(owner),
                 };
-                let pending = match ticket.wait_until(Instant::now() + Duration::from_millis(20)) {
+                let pending = match ticket
+                    .wait_until(Instant::now() + Duration::from_millis(20), &mut |error| {
+                        panic!("unexpected join wait failure: {error:?}")
+                    }) {
                     FrontendBackendSubmitWait::TimedOut(ticket) => ticket,
                     other => panic!("Claim後のthread終了を保留: {other:?}"),
                 };
@@ -3506,12 +3561,16 @@ mod tests {
             })
             .unwrap();
             let session = if timed {
-                match ticket.wait_until(Instant::now() + Duration::from_secs(2)) {
+                match ticket.wait_until(Instant::now() + Duration::from_secs(2), &mut |error| {
+                    panic!("unexpected join wait failure: {error:?}")
+                }) {
                     FrontendBackendSubmitWait::Completed(result) => result.unwrap(),
                     other => panic!("期限内に取得できませんでした: {other:?}"),
                 }
             } else {
-                ticket.wait().unwrap()
+                ticket
+                    .wait(|error| panic!("unexpected join wait failure: {error:?}"))
+                    .unwrap()
             };
             session.close().unwrap();
         }
@@ -3539,7 +3598,10 @@ mod tests {
             disposition,
             owner: Some(owner),
         };
-        let failure = match ticket.wait_until(Instant::now() + Duration::from_secs(2)) {
+        let failure = match ticket
+            .wait_until(Instant::now() + Duration::from_secs(2), &mut |error| {
+                panic!("unexpected join wait failure: {error:?}")
+            }) {
             FrontendBackendSubmitWait::Completed(result) => result.unwrap_err(),
             other => panic!("矛盾した終端の回収結果が必要: {other:?}"),
         };
@@ -3556,6 +3618,10 @@ mod tests {
 
     #[test]
     fn submit_until_and_cleanup_wait_for_native_tls_teardown() {
+        use crate::{
+            FrontendWorkerKind, FrontendWorkerRegistry, FrontendWorkerStopOutcome,
+            FrontendWorkerStopPoll, FrontendWorkerSubmitWait,
+        };
         use std::cell::RefCell;
         struct Teardown(mpsc::Sender<()>, mpsc::Receiver<()>);
         impl Drop for Teardown {
@@ -3570,76 +3636,153 @@ mod tests {
         }
         for failed in [false, true] {
             for poll in [false, true] {
-                let backend = FrontendBackendKind::LinuxDvb;
-                let control = FrontendControlFd::new(backend, FrontendDevicePath::new("/dev/null"));
-                let expected = FrontendBackendSubmitFailure {
-                    generation: 103,
-                    error: HalError::Unsupported("submit failure before TLS teardown"),
-                    rollback_succeeded: true,
-                    step: Some(BackendTuneStep::ApplyChannel),
-                    rollback_failure: None,
-                };
-                let (entered_tx, entered_rx) = mpsc::channel();
-                let (release_tx, release_rx) = mpsc::channel();
-                let worker_control = control.clone();
-                let failure = expected.clone();
-                let ticket = FrontendBackendSubmitTicket::start_with(103, move || {
-                    TEARDOWN
-                        .with(|slot| *slot.borrow_mut() = Some(Teardown(entered_tx, release_rx)));
-                    if failed {
-                        Err(failure)
-                    } else {
-                        Ok(FrontendBackendSession::open_session_for_test(
-                            backend,
-                            &worker_control,
-                            File::open("/dev/null").unwrap(),
-                        )
-                        .unwrap())
-                    }
-                })
-                .unwrap();
-                let (returned_tx, returned_rx) = mpsc::channel();
-                let submit = thread::spawn(move || {
-                    returned_tx
-                        .send(ticket.wait_until(Instant::now() + Duration::from_millis(100)))
-                        .unwrap();
-                });
-                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                let returned = returned_rx.recv_timeout(Duration::from_millis(500));
-                let Ok(FrontendBackendSubmitWait::TimedOut(mut pending)) = returned else {
-                    // 負試験でもnative joinを解放し、永久待機させない。
+                for wait_failed in [false, true] {
+                    let backend = FrontendBackendKind::LinuxDvb;
+                    let control =
+                        FrontendControlFd::new(backend, FrontendDevicePath::new("/dev/null"));
+                    let expected = FrontendBackendSubmitFailure {
+                        generation: 103,
+                        error: HalError::Unsupported("submit failure before TLS teardown"),
+                        rollback_succeeded: true,
+                        step: Some(BackendTuneStep::ApplyChannel),
+                        rollback_failure: None,
+                    };
+                    let wait_error = HalError::Io {
+                        backend: "maleicacid-frontend-submit",
+                        operation: "物理join実行thread生成",
+                        path: None,
+                        errno: Some(11),
+                        detail: HalErrorDetail::new("join observer could not start"),
+                    };
+                    let (entered_tx, entered_rx) = mpsc::channel();
+                    let (release_tx, release_rx) = mpsc::channel();
+                    let worker_control = control.clone();
+                    let failure = expected.clone();
+                    let injected_error = wait_error.clone();
+                    let mut registry = FrontendWorkerRegistry::default();
+                    let mut plan = fresh_tune_plan(backend);
+                    plan.generation = 103;
+                    let frontend_id = plan.frontend_id;
+                    let kind = FrontendWorkerKind::Tune;
+                    let prepared = registry.prepare_backend_submit(kind, plan, None).unwrap();
+                    let (returned_tx, returned_rx) = mpsc::channel();
+                    let submit = thread::spawn(move || {
+                        returned_tx
+                            .send(prepared.submit_with(
+                                Some(Instant::now() + Duration::from_millis(100)),
+                                |_, _| {
+                                    FrontendBackendSubmitTicket::start_with(103, move || {
+                                        TEARDOWN.with(|slot| {
+                                            *slot.borrow_mut() =
+                                                Some(Teardown(entered_tx, release_rx))
+                                        });
+                                        if failed {
+                                            Err(failure)
+                                        } else {
+                                            Ok(FrontendBackendSession::open_session_for_test(
+                                                backend,
+                                                &worker_control,
+                                                File::open("/dev/null").unwrap(),
+                                            )
+                                            .unwrap())
+                                        }
+                                    })
+                                },
+                                |ticket, deadline, on_wait_failure| {
+                                    if wait_failed {
+                                        ticket.wait_until_with(
+                                            deadline,
+                                            |_, _| {
+                                                Err(ThreadResultWaitFailure::Pending(
+                                                    injected_error,
+                                                ))
+                                            },
+                                            on_wait_failure,
+                                        )
+                                    } else {
+                                        ticket.wait_until(deadline, on_wait_failure)
+                                    }
+                                },
+                            ))
+                            .unwrap();
+                    });
+                    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let returned = returned_rx.recv_timeout(Duration::from_millis(500));
+                    let pending = match returned {
+                        Ok(Ok(FrontendWorkerSubmitWait::TimedOut(ticket))) if !wait_failed => {
+                            ticket
+                        }
+                        Ok(Ok(FrontendWorkerSubmitWait::WaitFailed { ticket, error }))
+                            if wait_failed && error == wait_error =>
+                        {
+                            ticket
+                        }
+                        other => {
+                            // 負試験でもnative joinを解放し、永久待機させない。
+                            release_tx.send(()).unwrap();
+                            let _ = submit.join();
+                            panic!("回収票または待機エラーが不正です: {other:?}");
+                        }
+                    };
+                    submit.join().unwrap();
+                    assert_eq!(pending.worker_generation(), Some(103));
+                    assert!(registry.has_cleanup_obligations());
+                    assert_eq!(control.has_active_worker().unwrap(), !failed);
+                    let (observed_tx, observed_rx) = mpsc::channel();
+                    let collector = thread::spawn(move || {
+                        let pending = match pending.try_complete() {
+                            FrontendWorkerStopPoll::Pending(ticket) => ticket,
+                            other => panic!("TLS破棄中は回収結果がありません: {other:?}"),
+                        };
+                        let not_finished = !pending
+                            .wait_until_finished(Some(Instant::now() + Duration::from_millis(20)))
+                            .unwrap();
+                        observed_tx.send(not_finished).unwrap();
+                        assert!(pending
+                            .wait_until_finished(Some(Instant::now() + Duration::from_secs(2)))
+                            .unwrap());
+                        if poll {
+                            match pending.try_complete() {
+                                FrontendWorkerStopPoll::Completed(outcome) => outcome,
+                                other => panic!("native join完了済み: {other:?}"),
+                            }
+                        } else {
+                            pending.complete()
+                        }
+                    });
+                    let observed = observed_rx.recv_timeout(Duration::from_millis(500));
                     release_tx.send(()).unwrap();
-                    let _ = submit.join();
-                    panic!("TLS破棄中のsubmit_untilが期限付き回収票を返しませんでした");
-                };
-                submit.join().unwrap();
-                assert_eq!(control.has_active_worker().unwrap(), !failed);
-                let (observed_tx, observed_rx) = mpsc::channel();
-                let collector = thread::spawn(move || {
-                    let not_complete = pending.try_complete_cleanup().is_none();
-                    let not_finished = !pending
-                        .wait_until_cleanup(Some(Instant::now() + Duration::from_millis(20)))
-                        .unwrap();
-                    observed_tx.send(not_complete && not_finished).unwrap();
-                    assert!(pending
-                        .wait_until_cleanup(Some(Instant::now() + Duration::from_secs(2)))
-                        .unwrap());
-                    if poll {
-                        pending.try_complete_cleanup().expect("native join完了済み")
+                    let outcome = collector.join().unwrap();
+                    assert_eq!(observed, Ok(true));
+                    if failed {
+                        match outcome {
+                            FrontendWorkerStopOutcome::BackendSubmitFailed {
+                                frontend_id: actual_id,
+                                kind: actual_kind,
+                                generation: 103,
+                                failure,
+                            } => {
+                                assert_eq!((actual_id, actual_kind), (frontend_id, kind));
+                                assert_eq!(failure, expected);
+                            }
+                            other => panic!("実submit失敗結果が必要です: {other:?}"),
+                        }
                     } else {
-                        pending.complete_cleanup()
+                        assert!(matches!(
+                            outcome,
+                            FrontendWorkerStopOutcome::Completed {
+                                frontend_id: actual_id,
+                                kind: actual_kind,
+                                generation: 103,
+                                result: Ok(()),
+                                cleanup_result: Ok(()),
+                                ..
+                            } if actual_id == frontend_id && actual_kind == kind
+                        ));
                     }
-                });
-                let observed = observed_rx.recv_timeout(Duration::from_millis(500));
-                release_tx.send(()).unwrap();
-                let result = collector.join().unwrap();
-                assert_eq!(observed, Ok(true));
-                if failed {
-                    assert_eq!(result.unwrap_err(), expected);
-                } else {
-                    assert!(result.is_ok());
+                    assert!(!registry.has_cleanup_obligations());
+                    assert!(!control.has_active_worker().unwrap());
                 }
-                assert!(!control.has_active_worker().unwrap());
             }
         }
     }
@@ -3674,7 +3817,9 @@ mod tests {
                 Err(failure)
             })
             .unwrap();
-            let mut ticket = match ticket.wait_until(Instant::now()) {
+            let mut ticket = match ticket.wait_until(Instant::now(), &mut |error| {
+                panic!("unexpected join wait failure: {error:?}")
+            }) {
                 FrontendBackendSubmitWait::TimedOut(ticket) => ticket,
                 _ => panic!("blockされたsubmitは時間切れになる必要があります"),
             };
@@ -3685,7 +3830,7 @@ mod tests {
             let result = if poll {
                 let deadline = Instant::now() + Duration::from_secs(1);
                 loop {
-                    if let Some(result) = ticket.try_complete_cleanup() {
+                    if let Some(result) = ticket.try_complete_cleanup().unwrap() {
                         break result;
                     }
                     assert!(
@@ -3695,7 +3840,7 @@ mod tests {
                     thread::yield_now();
                 }
             } else {
-                ticket.complete_cleanup()
+                ticket.complete_cleanup(|error| panic!("unexpected join wait failure: {error:?}"))
             };
             let failure = result.unwrap_err();
             assert_eq!(failure, expected);

@@ -24,7 +24,7 @@ use super::backend_worker::{
     FrontendBackendSubmitWait, FrontendBackendTunePlan,
 };
 use super::live_pump::FrontendLivePumpOwner;
-use crate::runtime::thread_result_owner::ThreadResultOwner;
+use crate::runtime::thread_result_owner::{ThreadResultOwner, ThreadResultWaitFailure};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum FrontendWorkerKind {
@@ -69,6 +69,7 @@ pub enum FrontendWorkerStartError {
 #[derive(Clone, Debug)]
 pub enum FrontendWorkerDiagnostic {
     OperationFailure(HalError),
+    JoinObserverFailure(HalError),
     PanicOrJoinFailure,
 }
 
@@ -79,6 +80,24 @@ type FrontendDiagnosticWrite = dyn Fn(FrontendRuntimeId, FrontendWorkerKind, u64
 // 診断先の変更口を終端や回収票へ公開しない。
 #[derive(Clone)]
 struct FrontendDiagnosticWriter(Arc<FrontendDiagnosticWrite>);
+
+impl FrontendDiagnosticWriter {
+    fn record_wait_failure(
+        &self,
+        frontend_id: FrontendRuntimeId,
+        kind: FrontendWorkerKind,
+        generation: u64,
+        error: HalError,
+    ) {
+        FrontendDiagnosticDestination {
+            writer: self.clone(),
+            frontend_id,
+            kind,
+            generation,
+        }
+        .record(FrontendWorkerDiagnostic::JoinObserverFailure(error));
+    }
+}
 
 impl std::fmt::Debug for FrontendDiagnosticWriter {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -243,8 +262,8 @@ struct FrontendWorkerDetachedJoin {
 }
 
 impl FrontendWorkerDetachedJoin {
-    fn complete(&mut self) -> FrontendWorkerStopOutcome {
-        let (completion, exit) = self.slot.join_after_cancel();
+    fn complete(&mut self, on_wait_failure: impl FnOnce(HalError)) -> FrontendWorkerStopOutcome {
+        let (completion, exit) = self.slot.join_after_cancel(on_wait_failure);
         FrontendWorkerStopOutcome::Completed {
             frontend_id: self.frontend_id,
             kind: self.kind,
@@ -255,19 +274,24 @@ impl FrontendWorkerDetachedJoin {
         }
     }
 
-    fn try_complete(&mut self) -> Option<FrontendWorkerStopOutcome> {
-        let (completion, exit) = self.slot.completed_result()?;
-        Some(FrontendWorkerStopOutcome::Completed {
+    fn try_complete(&mut self) -> Result<Option<FrontendWorkerStopOutcome>, HalError> {
+        let Some((completion, exit)) = self.slot.completed_result()? else {
+            return Ok(None);
+        };
+        Ok(Some(FrontendWorkerStopOutcome::Completed {
             frontend_id: self.frontend_id,
             kind: self.kind,
             generation: self.generation,
             exit,
             result: completion.result,
             cleanup_result: completion.cleanup_result,
-        })
+        }))
     }
 
-    fn wait_until_finished(&self, deadline: Option<std::time::Instant>) -> Result<bool, HalError> {
+    fn wait_until_finished(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<bool, ThreadResultWaitFailure> {
         #[cfg(test)]
         if self.slot.pending_completed.is_some() {
             return Ok(true);
@@ -277,10 +301,10 @@ impl FrontendWorkerDetachedJoin {
             .thread_result
             .as_ref()
             .ok_or_else(|| {
-                HalError::internal(
+                ThreadResultWaitFailure::Terminal(HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "終了待ち中にフロントエンドワーカーの結果所有者がありません",
-                )
+                ))
             })?
             .wait_until_finished(deadline)?;
         if !finished {
@@ -300,26 +324,30 @@ struct FrontendBackendSubmitDetachedJoin {
 }
 
 impl FrontendBackendSubmitDetachedJoin {
-    fn complete(&mut self) -> FrontendWorkerStopOutcome {
+    fn complete(&mut self, on_wait_failure: impl FnOnce(HalError)) -> FrontendWorkerStopOutcome {
         FrontendWorkerStopOutcome::backend_submit_completion(
             self.frontend_id,
             self.kind,
             self.generation,
-            self.ticket.complete_cleanup(),
+            self.ticket.complete_cleanup(on_wait_failure),
         )
     }
 
-    fn try_complete(&mut self) -> Option<FrontendWorkerStopOutcome> {
-        let result = self.ticket.try_complete_cleanup()?;
-        Some(FrontendWorkerStopOutcome::backend_submit_completion(
-            self.frontend_id,
-            self.kind,
-            self.generation,
-            result,
-        ))
+    fn try_complete(&mut self) -> Result<Option<FrontendWorkerStopOutcome>, HalError> {
+        Ok(self.ticket.try_complete_cleanup()?.map(|result| {
+            FrontendWorkerStopOutcome::backend_submit_completion(
+                self.frontend_id,
+                self.kind,
+                self.generation,
+                result,
+            )
+        }))
     }
 
-    fn wait_until_finished(&self, deadline: Option<std::time::Instant>) -> Result<bool, HalError> {
+    fn wait_until_finished(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<bool, ThreadResultWaitFailure> {
         self.ticket.wait_until_cleanup(deadline)
     }
 }
@@ -363,31 +391,38 @@ impl FrontendWorkerCleanup {
         }
     }
 
-    fn complete(&mut self) -> WorkerCleanupProgress<FrontendWorkerStopOutcome> {
+    fn complete(
+        &mut self,
+        on_wait_failure: impl FnOnce(HalError),
+    ) -> WorkerCleanupProgress<FrontendWorkerStopOutcome> {
         let outcome = match self {
             Self::BackendSubmitPrepared { .. } => {
                 return WorkerCleanupProgress::Completed(FrontendWorkerStopOutcome::NotRunning);
             }
-            Self::Join(join) => join.complete(),
-            Self::BackendSubmitJoin(join) => join.complete(),
+            Self::Join(join) => join.complete(on_wait_failure),
+            Self::BackendSubmitJoin(join) => join.complete(on_wait_failure),
             Self::Failed(outcome) => outcome.share_for_recovery(),
         };
         self.finish(outcome)
     }
 
-    fn try_complete(&mut self) -> WorkerCleanupProgress<FrontendWorkerStopOutcome> {
+    fn try_complete(
+        &mut self,
+    ) -> Result<WorkerCleanupProgress<FrontendWorkerStopOutcome>, HalError> {
         let outcome = match self {
             Self::BackendSubmitPrepared { .. } => {
-                return WorkerCleanupProgress::Completed(FrontendWorkerStopOutcome::NotRunning);
+                return Ok(WorkerCleanupProgress::Completed(
+                    FrontendWorkerStopOutcome::NotRunning,
+                ));
             }
-            Self::Join(join) => join.try_complete(),
-            Self::BackendSubmitJoin(join) => join.try_complete(),
+            Self::Join(join) => join.try_complete()?,
+            Self::BackendSubmitJoin(join) => join.try_complete()?,
             Self::Failed(outcome) => Some(outcome.share_for_recovery()),
         };
-        match outcome {
+        Ok(match outcome {
             Some(outcome) => self.finish(outcome),
             None => WorkerCleanupProgress::Pending,
-        }
+        })
     }
 }
 
@@ -424,6 +459,10 @@ pub struct FrontendWorkerStopTicket {
 #[must_use = "保留中の停止票は回収または移管してください"]
 pub enum FrontendWorkerStopPoll {
     Pending(FrontendWorkerStopTicket),
+    PendingFailure {
+        ticket: FrontendWorkerStopTicket,
+        error: HalError,
+    },
     Completed(FrontendWorkerStopOutcome),
 }
 
@@ -433,10 +472,14 @@ pub enum FrontendWorkerStopPoll {
 /// fn discard(ticket: FrontendWorkerPreparedSubmitTicket) { ticket.submit_until(std::time::Instant::now()).unwrap(); }
 /// ```
 #[derive(Debug)]
-#[must_use = "期限超過時の停止票は回収または移管してください"]
+#[must_use = "保留中の停止票は回収または移管してください"]
 pub enum FrontendWorkerSubmitWait {
     Completed(Result<FrontendBackendSession, FrontendBackendSubmitFailure>),
     TimedOut(FrontendWorkerStopTicket),
+    WaitFailed {
+        ticket: FrontendWorkerStopTicket,
+        error: HalError,
+    },
 }
 
 fn cleanup_authority_failure(
@@ -534,12 +577,17 @@ impl FrontendWorkerPreparedSubmitTicket {
     pub fn submit(
         self,
     ) -> Result<Result<FrontendBackendSession, FrontendBackendSubmitFailure>, HalError> {
-        match self.submit_with(None, FrontendBackendSubmitTicket::start)? {
+        match self.submit_with(
+            None,
+            FrontendBackendSubmitTicket::start,
+            FrontendBackendSubmitTicket::wait_until,
+        )? {
             FrontendWorkerSubmitWait::Completed(result) => Ok(result),
             FrontendWorkerSubmitWait::TimedOut(_) => Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "同期フロントエンドbackend submitが保留のままです",
             )),
+            FrontendWorkerSubmitWait::WaitFailed { error, .. } => Err(error),
         }
     }
 
@@ -547,16 +595,25 @@ impl FrontendWorkerPreparedSubmitTicket {
         self,
         deadline: std::time::Instant,
     ) -> Result<FrontendWorkerSubmitWait, HalError> {
-        self.submit_with(Some(deadline), FrontendBackendSubmitTicket::start)
+        self.submit_with(
+            Some(deadline),
+            FrontendBackendSubmitTicket::start,
+            FrontendBackendSubmitTicket::wait_until,
+        )
     }
 
-    fn submit_with(
+    pub(super) fn submit_with(
         self,
         deadline: Option<std::time::Instant>,
         start: impl FnOnce(
             FrontendBackendTunePlan,
             Option<FrontendTuneRequest>,
         ) -> Result<FrontendBackendSubmitTicket, HalError>,
+        wait_until: impl FnOnce(
+            FrontendBackendSubmitTicket,
+            std::time::Instant,
+            &mut dyn FnMut(HalError),
+        ) -> FrontendBackendSubmitWait,
     ) -> Result<FrontendWorkerSubmitWait, HalError> {
         let Self {
             frontend_id,
@@ -565,6 +622,7 @@ impl FrontendWorkerPreparedSubmitTicket {
             authority,
             diagnostic_writer,
         } = self;
+        let mut pending_error = None;
         let result = authority.execute(|value| {
             // 外部処理より先に結果不明の義務を置く。巻き戻し完了を観測するまで解除しない。
             let unknown = FrontendBackendSubmitFailure::indeterminate(
@@ -600,11 +658,16 @@ impl FrontendWorkerPreparedSubmitTicket {
                     return WorkerCleanupProgress::Completed(Err(failure));
                 }
             };
-            let wait = match deadline {
-                Some(deadline) => ticket.wait_until(deadline),
-                None => FrontendBackendSubmitWait::Completed(ticket.wait()),
+            let mut on_wait_failure = |error| {
+                if let Some(writer) = &diagnostic_writer {
+                    writer.record_wait_failure(frontend_id, kind, generation, error);
+                }
             };
-            match wait {
+            let wait = match deadline {
+                Some(deadline) => wait_until(ticket, deadline, &mut on_wait_failure),
+                None => FrontendBackendSubmitWait::Completed(ticket.wait(on_wait_failure)),
+            };
+            let ticket = match wait {
                 FrontendBackendSubmitWait::Completed(result) => {
                     if let Err(failure) = &result {
                         if !failure.rollback_succeeded {
@@ -619,25 +682,26 @@ impl FrontendWorkerPreparedSubmitTicket {
                             return WorkerCleanupProgress::Quarantined(result);
                         }
                     }
-                    WorkerCleanupProgress::Completed(result)
+                    return WorkerCleanupProgress::Completed(result);
                 }
-                FrontendBackendSubmitWait::TimedOut(ticket) => {
-                    *value = FrontendWorkerCleanup::BackendSubmitJoin(
-                        FrontendBackendSubmitDetachedJoin {
-                            frontend_id,
-                            kind,
-                            generation,
-                            ticket,
-                        },
-                    );
-                    WorkerCleanupProgress::Pending
+                FrontendBackendSubmitWait::TimedOut(ticket) => ticket,
+                FrontendBackendSubmitWait::WaitFailed { ticket, error } => {
+                    pending_error = Some(error);
+                    ticket
                 }
-            }
+            };
+            *value = FrontendWorkerCleanup::BackendSubmitJoin(FrontendBackendSubmitDetachedJoin {
+                frontend_id,
+                kind,
+                generation,
+                ticket,
+            });
+            WorkerCleanupProgress::Pending
         })?;
         Ok(match result {
             WorkerCleanupRun::Completed(result) => FrontendWorkerSubmitWait::Completed(result),
             WorkerCleanupRun::Pending(authority) => {
-                FrontendWorkerSubmitWait::TimedOut(FrontendWorkerStopTicket {
+                let ticket = FrontendWorkerStopTicket {
                     diagnostic_writer,
                     kind: FrontendWorkerStopTicketKind::Retained {
                         frontend_id,
@@ -646,7 +710,11 @@ impl FrontendWorkerPreparedSubmitTicket {
                         reason: FrontendWorkerCancelReason::StopRequested,
                         authority,
                     },
-                })
+                };
+                match pending_error {
+                    Some(error) => FrontendWorkerSubmitWait::WaitFailed { ticket, error },
+                    None => FrontendWorkerSubmitWait::TimedOut(ticket),
+                }
             }
         })
     }
@@ -696,7 +764,13 @@ impl FrontendWorkerStopTicket {
                 reason,
                 authority,
             } => {
-                let failure = match authority.execute(FrontendWorkerCleanup::complete) {
+                let failure = match authority.execute(|cleanup| {
+                    cleanup.complete(|error| {
+                        if let Some(writer) = &self.diagnostic_writer {
+                            writer.record_wait_failure(frontend_id, kind, generation, error);
+                        }
+                    })
+                }) {
                     Ok(WorkerCleanupRun::Completed(outcome)) => return outcome,
                     Ok(WorkerCleanupRun::Pending(_)) => HalError::cleanup_failed(
                         "フロントエンドワーカー",
@@ -743,29 +817,52 @@ impl FrontendWorkerStopTicket {
                 generation,
                 reason,
                 authority,
-            } => match authority.execute(FrontendWorkerCleanup::try_complete) {
-                Ok(WorkerCleanupRun::Completed(outcome)) => {
-                    FrontendWorkerStopPoll::Completed(outcome)
-                }
-                Ok(WorkerCleanupRun::Pending(authority)) => FrontendWorkerStopPoll::Pending(Self {
-                    diagnostic_writer,
-                    kind: FrontendWorkerStopTicketKind::Retained {
+            } => {
+                let mut pending_error = None;
+                match authority.execute(|cleanup| match cleanup.try_complete() {
+                    Ok(progress) => progress,
+                    Err(error) => {
+                        pending_error = Some(error);
+                        WorkerCleanupProgress::Pending
+                    }
+                }) {
+                    Ok(WorkerCleanupRun::Completed(outcome)) => {
+                        FrontendWorkerStopPoll::Completed(outcome)
+                    }
+                    Ok(WorkerCleanupRun::Pending(authority)) => {
+                        if let (Some(writer), Some(error)) = (&diagnostic_writer, &pending_error) {
+                            writer.record_wait_failure(
+                                frontend_id,
+                                kind,
+                                generation,
+                                error.clone(),
+                            );
+                        }
+                        let ticket = Self {
+                            diagnostic_writer,
+                            kind: FrontendWorkerStopTicketKind::Retained {
+                                frontend_id,
+                                kind,
+                                generation,
+                                reason,
+                                authority,
+                            },
+                        };
+                        match pending_error {
+                            Some(error) => FrontendWorkerStopPoll::PendingFailure { ticket, error },
+                            None => FrontendWorkerStopPoll::Pending(ticket),
+                        }
+                    }
+                    Err(error) => FrontendWorkerStopPoll::Completed(cleanup_authority_failure(
                         frontend_id,
                         kind,
                         generation,
                         reason,
-                        authority,
-                    },
-                }),
-                Err(error) => FrontendWorkerStopPoll::Completed(cleanup_authority_failure(
-                    frontend_id,
-                    kind,
-                    generation,
-                    reason,
-                    error,
-                    diagnostic_writer,
-                )),
-            },
+                        error,
+                        diagnostic_writer,
+                    )),
+                }
+            }
         }
     }
 
@@ -775,15 +872,31 @@ impl FrontendWorkerStopTicket {
     ) -> Result<bool, HalError> {
         match &self.kind {
             FrontendWorkerStopTicketKind::Immediate(_) => Ok(true),
-            FrontendWorkerStopTicketKind::Retained { authority, .. } => {
-                authority.inspect(|cleanup| match cleanup {
+            FrontendWorkerStopTicketKind::Retained {
+                frontend_id,
+                kind,
+                generation,
+                authority,
+                ..
+            } => {
+                let result = authority.inspect(|cleanup| match cleanup {
                     FrontendWorkerCleanup::Join(join) => join.wait_until_finished(deadline),
                     FrontendWorkerCleanup::BackendSubmitJoin(join) => {
                         join.wait_until_finished(deadline)
                     }
                     FrontendWorkerCleanup::Failed(_) => Ok(true),
                     FrontendWorkerCleanup::BackendSubmitPrepared { .. } => Ok(true),
-                })?
+                })?;
+                match result {
+                    Ok(finished) => Ok(finished),
+                    Err(ThreadResultWaitFailure::Pending(error)) => {
+                        if let Some(writer) = &self.diagnostic_writer {
+                            writer.record_wait_failure(*frontend_id, *kind, *generation, error);
+                        }
+                        Ok(false)
+                    }
+                    Err(ThreadResultWaitFailure::Terminal(error)) => Err(error),
+                }
             }
         }
     }
@@ -1134,15 +1247,21 @@ impl FrontendWorkerSlot {
             .is_some_and(|owner| !owner.is_body_finished())
     }
 
-    fn completed_result(&mut self) -> Option<(FrontendWorkerCompletion, WorkerExit)> {
+    fn completed_result(
+        &mut self,
+    ) -> Result<Option<(FrontendWorkerCompletion, WorkerExit)>, HalError> {
         #[cfg(test)]
         if let Some(completed) = self.pending_completed.take() {
-            return Some(completed);
+            return Ok(Some(completed));
         }
-        let owner = self.thread_result.as_mut()?;
-        let terminal = owner.collect_terminal_if_finished()?;
+        let Some(owner) = self.thread_result.as_mut() else {
+            return Ok(None);
+        };
+        let Some(terminal) = owner.collect_terminal_if_finished()? else {
+            return Ok(None);
+        };
         self.thread_result = None;
-        Some(self.checked_terminal(terminal))
+        Ok(Some(self.checked_terminal(terminal)))
     }
 
     fn checked_terminal(
@@ -1171,7 +1290,10 @@ impl FrontendWorkerSlot {
         (completion, exit)
     }
 
-    fn join_after_cancel(&mut self) -> (FrontendWorkerCompletion, WorkerExit) {
+    fn join_after_cancel(
+        &mut self,
+        on_wait_failure: impl FnOnce(HalError),
+    ) -> (FrontendWorkerCompletion, WorkerExit) {
         #[cfg(test)]
         if let Some(completed) = self.pending_completed.take() {
             return completed;
@@ -1184,7 +1306,7 @@ impl FrontendWorkerSlot {
                 ),
             ));
         };
-        self.checked_terminal(owner.join_terminal_after_stop())
+        self.checked_terminal(owner.join_terminal_after_stop(on_wait_failure))
     }
 }
 
@@ -1544,7 +1666,7 @@ impl FrontendWorkerRegistry {
         }
         let mut remove_finished_success = false;
         if let Some(slot) = self.slots.get_mut(&key) {
-            match slot.completed_result() {
+            match slot.completed_result().expect("test worker poll") {
                 Some((
                     FrontendWorkerCompletion {
                         result: Ok(()),
@@ -1724,7 +1846,7 @@ impl FrontendWorkerRegistry {
     ) -> Option<FrontendWorkerStopOutcome> {
         let key = FrontendWorkerKey { frontend_id, kind };
         let slot = self.slots.get_mut(&key)?;
-        let (completion, exit) = slot.completed_result()?;
+        let (completion, exit) = slot.completed_result().expect("test worker poll")?;
         let generation = slot.generation;
         let retained =
             completion.cleanup_result.is_err() || slot.quarantined_live_pump.get().is_some();
@@ -1767,21 +1889,23 @@ impl FrontendWorkerRegistry {
         let keys: Vec<_> = self
             .slots
             .iter_mut()
-            .filter_map(|(key, slot)| match slot.completed_result() {
-                Some((
-                    FrontendWorkerCompletion {
-                        result: Ok(()),
-                        cleanup_result: Ok(()),
-                        ..
-                    },
-                    _exit,
-                )) => Some(*key),
-                Some(completed) => {
-                    slot.pending_completed = Some(completed);
-                    None
-                }
-                None => None,
-            })
+            .filter_map(
+                |(key, slot)| match slot.completed_result().expect("test worker poll") {
+                    Some((
+                        FrontendWorkerCompletion {
+                            result: Ok(()),
+                            cleanup_result: Ok(()),
+                            ..
+                        },
+                        _exit,
+                    )) => Some(*key),
+                    Some(completed) => {
+                        slot.pending_completed = Some(completed);
+                        None
+                    }
+                    None => None,
+                },
+            )
             .collect();
         for key in keys {
             self.slots.remove(&key);
@@ -1980,7 +2104,11 @@ mod tests {
             );
         }
         done.send(()).unwrap();
-        let (completion, exit) = registry.slots.remove(&key).unwrap().join_after_cancel();
+        let (completion, exit) = registry
+            .slots
+            .remove(&key)
+            .unwrap()
+            .join_after_cancel(|error| panic!("unexpected join wait failure: {error:?}"));
         let result = completion.result;
         assert!(
             matches!(result, Err(HalError::LockPoisoned(p)) if p.lock == RuntimeLockKind::FrontendCancelReason)
@@ -2221,6 +2349,11 @@ mod tests {
                                             ticket = pending;
                                             std::thread::yield_now();
                                         }
+                                        FrontendWorkerStopPoll::PendingFailure {
+                                            error, ..
+                                        } => {
+                                            panic!("unexpected wait failure: {error:?}");
+                                        }
                                     }
                                 }
                             } else {
@@ -2311,7 +2444,7 @@ mod tests {
                         // 自動的にExecutingに遷移した時点で実回収処理だけを一時停止する。
                         executing.send(()).unwrap();
                         wait_cleanup.recv().unwrap();
-                        cleanup.complete()
+                        cleanup.complete(|error| panic!("unexpected join wait failure: {error:?}"))
                     })
                 });
                 executing_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -2473,9 +2606,11 @@ mod tests {
             FrontendWorkerCancelReason::StopRequested,
         );
         assert!(ticket
-            .submit_with(Some(std::time::Instant::now()), |_, _| panic!(
-                "開始してはいけません"
-            ))
+            .submit_with(
+                Some(std::time::Instant::now()),
+                |_, _| panic!("開始してはいけません"),
+                FrontendBackendSubmitTicket::wait_until,
+            )
             .is_err());
         assert_eq!(
             cancellation.complete(),
@@ -2490,7 +2625,11 @@ mod tests {
             .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
             .unwrap();
         assert!(matches!(
-            ticket.submit_with(Some(std::time::Instant::now()), |_, _| panic!("中断を注入")),
+            ticket.submit_with(
+                Some(std::time::Instant::now()),
+                |_, _| panic!("中断を注入"),
+                FrontendBackendSubmitTicket::wait_until,
+            ),
             Err(HalError::WorkerCleanupFailed {
                 kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Interrupted
             })
@@ -2523,12 +2662,16 @@ mod tests {
             .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
             .unwrap();
         let result = ticket
-            .submit_with(Some(std::time::Instant::now()), |_, _| {
-                Err(HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "生成失敗",
-                ))
-            })
+            .submit_with(
+                Some(std::time::Instant::now()),
+                |_, _| {
+                    Err(HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "生成失敗",
+                    ))
+                },
+                FrontendBackendSubmitTicket::wait_until,
+            )
             .unwrap();
         assert!(matches!(
             result,
