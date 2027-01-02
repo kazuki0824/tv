@@ -121,8 +121,30 @@ pub(crate) fn quarantine_drop_leak_object(
         }
         match context.cleanup_retry_disposition(handle)? {
             AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation => {
-                context.enqueue_cleanup_retry(handle)?;
-                Ok(DropLeakQuarantineOutcome::OwnedByExistingCleanup)
+                match context.enqueue_cleanup_retry(handle) {
+                    Ok(()) => Ok(DropLeakQuarantineOutcome::OwnedByExistingCleanup),
+                    Err(
+                        error @ maleicacid_tuner_hal2_common::HalError::InvalidState {
+                            kind:
+                                maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
+                            ..
+                        },
+                    ) => {
+                        // 受付前に同世代の実回収票が到着した競合だけを完了にする。
+                        // 共有回収基盤の異常や汚染診断はこの分岐で抑止しない。
+                        match context.cleanup_retry_disposition(handle)? {
+                            AidlObjectCleanupDisposition::Closed
+                            | AidlObjectCleanupDisposition::Stale => {
+                                Ok(DropLeakQuarantineOutcome::Completed)
+                            }
+                            AidlObjectCleanupDisposition::QuarantineSupervised => {
+                                Ok(DropLeakQuarantineOutcome::SupervisedPending)
+                            }
+                            _ => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
             }
             AidlObjectCleanupDisposition::QuarantineSupervised => {
                 Ok(DropLeakQuarantineOutcome::SupervisedPending)
