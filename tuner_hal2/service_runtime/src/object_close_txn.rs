@@ -4701,6 +4701,81 @@ mod frontend_root_reopen_tests {
     }
 
     #[test]
+    fn close_and_quarantine_reject_runtime_missing_before_first_unregister() {
+        use std::sync::Mutex;
+        for quarantine in [false, true] {
+            let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+            let (demux, demux_id) = runtime
+                .lock()
+                .unwrap()
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::Demux)
+                .unwrap();
+            let filter = crate::tests::open_committed_test_filter(
+                &runtime,
+                &demux,
+                maleicacid_tuner_hal2_demux::FilterOpenType::TsRaw,
+                true,
+            );
+            let filter_id = i32::try_from(filter.public_runtime_id().0).unwrap();
+            let mut service = runtime.lock().unwrap();
+            // 正規closeの外で登録を消す故障注入。完了証跡を生成してはいけない。
+            assert!(service
+                .unregister_filter_runtime(filter_id)
+                .unwrap()
+                .is_some());
+            let (entries, fence) = if quarantine {
+                let plan = quarantine_object_drop_leak_use_case(
+                    &mut service,
+                    demux.object_id(),
+                    demux.generation(),
+                )
+                .unwrap()
+                .expect_prepared();
+                (
+                    plan.cascade_entries,
+                    ObjectCleanupExecutionFence::new(
+                        service.object_table(),
+                        demux.object_id(),
+                        demux.generation(),
+                        None,
+                    ),
+                )
+            } else {
+                let attempt = close_object_use_case(
+                    &mut service,
+                    demux.object_id(),
+                    demux.generation(),
+                    AidlObjectKind::Demux,
+                    AidlMethodCall::DemuxClose,
+                )
+                .unwrap()
+                .begin_cleanup_attempt(&mut service)
+                .unwrap();
+                (
+                    attempt.cascade_entries,
+                    ObjectCleanupExecutionFence::new(
+                        service.object_table(),
+                        demux.object_id(),
+                        demux.generation(),
+                        Some(attempt.completion.key),
+                    ),
+                )
+            };
+            assert!(!service.object_table().runtime_unregister_completed(&filter));
+            let error = ObjectRuntimeCleanupCommand::new(entries, fence)
+                .execute(&mut service)
+                .unwrap_err();
+            assert_eq!(error.step(), CleanupStep::UnregisterRuntime);
+            assert!(
+                service.query().has_demux_id(demux_id),
+                "全件preflightで他登録を維持する"
+            );
+            assert!(!service.object_table().runtime_unregister_completed(&demux));
+        }
+    }
+
+    #[test]
     fn artifact_cleanup_uses_only_issuing_table_and_current_attempt() {
         use crate::boot::CallbackArtifactCleanupResult;
 
