@@ -3646,7 +3646,7 @@ mod tests {
         auto_attempt_done
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
-        assert_eq!(owner.is_thread_finished(), Err(e11));
+        assert_eq!(owner.is_thread_finished_by(None), Err(e11));
         let (tx, rx) = mpsc::channel();
         owner.defer_result_with(
             move |result, prior| tx.send((result, prior)).unwrap(),
