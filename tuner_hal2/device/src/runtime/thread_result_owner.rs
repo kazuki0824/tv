@@ -262,7 +262,7 @@ mod tests {
         assert!(owner.wait_until_finished(None).unwrap());
         assert_eq!(
             owner.collect_terminal_if_finished(),
-            Some(WorkerTerminalResult::Normal(7))
+            Ok(Some(WorkerTerminalResult::Normal(7)))
         );
         assert!(matches!(
             owner.join_terminal_after_stop(|error| panic!(

@@ -260,14 +260,18 @@ impl core::fmt::Debug for FrontendLivePumpOwner {
     }
 }
 
+type FrontendLivePumpJoinNotice = Arc<dyn Fn(HalError) + Send + Sync>;
+
 pub struct FrontendLivePumpOwner {
     thread_result: ThreadResultOwner<Result<FrontendLivePumpReport, HalError>>,
+    join_notice: FrontendLivePumpJoinNotice,
     progress: Arc<FrontendLivePumpProgress>,
 }
 
 #[must_use = "準備済みライブTSポンプはactivateまたはjoin_after_stopで消費してください"]
 pub struct PreparedFrontendLivePump {
     thread_result: ThreadResultOwner<Result<FrontendLivePumpReport, HalError>>,
+    join_notice: FrontendLivePumpJoinNotice,
     start_gate: Arc<AtomicBool>,
     progress: Arc<FrontendLivePumpProgress>,
 }
@@ -285,6 +289,7 @@ impl FrontendLivePumpOwner {
         descriptor: FrontendLiveReaderDescriptor,
         mut reader: Box<dyn Read + Send>,
         mut sink: Box<dyn FrontendLivePacketSink>,
+        join_notice: impl Fn(HalError) + Send + Sync + 'static,
     ) -> Result<Self, HalError> {
         let progress = Arc::new(FrontendLivePumpProgress::default());
         let worker_progress = Arc::clone(&progress);
@@ -302,6 +307,7 @@ impl FrontendLivePumpOwner {
             })?;
         Ok(Self {
             thread_result,
+            join_notice: Arc::new(join_notice),
             progress,
         })
     }
@@ -311,8 +317,9 @@ impl FrontendLivePumpOwner {
         reader: Box<dyn Read + Send>,
         sink: Box<dyn FrontendLivePacketSink>,
         caller: &FrontendWorkerContext,
+        join_notice: impl Fn(HalError) + Send + Sync + 'static,
     ) -> Result<Option<PreparedFrontendLivePump>, FrontendLivePumpPrepareFailure> {
-        PreparedFrontendLivePump::start(descriptor, reader, sink, caller)
+        PreparedFrontendLivePump::start(descriptor, reader, sink, caller, Arc::new(join_notice))
     }
 
     pub fn progress(&self) -> Arc<FrontendLivePumpProgress> {
@@ -327,13 +334,18 @@ impl FrontendLivePumpOwner {
     pub fn collect_if_finished(&mut self) -> FrontendLivePumpJoinOutcome {
         match self.thread_result.collect_if_finished() {
             ThreadResultPoll::Running => FrontendLivePumpJoinOutcome::Running,
+            ThreadResultPoll::PendingFailure(error) => {
+                (self.join_notice)(error);
+                FrontendLivePumpJoinOutcome::Running
+            }
             ThreadResultPoll::Completed(result) => FrontendLivePumpJoinOutcome::Completed(result),
         }
     }
 
     pub fn join_after_stop(self) -> Result<Result<FrontendLivePumpReport, HalError>, HalError> {
         self.request_stop();
-        self.thread_result.join_after_stop()
+        self.thread_result
+            .join_after_stop(|error| (self.join_notice)(error))
     }
 }
 
@@ -347,6 +359,7 @@ impl PreparedFrontendLivePump {
         mut reader: Box<dyn Read + Send>,
         mut sink: Box<dyn FrontendLivePacketSink>,
         caller: &FrontendWorkerContext,
+        join_notice: FrontendLivePumpJoinNotice,
     ) -> Result<Option<Self>, FrontendLivePumpPrepareFailure> {
         let caller_wake = caller.clone();
         #[cfg(test)]
@@ -392,7 +405,7 @@ impl PreparedFrontendLivePump {
         if caller.cancel_requested() {
             thread_result.request_stop();
             let report = thread_result
-                .join_after_stop()
+                .join_after_stop(|error| join_notice(error))
                 .map_err(FrontendLivePumpPrepareFailure::CleanupUnconfirmed)?
                 .map_err(FrontendLivePumpPrepareFailure::Operation)?;
             debug_assert!(report.stopped_by_cancel);
@@ -409,7 +422,7 @@ impl PreparedFrontendLivePump {
 
                 thread_result.request_stop();
                 let report = thread_result
-                    .join_after_stop()
+                    .join_after_stop(|error| join_notice(error))
                     .map_err(FrontendLivePumpPrepareFailure::CleanupUnconfirmed)?
                     .map_err(FrontendLivePumpPrepareFailure::Operation)?;
                 debug_assert!(report.stopped_by_cancel);
@@ -420,6 +433,7 @@ impl PreparedFrontendLivePump {
 
         Ok(Some(Self {
             thread_result,
+            join_notice,
             start_gate,
             progress,
         }))
@@ -430,13 +444,15 @@ impl PreparedFrontendLivePump {
         self.thread_result.wake();
         FrontendLivePumpOwner {
             thread_result: self.thread_result,
+            join_notice: self.join_notice,
             progress: self.progress,
         }
     }
 
     pub fn join_after_stop(self) -> Result<Result<FrontendLivePumpReport, HalError>, HalError> {
         self.thread_result.request_stop();
-        self.thread_result.join_after_stop()
+        self.thread_result
+            .join_after_stop(|error| (self.join_notice)(error))
     }
 }
 
@@ -595,6 +611,9 @@ fn io_error_to_hal(
 
 #[cfg(test)]
 mod tests {
+    fn unexpected_join_notice(error: HalError) {
+        panic!("unexpected observer notice: {error:?}");
+    }
     use super::*;
     use maleicacid_tuner_hal2_common::FrontendRuntimeId;
     use std::io::Cursor;
@@ -622,6 +641,7 @@ mod tests {
                         Box::new(reader),
                         Box::new(sink),
                         &ctx,
+                        unexpected_join_notice,
                     )
                     .map_err(FrontendLivePumpPrepareFailure::into_error)?
                     .ok_or_else(|| {
@@ -744,6 +764,7 @@ mod tests {
                         Box::new(Cursor::new(Vec::<u8>::new())),
                         Box::new(VecSink::default()),
                         &ctx,
+                        unexpected_join_notice,
                     );
                     let report = prepared.map(|owner| owner.is_none());
                     result_tx.send(report).map_err(|_| {
@@ -835,7 +856,7 @@ mod tests {
             Ok((result, sink))
         })
         .unwrap()
-        .join_after_stop()
+        .join_after_stop(unexpected_join_notice)
         .unwrap()
     }
 
@@ -936,6 +957,7 @@ mod tests {
                 ready: Some(ready_tx),
             }),
             Box::new(VecSink::default()),
+            unexpected_join_notice,
         )
         .unwrap();
         ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -1087,7 +1109,7 @@ mod tests {
                 )
             })
             .unwrap()
-            .join_after_stop()
+            .join_after_stop(unexpected_join_notice)
             .unwrap_err();
             match error {
                 HalError::Io {
@@ -1113,6 +1135,7 @@ mod tests {
             descriptor(),
             Box::new(Cursor::new(bytes)),
             Box::new(VecSink::default()),
+            unexpected_join_notice,
         )
         .unwrap();
         let mut completed_report = None;
@@ -1146,6 +1169,7 @@ mod tests {
             descriptor(),
             Box::new(FailingReader),
             Box::new(VecSink::default()),
+            unexpected_join_notice,
         )
         .unwrap();
         let mut completed = false;
@@ -1252,6 +1276,7 @@ mod tests {
             descriptor(),
             Box::new(Cursor::new(data)),
             Box::new(SecondFails(0)),
+            unexpected_join_notice,
         )
         .unwrap();
         let progress = owner.progress();
@@ -1282,6 +1307,7 @@ mod tests {
             descriptor(),
             Box::new(PanickingReader),
             Box::new(VecSink::default()),
+            unexpected_join_notice,
         )
         .unwrap();
         let progress = owner.progress();
@@ -1301,6 +1327,7 @@ mod tests {
     #[test]
     fn live_pump_owner_missing_report_is_error() {
         let owner = FrontendLivePumpOwner {
+            join_notice: Arc::new(unexpected_join_notice),
             progress: Arc::new(FrontendLivePumpProgress::default()),
             thread_result: ThreadResultOwner::start(
                 "live-pump-owner-failure-test",
@@ -1316,6 +1343,7 @@ mod tests {
     #[test]
     fn live_pump_owner_missing_report_is_error_after_join() {
         let owner = FrontendLivePumpOwner {
+            join_notice: Arc::new(unexpected_join_notice),
             progress: Arc::new(FrontendLivePumpProgress::default()),
             thread_result: ThreadResultOwner::start(
                 "live-pump-owner-failure-test",
