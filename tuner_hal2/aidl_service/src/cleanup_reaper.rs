@@ -91,34 +91,63 @@ pub(crate) struct CleanupReaperQueue {
     idle_park_notice: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
     #[cfg(test)]
     admission_grace_notice: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
+    #[cfg(test)]
+    drop_terminal_notice: Option<
+        std::sync::mpsc::Sender<maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult<()>>,
+    >,
 }
 
 impl Drop for CleanupReaperQueue {
     fn drop(&mut self) {
+        use maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult;
         let worker = match self.runtime.lock() {
             Ok(mut owner) => owner.admission_worker.take(),
             Err(error) => {
                 log::error!("cleanup受付監督ownerの破棄中にロック汚染: {error:?}");
+                Self::record_terminal_failure(
+                    self.service_runtime.get(),
+                    "admission owner lock poison during Drop",
+                );
                 None
             }
         };
         if let Some(worker) = worker {
             worker.request_stop();
-            // 無期限joinは禁止。完了済みの場合はtyped resultを必ず検査する。
-            if worker.is_finished() {
-                match worker.join() {
-                    maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::Normal(())
-                    | maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::StopRequested => {}
-                    maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::RuntimeFailure(error) => {
+            let runtime = self.service_runtime.get().cloned();
+            #[cfg(test)]
+            let notice = self.drop_terminal_notice.take();
+            // native joinが未完なら既存の一回限りの回収へ結果受理も移管する。
+            // 初回のis_finished照会がfalseでも、唯一の物理結果を捨てない。
+            worker.defer_terminal_result(move |terminal, observer_failure| {
+                if let Some(error) = observer_failure {
+                    log::error!("cleanup受付監督workerのjoin観測失敗: {error:?}");
+                    Self::record_terminal_failure(
+                        runtime.as_ref(),
+                        "physical join observer failure during Drop",
+                    );
+                }
+                match &terminal {
+                    WorkerTerminalResult::Normal(()) | WorkerTerminalResult::StopRequested => {}
+                    WorkerTerminalResult::RuntimeFailure(error) => {
                         log::error!("cleanup受付監督workerの終了失敗: {error:?}");
-                        self.record_terminal_failure("runtime failure during Drop");
+                        Self::record_terminal_failure(
+                            runtime.as_ref(),
+                            "runtime failure during Drop",
+                        );
                     }
-                    maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::PanicOrJoinFailure => {
+                    WorkerTerminalResult::PanicOrJoinFailure => {
                         log::error!("cleanup受付監督workerのjoin/panic異常");
-                        self.record_terminal_failure("panic or join failure during Drop");
+                        Self::record_terminal_failure(
+                            runtime.as_ref(),
+                            "panic or join failure during Drop",
+                        );
                     }
                 }
-            }
+                #[cfg(test)]
+                if let Some(notice) = notice {
+                    let _ = notice.send(terminal);
+                }
+            });
         }
     }
 }
@@ -161,6 +190,8 @@ impl CleanupReaperQueue {
             idle_park_notice: std::sync::Mutex::new(None),
             #[cfg(test)]
             admission_grace_notice: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            drop_terminal_notice: None,
         }
     }
 
@@ -189,12 +220,13 @@ impl CleanupReaperQueue {
         }
     }
 
-    fn record_terminal_failure(&self, reason: &'static str) {
-        if let Some(runtime) = self
-            .service_runtime
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-        {
+    fn record_terminal_failure(
+        service_runtime: Option<
+            &Weak<std::sync::Mutex<maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime>>,
+        >,
+        reason: &'static str,
+    ) {
+        if let Some(runtime) = service_runtime.and_then(Weak::upgrade) {
             maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::mark_shared_service_critical(&runtime);
         } else {
             // service owner消滅後は、公開中のHALを停止する根拠が残っていない。
@@ -306,13 +338,39 @@ impl CleanupReaperQueue {
         use maleicacid_tuner_hal2_service_runtime::{WorkerRuntime, WorkerTerminalResult};
 
         let mut owner = self.runtime.lock().map_err(HalError::LockPoisoned)?;
-        if owner
+        let finished = match owner
             .admission_worker
             .as_ref()
-            .is_some_and(WorkerRuntime::is_finished)
+            .map(WorkerRuntime::is_finished)
+            .transpose()
         {
+            Ok(finished) => finished.unwrap_or(false),
+            Err(error) => {
+                // 回収照会の失敗から物理終了を推定しない。唯一のworkerはownerに残す。
+                drop(owner);
+                Self::record_terminal_failure(
+                    self.service_runtime.get(),
+                    "admission worker completion check failed",
+                );
+                return Err(
+                    match error.into_terminal_result::<()>("cleanup-admission") {
+                        WorkerTerminalResult::RuntimeFailure(error) => error,
+                        WorkerTerminalResult::PanicOrJoinFailure => HalError::WorkerReaperPanicked,
+                        _ => HalError::WorkerReaperUnavailable,
+                    },
+                );
+            }
+        };
+        if finished {
             if let Some(finished) = owner.admission_worker.take() {
-                match finished.join() {
+                drop(owner);
+                match finished.join(|error| {
+                    log::error!("cleanup受付監督workerのjoin観測失敗: {error:?}");
+                    Self::record_terminal_failure(
+                        self.service_runtime.get(),
+                        "admission worker join observer failure",
+                    );
+                }) {
                     WorkerTerminalResult::Normal(()) | WorkerTerminalResult::StopRequested => {
                         // 生存中のserviceで監督workerが終了した場合、過去の起床先を
                         // 別workerへ付け替えず、現行workerの異常終端として扱う。
@@ -360,7 +418,7 @@ impl CleanupReaperQueue {
             })?
             .clone();
         let weak_queue = Arc::downgrade(self);
-        let observer_context = context.clone();
+        let observer_runtime = self.service_runtime.get().cloned();
         #[cfg(test)]
         let budget = self.policy.terminal_deadline;
         let retry_delay = self.policy.retry_delays[1];
@@ -386,11 +444,14 @@ impl CleanupReaperQueue {
                         .check_health()
                         .map_err(CleanupReaperQueue::classify_enqueue_error)?;
                     let mut handed_off = false;
-                    let tasks: Vec<CleanupJob> = context.cleanup_recovery_requests()?
+                    let tasks: Vec<CleanupJob> = context
+                        .cleanup_recovery_requests()?
                         .into_iter()
                         .map(|request| CleanupJob {
                             handle: AidlObjectHandle::new(
-                                request.object_kind, request.object_id, request.generation,
+                                request.object_kind,
+                                request.object_id,
+                                request.generation,
                             ),
                             registered_at: request.requested_at,
                             execution_started_at: None,
@@ -434,7 +495,11 @@ impl CleanupReaperQueue {
                         // 既存closeが物理cleanup中ならその実行権限を奪って再実行しない。
                         let owners = match context.related_cleanup_recovery_owners(handle) {
                             Ok(owners) => owners,
-                            Err(_) if context.cleanup_retry_disposition(handle)?.recovery_settled() => {
+                            Err(_)
+                                if context
+                                    .cleanup_retry_disposition(handle)?
+                                    .recovery_settled() =>
+                            {
                                 context.finish_cleanup_recovery_admission(handle)?;
                                 continue;
                             }
@@ -507,11 +572,10 @@ impl CleanupReaperQueue {
                     WorkerTerminalResult::Normal(()) | WorkerTerminalResult::StopRequested
                 ) {
                     log::error!("cleanup受付監督workerが失敗しました: result={terminal:?}");
-                    if let Some(context) = observer_context.upgrade() {
-                        maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::mark_shared_service_critical(
-                            &context.runtime(),
-                        );
-                    }
+                    Self::record_terminal_failure(
+                        observer_runtime.as_ref(),
+                        "admission worker terminal failure",
+                    );
                 }
             },
         )
@@ -1354,41 +1418,134 @@ mod tests {
     }
 
     #[test]
-    fn failed_admission_worker_join_during_drop_marks_existing_service_critical() {
-        use maleicacid_tuner_hal2_service_runtime::{TunerServiceRuntime, WorkerRuntime};
-        use std::sync::Mutex;
+    fn admission_worker_drop_observes_terminal_without_prior_poll() {
+        use maleicacid_tuner_hal2_service_runtime::{
+            TunerServiceRuntime, WorkerRuntime, WorkerTerminalResult,
+        };
+        use std::sync::{mpsc, Mutex};
 
+        for outcome in 0..3 {
+            let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+            let failure = runtime.lock().unwrap().failure_state();
+            let mut queue =
+                CleanupReaperQueue::from_snapshot(runtime.lock().unwrap().capability_snapshot());
+            queue.bind_service_runtime(&runtime);
+            let (notice, observed) = mpsc::channel();
+            queue.drop_terminal_notice = Some(notice);
+            let (thread_path, native_thread) = mpsc::channel();
+            let worker = WorkerRuntime::spawn_observed(
+                "test-admission-drop-result".to_string(),
+                0,
+                1,
+                move |_| -> Result<(), HalError> {
+                    let path = std::fs::read_link("/proc/thread-self").unwrap();
+                    thread_path
+                        .send(std::path::Path::new("/proc").join(path))
+                        .unwrap();
+                    match outcome {
+                        0 => Ok(()),
+                        1 => Err(HalError::cleanup_failed(
+                            "admission join",
+                            "injected runtime failure",
+                        )),
+                        _ => panic!("受付監督worker panicを注入"),
+                    }
+                },
+                |_| {},
+            )
+            .unwrap();
+            // OS上でnative threadが終了するまで待つ。is_finishedには触らず、
+            // 初回のjoin照会でobserver起動だけが行われるケースを固定する。
+            let thread_path = native_thread.recv_timeout(Duration::from_secs(2)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while thread_path.exists() {
+                assert!(Instant::now() < deadline, "native thread終了を確認できない");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            queue.runtime.lock().unwrap().admission_worker = Some(worker);
+            drop(queue);
+            let terminal = observed.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                (outcome, terminal),
+                (0, WorkerTerminalResult::Normal(()))
+                    | (1, WorkerTerminalResult::RuntimeFailure(_))
+                    | (2, WorkerTerminalResult::PanicOrJoinFailure)
+            ));
+            assert_eq!(failure.snapshot().service_critical, outcome != 0);
+        }
+    }
+
+    #[test]
+    fn admission_worker_drop_hands_off_physically_pending_result_without_waiting() {
+        use maleicacid_tuner_hal2_service_runtime::{
+            TunerServiceRuntime, WorkerRuntime, WorkerTerminalResult,
+        };
+        use std::sync::{mpsc, Mutex};
+
+        struct TlsGate {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl Drop for TlsGate {
+            fn drop(&mut self) {
+                let _ = self.entered.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(5));
+            }
+        }
+        std::thread_local! {
+            static GATE: std::cell::RefCell<Option<TlsGate>> = const { std::cell::RefCell::new(None) };
+        }
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         let failure = runtime.lock().unwrap().failure_state();
-        let queue =
+        let mut queue =
             CleanupReaperQueue::from_snapshot(runtime.lock().unwrap().capability_snapshot());
         queue.bind_service_runtime(&runtime);
-        let failed = WorkerRuntime::spawn_observed(
-            "test-admission-join-failure".to_string(),
+        let (notice, observed) = mpsc::channel();
+        queue.drop_terminal_notice = Some(notice);
+        let (entered, tls_pending) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel();
+        let worker = WorkerRuntime::spawn_observed(
+            "test-admission-pending-drop".to_string(),
             0,
             1,
-            |_| -> Result<(), HalError> {
+            move |_| {
+                GATE.with(|gate| {
+                    *gate.borrow_mut() = Some(TlsGate {
+                        entered,
+                        release: wait_release,
+                    })
+                });
                 Err(HalError::cleanup_failed(
                     "admission join",
-                    "injected runtime failure",
+                    "TLS completion pending",
                 ))
             },
             |_| {},
         )
         .unwrap();
-        for _ in 0..1000 {
-            if failed.is_finished() {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert!(failed.is_finished());
-        queue.runtime.lock().unwrap().admission_worker = Some(failed);
-        drop(queue);
+        tls_pending.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.runtime.lock().unwrap().admission_worker = Some(worker);
+        let (dropped, drop_returned) = mpsc::channel();
+        let drop_thread = std::thread::spawn(move || {
+            drop(queue);
+            dropped.send(()).unwrap();
+        });
+        let returned_before_join = drop_returned.recv_timeout(Duration::from_millis(500));
+        let result_before_join = observed.try_recv();
+        let critical_before_join = failure.snapshot().service_critical;
+        release.send(()).unwrap();
+        drop_thread.join().unwrap();
         assert!(
-            failure.snapshot().service_critical,
-            "Drop中の異常join結果はSSOTへ伝播する"
+            result_before_join.is_err(),
+            "native join保留中の結果を先に確定しない"
         );
+        assert!(!critical_before_join);
+        returned_before_join.expect("Dropがnative joinを待たずに戻る");
+        assert!(matches!(
+            observed.recv_timeout(Duration::from_secs(2)).unwrap(),
+            WorkerTerminalResult::RuntimeFailure(_)
+        ));
+        assert!(failure.snapshot().service_critical);
     }
 
     #[test]
@@ -1536,7 +1693,10 @@ mod tests {
             CleanupReaperQueue::from_snapshot(runtime.lock().unwrap().capability_snapshot());
         queue.bind_service_runtime(&runtime);
         drop(runtime);
-        queue.record_terminal_failure("test join failure");
+        CleanupReaperQueue::record_terminal_failure(
+            queue.service_runtime.get(),
+            "test join failure",
+        );
     }
 
     #[test]
@@ -1728,7 +1888,7 @@ mod tests {
                 .unwrap()
                 .admission_worker
                 .as_ref()
-                .is_some_and(|worker| worker.is_finished());
+                .is_some_and(|worker| worker.is_finished().unwrap());
             assert!(!state.snapshot().service_critical);
             if (complete_owner && !pending) || (!complete_owner && pending && !worker_finished) {
                 finished = true;
@@ -1937,14 +2097,17 @@ mod tests {
             .unwrap();
         monitor.request_stop();
         for _ in 0..250 {
-            if monitor.is_finished() {
+            if monitor.is_finished().unwrap() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(monitor.is_finished(), "空き待ち監督はstopで終了する");
+        assert!(
+            monitor.is_finished().unwrap(),
+            "空き待ち監督はstopで終了する"
+        );
         assert!(matches!(
-            monitor.join(),
+            monitor.join(|failure| panic!("監督workerのjoin観測に失敗しました: {failure:?}")),
             maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::Normal(())
                 | maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::StopRequested
         ));

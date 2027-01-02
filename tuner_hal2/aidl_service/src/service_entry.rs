@@ -845,7 +845,10 @@ pub fn run_service() {
     }
     binder::ProcessState::join_thread_pool();
     monitor.request_stop();
-    match monitor.join() {
+    match monitor.join(|failure| {
+        log::error!("ServiceCritical監視workerのjoin観測に失敗しました: {failure:?}");
+        std::process::exit(1);
+    }) {
         maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::Normal(())
         | maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::StopRequested => {}
         terminal => {
