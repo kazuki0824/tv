@@ -291,6 +291,7 @@ type WorkerJoinCallback = Box<
 
 struct WorkerJoin {
     state: WorkerJoinState,
+    auto_observer_attempted: bool,
     pending_failure: Option<WorkerRuntimeOwnerFailure>,
     deferred: Option<WorkerJoinCallback>,
 }
@@ -391,6 +392,7 @@ fn start_join_observer_after_body_completion(
         let Ok(next) = wake.wait(state) else { return };
         state = next;
     }
+    state.auto_observer_attempted = true;
     let prior = state.pending_failure;
     if let Err(error) = start_observer(join, &mut state) {
         // Drop移管済みの場合は再試行の呼出元がない。原因を既存通知先へ渡す。
@@ -435,13 +437,9 @@ impl<T, E> WorkerHandle<T, E> {
         T: Send + 'static,
         E: Send + 'static,
     {
-        Self::start_with_context_and_observer(
-            name,
-            run,
-            context,
-            body_completion_signal,
-            start_join_observer,
-        )
+        Self::start_with_context_and_observer(name, run, context, body_completion_signal, |join| {
+            start_join_observer_after_body_completion(join, start_join_observer)
+        })
     }
 
     fn start_with_context_and_observer(
@@ -449,9 +447,7 @@ impl<T, E> WorkerHandle<T, E> {
         run: impl FnOnce(WorkerContext) -> Result<T, E> + Send + 'static,
         context: WorkerContext,
         body_completion_signal: impl FnOnce() + Send + 'static,
-        start_observer: impl FnOnce(&SharedWorkerJoin, &mut WorkerJoin) -> Result<(), WorkerRuntimeOwnerFailure>
-            + Send
-            + 'static,
+        start_observer: impl FnOnce(&SharedWorkerJoin) + Send + 'static,
     ) -> std::io::Result<Self>
     where
         T: Send + 'static,
@@ -468,6 +464,7 @@ impl<T, E> WorkerHandle<T, E> {
         let join = std::sync::Arc::new((
             std::sync::Mutex::new(WorkerJoin {
                 state: WorkerJoinState::Starting,
+                auto_observer_attempted: false,
                 pending_failure: None,
                 deferred: None,
             }),
@@ -508,7 +505,7 @@ impl<T, E> WorkerHandle<T, E> {
                     wake.notify_all();
                 }
             }
-            start_join_observer_after_body_completion(&join_for_thread, start_observer);
+            start_observer(&join_for_thread);
             body_completion_signal();
         })?;
         {
@@ -708,10 +705,14 @@ impl<T, E> WorkerHandle<T, E> {
         if self.is_body_finished() {
             let prior = state.pending_failure;
             if let Err(error) = start_observer(&self.join, &mut state) {
-                state.pending_failure = None;
-                drop(state);
-                callback(Err(error), prior);
-                return;
+                if state.auto_observer_attempted {
+                    state.pending_failure = None;
+                    drop(state);
+                    callback(Err(error), prior);
+                    return;
+                }
+                // 本体側の自動起動がまだ予定されている間は、最初の失敗と
+                // 一回限りの通知先を保持する。自動起動側が次の結果を確定する。
             }
         }
         state.deferred = Some(Box::new(callback));
@@ -3414,7 +3415,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_join_observer_rechecks_body_and_preserves_distinct_failures() {
+    fn deferred_join_observer_reports_failure_after_registration_or_consumed_observation() {
         use super::{
             WorkerContext, WorkerHandle, WorkerJoin, WorkerRuntime,
             WorkerRuntimeOwnerFailure as Failure, WorkerTerminalResult,
@@ -3441,48 +3442,13 @@ mod tests {
                 move || {
                     done.send(()).unwrap();
                 },
-                fail_with(11),
+                move |join| super::start_join_observer_after_body_completion(join, fail_with(11)),
             )
             .unwrap();
             (owner, release, auto_attempt_done)
         };
         let e11 = Failure::JoinObserverStartFailure { errno: Some(11) };
         let e12 = Failure::JoinObserverStartFailure { errno: Some(12) };
-
-        // Dropがjoin lockへ入る直前に実worker本体が完了し、初回起動が失敗する。
-        // retryの成否で先に生じたerrnoを上書きせず、回収結果を捏造しない。
-        for retry_error in [None, Some(11), Some(12)] {
-            let (owner, release, auto_attempt_done) = make_owner();
-            let (tx, rx) = mpsc::channel();
-            assert!(!owner.is_body_finished());
-            owner.defer_result_with(
-                move |result, prior| tx.send((result, prior)).unwrap(),
-                move || {
-                    release.send(()).unwrap();
-                    auto_attempt_done
-                        .recv_timeout(Duration::from_secs(1))
-                        .unwrap();
-                },
-                |join, state| match retry_error {
-                    Some(errno) => fail_with(errno)(join, state),
-                    None => super::start_join_observer(join, state),
-                },
-            );
-            let result = rx.recv_timeout(Duration::from_secs(1)).unwrap();
-            assert_eq!(
-                result,
-                match retry_error {
-                    None => (Ok(Ok(WorkerTerminalResult::Normal(7))), Some(e11)),
-                    Some(11) => (Err(e11), Some(e11)),
-                    Some(12) => (Err(e12), Some(e11)),
-                    _ => panic!("試験入力範囲外"),
-                }
-            );
-            assert_eq!(
-                rx.recv_timeout(Duration::from_secs(1)),
-                Err(mpsc::RecvTimeoutError::Disconnected)
-            );
-        }
 
         // callback登録時点では本体未完。初回の自動起動失敗も公開の型付き通知先へ渡る。
         let (owner, release, auto_attempt_done) = make_owner();
@@ -3506,6 +3472,167 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(1)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+        // 自動起動の失敗を既に公開照会で受理した場合、次のDrop失敗だけを通知する。
+        let (owner, release, auto_attempt_done) = make_owner();
+        release.send(()).unwrap();
+        auto_attempt_done
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(owner.is_thread_finished(), Err(e11));
+        let (tx, rx) = mpsc::channel();
+        owner.defer_result_with(
+            move |result, prior| tx.send((result, prior)).unwrap(),
+            || {},
+            fail_with(12),
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (Err(e12), None)
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn deferred_join_observer_rechecks_body_and_preserves_distinct_failures() {
+        use super::{
+            start_join_observer_after_body_completion, start_join_observer_with, SharedWorkerJoin,
+            WorkerContext, WorkerHandle, WorkerJoin, WorkerRuntimeOwnerFailure as Failure,
+            WorkerTerminalResult,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let e11 = Failure::JoinObserverStartFailure { errno: Some(11) };
+        let e12 = Failure::JoinObserverStartFailure { errno: Some(12) };
+        let handoff = Failure::JoinObserverHandoffFailure;
+        let attempt = |join: &SharedWorkerJoin,
+                       state: &mut WorkerJoin,
+                       error: Option<Failure>,
+                       attempts: &AtomicUsize| {
+            start_join_observer_with(join, state, |run| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                match error {
+                    Some(Failure::JoinObserverStartFailure { errno: Some(errno) }) => {
+                        Err(std::io::Error::from_raw_os_error(errno))
+                    }
+                    Some(Failure::JoinObserverHandoffFailure) => {
+                        // 起動した監視threadに受信側が存在せず、元のhandleが残る。
+                        drop(run);
+                        Ok(std::thread::spawn(|| {}))
+                    }
+                    None => std::thread::Builder::new().spawn(run),
+                    _ => panic!("試験入力範囲外"),
+                }
+            })
+        };
+
+        for auto_first in [false, true] {
+            for (first, second) in [
+                (Some(e11), None),
+                (Some(e11), Some(e12)),
+                (Some(e11), Some(e11)),
+                (Some(e11), Some(handoff)),
+                (Some(handoff), None),
+                (Some(handoff), Some(e11)),
+                (Some(handoff), Some(handoff)),
+                (None, Some(e12)),
+                (None, Some(handoff)),
+                (None, None),
+            ] {
+                let (release, body) = mpsc::channel();
+                let (body_ready, body_is_ready) = mpsc::channel();
+                let (auto_go, auto_wait) = mpsc::channel();
+                let (auto_done, auto_attempt_done) = mpsc::channel();
+                let (finish, exit) = mpsc::channel();
+                let (tx, rx) = mpsc::channel();
+                let attempts = Arc::new(AtomicUsize::new(0));
+                let auto_attempts = Arc::clone(&attempts);
+                let (auto_error, drop_error) = if auto_first {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                let owner = WorkerHandle::start_with_context_and_observer(
+                    "deferred-join-order".into(),
+                    move |_| {
+                        body.recv_timeout(Duration::from_secs(2)).unwrap();
+                        Ok::<_, ()>(WorkerTerminalResult::Normal(7))
+                    },
+                    WorkerContext::new(),
+                    move || {
+                        auto_done.send(()).unwrap();
+                        exit.recv_timeout(Duration::from_secs(2)).unwrap();
+                    },
+                    move |join| {
+                        // 実workerの本体完了flag公開後、join lockを得る前に順序を固定する。
+                        body_ready.send(()).unwrap();
+                        auto_wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                        start_join_observer_after_body_completion(join, |join, state| {
+                            attempt(join, state, auto_error, &auto_attempts)
+                        });
+                    },
+                )
+                .unwrap();
+                assert!(!owner.is_body_finished());
+                owner.defer_result_with(
+                    move |result, prior| tx.send((result, prior)).unwrap(),
+                    || {
+                        // Dropがjoin lockへ入る直前に本体を終了させる。
+                        release.send(()).unwrap();
+                        body_is_ready.recv_timeout(Duration::from_secs(1)).unwrap();
+                        if auto_first {
+                            auto_go.send(()).unwrap();
+                            auto_attempt_done
+                                .recv_timeout(Duration::from_secs(1))
+                                .unwrap();
+                        }
+                    },
+                    |join, state| attempt(join, state, drop_error, &attempts),
+                );
+                let before_auto = if auto_first {
+                    None
+                } else {
+                    // Drop先行失敗も通知先を消費せず、実workerが続けて結果を確定する。
+                    let observed = (rx.try_recv(), attempts.load(Ordering::Relaxed));
+                    auto_go.send(()).unwrap();
+                    auto_attempt_done
+                        .recv_timeout(Duration::from_secs(1))
+                        .unwrap();
+                    Some(observed)
+                };
+                let (expected, before_exit) = match (first, second) {
+                    (Some(prior), Some(error)) => ((Err(error), Some(prior)), None),
+                    (prior, _) => (
+                        (Ok(Ok(WorkerTerminalResult::Normal(7))), prior),
+                        Some(rx.try_recv()),
+                    ),
+                };
+                finish.send(()).unwrap();
+                if let Some(observed) = before_auto {
+                    assert_eq!(observed, (Err(mpsc::TryRecvError::Empty), 1));
+                }
+                if let Some(observed) = before_exit {
+                    assert_eq!(observed, Err(mpsc::TryRecvError::Empty));
+                }
+                assert_eq!(
+                    attempts.load(Ordering::Relaxed),
+                    if first.is_some() { 2 } else { 1 }
+                );
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                    expected,
+                    "起動順={auto_first}, 初回={first:?}, 次回={second:?}"
+                );
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_secs(1)),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                );
+            }
+        }
     }
 
     #[test]
@@ -3564,6 +3691,7 @@ mod tests {
                 let join = Arc::new((
                     Mutex::new(WorkerJoin {
                         state: WorkerJoinState::Ready(std::thread::spawn(|| {})),
+                        auto_observer_attempted: true,
                         pending_failure: None,
                         deferred: None,
                     }),
