@@ -278,6 +278,8 @@ AIDL cleanup reaperの容量満杯時、`aidl_service/src/cleanup_reaper.rs::Cle
 
 物理joinの終了観測時刻は既存の`WorkerJoinState::Joined`に結果とともに保持する。Frontendの期限付きstop票の収集・同期投入待機、DVR監督の回収照会は同一のjoin結果を参照し、期限判定に再照会の実行時刻を使わない。期限経過後の回収は同じ票から実結果を受理し、別の回収所有者を追加しない。
 
+回収予約の解放時刻は`WorkerRuntimeReaperPending::release_group`で既存groupに確定し、照会中の呼出元だけがその証跡を保持する。DVR完了票の受理時刻は`ObjectCloseTxn`の現行object登録内に保持し、次の正規起動またはobject消滅で置換する。両経路の期限判定は`WorkerRuntime::wait_for_reaper_release`に接続し、別の回収台帳は持たない。
+
 ワーカー管理部の失敗から`HalError`への型付き変換は`control/src/lib.rs::WorkerRuntimeOwnerFailure::into_hal`に集約する。終端への接続は`into_terminal_result`でpanic／joinの分類を維持し、それ以外を同じ変換へ委ねる。device adapterはその終端種別を保持して渡し、診断分類は既存の`WorkerFailureClassifier`へ接続する。
 
 論理契約は`../TUNER_HAL_DESIGN_JA.md`の「0-S-1. 設計原則」、0-S-3Bの`WorkerRuntime`および`WorkerFailureClassifier`、「診断可観測性の固定」を正とする。型付き情報の伝達、ロック操作、回収ワーカーの接続手順は`CODE_CONVENTION.md`の§1・§2・§12・§13を参照する。
