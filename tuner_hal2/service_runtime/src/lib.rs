@@ -1722,7 +1722,7 @@ mod tests {
             guard
                 .install_filter_event_dispatcher(Arc::new(NoopFilterEventDispatcher))
                 .unwrap();
-            let demux = guard.allocate_demux_runtime().unwrap();
+            let demux = guard.transact_allocate_demux_runtime().unwrap();
             guard
                 .set_demux_frontend_data_source(demux.id.0, 1_000_000)
                 .unwrap();
@@ -3424,7 +3424,7 @@ mod tests {
     }
 
     fn configured_playback_dvr(runtime: &mut TunerServiceRuntime, demux_id: i32) -> i32 {
-        let dvr = runtime.allocate_dvr_runtime(demux_id).unwrap();
+        let dvr = runtime.transact_allocate_dvr_runtime(demux_id).unwrap();
         runtime
             .register_demux_dvr_runtime(
                 demux_id,
@@ -3437,7 +3437,7 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_dvr_runtime_request(
+            .transact_configure_dvr_runtime_request(
                 dvr.id.0,
                 DvrConfigureRequest {
                     kind: DvrConfigureKind::Playback,
@@ -3462,7 +3462,7 @@ mod tests {
             "/dev/px4video0",
             None,
         )]);
-        let demux = runtime.allocate_demux_runtime().unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
@@ -3489,7 +3489,7 @@ mod tests {
             "/dev/px4video0",
             None,
         )]);
-        let demux = runtime.allocate_demux_runtime().unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
         let dvr_id = configured_playback_dvr(&mut runtime, demux.id.0);
         runtime.transact_start_dvr_runtime(dvr_id).unwrap();
 
@@ -3526,7 +3526,7 @@ mod tests {
             guard
                 .install_filter_event_dispatcher(Arc::new(NoopFilterEventDispatcher))
                 .unwrap();
-            let demux = guard.allocate_demux_runtime().unwrap();
+            let demux = guard.transact_allocate_demux_runtime().unwrap();
             let before = guard
                 .registry()
                 .demux_runtime(demux.id)
@@ -4010,8 +4010,10 @@ mod tests {
     #[test]
     fn attach_dvr_filter_maps_non_record_filter_to_invalid_argument() {
         let mut runtime = TunerServiceRuntime::new();
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -4024,7 +4026,7 @@ mod tests {
             )
             .unwrap();
 
-        let dvr = runtime.allocate_dvr_runtime(demux.id.0).unwrap();
+        let dvr = runtime.transact_allocate_dvr_runtime(demux.id.0).unwrap();
         runtime
             .register_demux_dvr_runtime(
                 demux.id.0,
@@ -4037,7 +4039,7 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_dvr_runtime_request(
+            .transact_configure_dvr_runtime_request(
                 dvr.id.0,
                 DvrConfigureRequest {
                     kind: DvrConfigureKind::Record,
@@ -4069,8 +4071,10 @@ mod tests {
     #[test]
     fn record_filter_data_size_delay_hint_is_accepted() {
         let mut runtime = TunerServiceRuntime::new();
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -4084,7 +4088,7 @@ mod tests {
             .unwrap();
 
         runtime
-            .set_filter_delay_hint_request(
+            .transact_set_filter_delay_hint_request(
                 filter.id.0,
                 FilterDelayHintRequest {
                     kind: FilterDelayHintKind::DataSizeDelayBytes,
@@ -4144,13 +4148,13 @@ mod tests {
         {
             let mut guard = runtime.lock().unwrap();
             guard
-                .configure_filter_runtime_request(
+                .transact_configure_filter_runtime_request(
                     subtitle.filter_id,
                     configured_pes_filter_config(304),
                 )
                 .unwrap();
             guard
-                .configure_filter_runtime_request(
+                .transact_configure_filter_runtime_request(
                     superimpose.filter_id,
                     configured_pes_filter_config(312),
                 )
@@ -4229,8 +4233,10 @@ mod tests {
     #[test]
     fn playback_dvr_filter_link_is_typed_unavailable() {
         let mut runtime = TunerServiceRuntime::new();
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -4242,7 +4248,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let dvr = runtime.allocate_dvr_runtime(demux.id.0).unwrap();
+        let dvr = runtime.transact_allocate_dvr_runtime(demux.id.0).unwrap();
         runtime
             .register_demux_dvr_runtime(
                 demux.id.0,
@@ -4255,7 +4261,7 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_dvr_runtime_request(
+            .transact_configure_dvr_runtime_request(
                 dvr.id.0,
                 DvrConfigureRequest {
                     kind: DvrConfigureKind::Playback,
@@ -4322,8 +4328,10 @@ mod tests {
     #[test]
     fn descrambler_key_clear_without_key_keeps_bound_demux_and_pid_claims() {
         let mut runtime = TunerServiceRuntime::new();
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -4332,11 +4340,18 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(200))
+            .transact_configure_filter_runtime_request(
+                filter.id.0,
+                configured_pes_filter_config(200),
+            )
             .unwrap();
 
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
@@ -4367,14 +4382,19 @@ mod tests {
     #[test]
     fn descrambler_failed_source_call_consumes_the_one_shot_binding_attempt() {
         let mut runtime = TunerServiceRuntime::new();
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
 
         let first = runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, 99_999)
             .unwrap_err();
         assert!(matches!(first, HalError::InvalidArgument { .. }));
         let second = runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap_err();
         assert!(matches!(second, HalError::InvalidState { .. }));
@@ -4399,7 +4419,10 @@ mod tests {
     #[test]
     fn descrambler_non_void_key_requires_a_live_bound_demux() {
         let mut runtime = TunerServiceRuntime::new();
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         let token_bytes = vec![0x40; 8];
         let token = DescramblerKeyToken::try_from_bytes(token_bytes.clone()).unwrap();
         runtime
@@ -4429,14 +4452,18 @@ mod tests {
     #[test]
     fn descrambler_clear_key_token_release_failure_quarantines_and_fails_api() {
         let mut runtime = TunerServiceRuntime::new();
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         let token_bytes = vec![0x41; 8];
         let token = DescramblerKeyToken::try_from_bytes(token_bytes.clone()).unwrap();
         runtime
             .register_descrambler_key_token(token.clone())
             .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
@@ -4470,8 +4497,11 @@ mod tests {
     #[test]
     fn descrambler_replace_key_release_failure_quarantines_and_fails_api() {
         let mut runtime = TunerServiceRuntime::new();
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         let old_token_bytes = vec![0x42; 8];
         let old_token = DescramblerKeyToken::try_from_bytes(old_token_bytes.clone()).unwrap();
         let new_token_bytes = vec![0x43; 8];
@@ -4483,6 +4513,7 @@ mod tests {
             .register_descrambler_key_token(new_token.clone())
             .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
@@ -4518,8 +4549,10 @@ mod tests {
     fn descrambler_non_null_source_pid_input_range_preserves_diagnostic_phase_and_identity() {
         use maleicacid_tuner_hal2_common::{HalInvalidArgumentKind, HalInvalidStateKind};
         let mut runtime = TunerServiceRuntime::new();
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -4528,12 +4561,19 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(0x1fff))
+            .transact_configure_filter_runtime_request(
+                filter.id.0,
+                configured_pes_filter_config(0x1fff),
+            )
             .unwrap();
         for bound in [false, true] {
-            let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+            let descrambler = runtime
+                .descrambler_mutation_context()
+                .allocate_descrambler_runtime()
+                .unwrap();
             if bound {
                 runtime
+                    .descrambler_mutation_context()
                     .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
                     .unwrap();
             }
@@ -4598,9 +4638,11 @@ mod tests {
     #[test]
     fn descrambler_add_pid_rejects_source_filter_from_other_demux() {
         let mut runtime = TunerServiceRuntime::new();
-        let owner_demux = runtime.allocate_demux_runtime().unwrap();
-        let other_demux = runtime.allocate_demux_runtime().unwrap();
-        let filter = runtime.allocate_filter_runtime(other_demux.id.0).unwrap();
+        let owner_demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let other_demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(other_demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 other_demux.id.0,
@@ -4609,11 +4651,18 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(200))
+            .transact_configure_filter_runtime_request(
+                filter.id.0,
+                configured_pes_filter_config(200),
+            )
             .unwrap();
 
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, owner_demux.id.0)
             .unwrap();
         let err = runtime
@@ -4639,8 +4688,10 @@ mod tests {
     #[test]
     fn descrambler_add_pid_rejects_pid_claimed_by_other_session() {
         let mut runtime = TunerServiceRuntime::new();
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -4649,15 +4700,26 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(200))
+            .transact_configure_filter_runtime_request(
+                filter.id.0,
+                configured_pes_filter_config(200),
+            )
             .unwrap();
 
-        let first = runtime.allocate_descrambler_runtime().unwrap();
-        let second = runtime.allocate_descrambler_runtime().unwrap();
+        let first = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
+        let second = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(first.id.0, demux.id.0)
             .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(second.id.0, demux.id.0)
             .unwrap();
         runtime
@@ -4678,9 +4740,13 @@ mod tests {
     #[test]
     fn descrambler_set_key_token_records_cas_unavailable_diagnostic() {
         let mut runtime = TunerServiceRuntime::new();
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
 
@@ -4704,7 +4770,10 @@ mod tests {
     #[test]
     fn descrambler_set_key_token_rejects_empty_and_invalid_length_tokens() {
         let mut runtime = TunerServiceRuntime::new();
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
 
         let empty_err = runtime
             .set_descrambler_key_token(descrambler.id.0, &[])
@@ -4743,14 +4812,18 @@ mod tests {
     #[test]
     fn descrambler_set_key_token_rejects_expired_tokens() {
         let mut runtime = TunerServiceRuntime::new();
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         let token_bytes = vec![9, 9, 9, 9, 9, 9, 9, 9];
         let token = DescramblerKeyToken::try_from_bytes(token_bytes.clone()).unwrap();
         runtime
             .register_descrambler_key_token(token.clone())
             .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
@@ -4784,11 +4857,13 @@ mod tests {
             "/dev/px4video0",
             None,
         )]);
-        let demux = runtime.allocate_demux_runtime().unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -4797,10 +4872,17 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(200))
+            .transact_configure_filter_runtime_request(
+                filter.id.0,
+                configured_pes_filter_config(200),
+            )
             .unwrap();
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
@@ -4844,11 +4926,13 @@ mod tests {
             "/dev/px4video0",
             None,
         )]);
-        let demux = runtime.allocate_demux_runtime().unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -4857,10 +4941,17 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(200))
+            .transact_configure_filter_runtime_request(
+                filter.id.0,
+                configured_pes_filter_config(200),
+            )
             .unwrap();
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
@@ -4881,7 +4972,7 @@ mod tests {
             raw: false,
         });
         runtime
-            .configure_filter_runtime_request(filter.id.0, reconfigured)
+            .transact_configure_filter_runtime_request(filter.id.0, reconfigured)
             .unwrap();
         assert!(
             runtime
@@ -4923,7 +5014,7 @@ mod tests {
             "/dev/px4video0",
             None,
         )]);
-        let demux = runtime.allocate_demux_runtime().unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
@@ -4955,11 +5046,13 @@ mod tests {
             "/dev/px4video0",
             None,
         )]);
-        let demux = runtime.allocate_demux_runtime().unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -4968,10 +5061,17 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(200))
+            .transact_configure_filter_runtime_request(
+                filter.id.0,
+                configured_pes_filter_config(200),
+            )
             .unwrap();
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
@@ -4979,7 +5079,10 @@ mod tests {
             .add_non_null_source(descrambler.id, 200, filter.id)
             .unwrap();
         runtime
-            .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(201))
+            .transact_configure_filter_runtime_request(
+                filter.id.0,
+                configured_pes_filter_config(201),
+            )
             .unwrap();
 
         runtime
@@ -5011,11 +5114,13 @@ mod tests {
             "/dev/px4video0",
             None,
         )]);
-        let demux = runtime.allocate_demux_runtime().unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -5024,7 +5129,10 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(200))
+            .transact_configure_filter_runtime_request(
+                filter.id.0,
+                configured_pes_filter_config(200),
+            )
             .unwrap();
         runtime.transact_start_filter_runtime(filter.id.0).unwrap();
 
@@ -5040,8 +5148,12 @@ mod tests {
                 Arc::new(SharedTestKeyReference(Mutex::new(Some(key_slot.clone())))),
             )
             .unwrap();
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
@@ -5232,7 +5344,7 @@ mod tests {
         runtime
             .install_filter_event_dispatcher(Arc::new(DispatchCount(Arc::clone(&wakes))))
             .unwrap();
-        let initial_demux = runtime.allocate_demux_runtime().unwrap();
+        let initial_demux = runtime.transact_allocate_demux_runtime().unwrap();
         runtime
             .set_demux_frontend_data_source(initial_demux.id.0, frontend_id)
             .unwrap();
@@ -5256,7 +5368,7 @@ mod tests {
             .unwrap();
         // descriptor取得後・pump生成前の最後のDemux切断。
         runtime
-            .unregister_demux_runtime(initial_demux.id.0)
+            .transact_unregister_demux_runtime(initial_demux.id.0)
             .unwrap();
         let runtime = Arc::new(Mutex::new(runtime));
         let (entered, waiting) = mpsc::channel();
@@ -5290,7 +5402,7 @@ mod tests {
 
         let demux = {
             let mut guard = runtime.lock().unwrap();
-            let demux = guard.allocate_demux_runtime().unwrap();
+            let demux = guard.transact_allocate_demux_runtime().unwrap();
             guard
                 .set_demux_frontend_data_source(demux.id.0, frontend_id)
                 .unwrap();
@@ -5304,7 +5416,7 @@ mod tests {
         runtime
             .lock()
             .unwrap()
-            .unregister_demux_runtime(demux.id.0)
+            .transact_unregister_demux_runtime(demux.id.0)
             .unwrap();
         send.send(Ok(batch.clone())).unwrap();
         next_read();
@@ -5312,7 +5424,7 @@ mod tests {
 
         {
             let mut guard = runtime.lock().unwrap();
-            let demux = guard.allocate_demux_runtime().unwrap();
+            let demux = guard.transact_allocate_demux_runtime().unwrap();
             guard
                 .set_demux_frontend_data_source(demux.id.0, frontend_id)
                 .unwrap();
@@ -5374,11 +5486,13 @@ mod tests {
             "/dev/px4video0",
             None,
         )]);
-        let demux = runtime.allocate_demux_runtime().unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -5387,7 +5501,10 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(200))
+            .transact_configure_filter_runtime_request(
+                filter.id.0,
+                configured_pes_filter_config(200),
+            )
             .unwrap();
         runtime.transact_start_filter_runtime(filter.id.0).unwrap();
 
@@ -5403,8 +5520,12 @@ mod tests {
             .registry_mut_for_test()
             .publish_descrambler_key_resolution(token, reference.clone())
             .unwrap();
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
@@ -5467,8 +5588,10 @@ mod tests {
     #[test]
     fn demux_owner_loss_cleans_bound_descrambler_session() {
         let mut runtime = TunerServiceRuntime::new();
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -5477,10 +5600,17 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(200))
+            .transact_configure_filter_runtime_request(
+                filter.id.0,
+                configured_pes_filter_config(200),
+            )
             .unwrap();
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
@@ -5489,7 +5619,7 @@ mod tests {
             .unwrap();
 
         assert!(runtime
-            .unregister_demux_runtime(demux.id.0)
+            .transact_unregister_demux_runtime(demux.id.0)
             .unwrap()
             .is_some());
 
@@ -5505,8 +5635,10 @@ mod tests {
     #[test]
     fn descrambler_remove_pid_rejects_stale_source_filter_generation() {
         let mut runtime = TunerServiceRuntime::new();
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -5515,11 +5647,18 @@ mod tests {
             )
             .unwrap();
         runtime
-            .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(200))
+            .transact_configure_filter_runtime_request(
+                filter.id.0,
+                configured_pes_filter_config(200),
+            )
             .unwrap();
 
-        let descrambler = runtime.allocate_descrambler_runtime().unwrap();
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
         runtime
+            .descrambler_mutation_context()
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
@@ -5540,7 +5679,7 @@ mod tests {
             raw: false,
         });
         runtime
-            .configure_filter_runtime_request(filter.id.0, reconfigured)
+            .transact_configure_filter_runtime_request(filter.id.0, reconfigured)
             .unwrap();
         assert!(
             runtime

@@ -10270,7 +10270,7 @@ mod scan_contract_tests {
         assert!(runtime
             .lock()
             .unwrap()
-            .unregister_demux_runtime(demux_id)
+            .transact_unregister_demux_runtime(demux_id)
             .unwrap()
             .is_some());
 
@@ -10368,7 +10368,7 @@ mod scan_contract_tests {
         assert!(runtime
             .lock()
             .unwrap()
-            .unregister_demux_runtime(demux_id)
+            .transact_unregister_demux_runtime(demux_id)
             .unwrap()
             .is_some());
 
@@ -10448,7 +10448,7 @@ mod scan_contract_tests {
         assert!(runtime
             .lock()
             .unwrap()
-            .unregister_demux_runtime(demux_id)
+            .transact_unregister_demux_runtime(demux_id)
             .unwrap()
             .is_some());
 
@@ -10629,7 +10629,7 @@ mod scan_contract_tests {
         assert!(runtime
             .lock()
             .unwrap()
-            .unregister_demux_runtime(demux_id)
+            .transact_unregister_demux_runtime(demux_id)
             .unwrap()
             .is_some());
         start_guard.release();
@@ -11229,7 +11229,7 @@ mod scan_contract_tests {
             service
                 .set_demux_frontend_data_source(demux.0, frontend_id.0)
                 .unwrap();
-            let first_filter = service.allocate_filter_runtime(demux.0).unwrap();
+            let first_filter = service.transact_allocate_filter_runtime(demux.0).unwrap();
             service
                 .register_demux_filter_runtime(
                     demux.0,
@@ -11246,7 +11246,7 @@ mod scan_contract_tests {
                 service
                     .set_demux_frontend_data_source(other.0, frontend_id.0)
                     .unwrap();
-                let filter = service.allocate_filter_runtime(other.0).unwrap();
+                let filter = service.transact_allocate_filter_runtime(other.0).unwrap();
                 service
                     .register_demux_filter_runtime(
                         other.0,
@@ -11638,7 +11638,7 @@ mod scan_contract_tests {
             service
                 .set_demux_frontend_data_source(demux.0, frontend_id.0)
                 .unwrap();
-            let filter = service.allocate_filter_runtime(demux.0).unwrap();
+            let filter = service.transact_allocate_filter_runtime(demux.0).unwrap();
             service
                 .register_demux_filter_runtime(
                     demux.0,
@@ -11655,7 +11655,7 @@ mod scan_contract_tests {
                 service
                     .set_demux_frontend_data_source(other.0, frontend_id.0)
                     .unwrap();
-                let filter = service.allocate_filter_runtime(other.0).unwrap();
+                let filter = service.transact_allocate_filter_runtime(other.0).unwrap();
                 service
                     .register_demux_filter_runtime(
                         other.0,
@@ -11893,7 +11893,8 @@ mod scan_contract_tests {
                                 .set_demux_frontend_data_source(demux.0, frontend_id.0)
                                 .unwrap();
                             let filter_id = if filter {
-                                let entry = service.allocate_filter_runtime(demux.0).unwrap();
+                                let entry =
+                                    service.transact_allocate_filter_runtime(demux.0).unwrap();
                                 let open_type = if retained_bytes {
                                     FilterOpenType::TsRaw
                                 } else {
@@ -11912,7 +11913,7 @@ mod scan_contract_tests {
                                     .unwrap();
                                 if retained_bytes {
                                     service
-                                        .configure_filter_runtime_request(
+                                        .transact_configure_filter_runtime_request(
                                             entry.id.0,
                                             FilterConfig {
                                                 open_type,
@@ -11928,7 +11929,7 @@ mod scan_contract_tests {
                                 None
                             };
                             if let Some(kind) = dvr {
-                                let entry = service.allocate_dvr_runtime(demux.0).unwrap();
+                                let entry = service.transact_allocate_dvr_runtime(demux.0).unwrap();
                                 service
                                     .register_demux_dvr_runtime(
                                         demux.0,
@@ -12199,7 +12200,9 @@ mod scan_contract_tests {
                 MissingBoundDemux::ObjectThenRuntime => (Some(i32::MAX), Some(0)),
             };
             if let Some(id) = missing_object {
-                service.allocate_demux_runtime_for_public_id(id).unwrap();
+                service
+                    .transact_allocate_demux_runtime_for_public_id(id)
+                    .unwrap();
             }
             for id in missing_runtime.into_iter().chain(missing_object) {
                 let registry = service.registry_mut_for_test();

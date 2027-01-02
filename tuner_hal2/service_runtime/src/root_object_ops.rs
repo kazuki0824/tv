@@ -27,7 +27,7 @@ fn unregister_demux_runtime_for_open_rollback(
     demux_id: i32,
     context: &'static str,
 ) -> Result<(), HalError> {
-    match runtime.unregister_demux_runtime(demux_id) {
+    match runtime.transact_unregister_demux_runtime(demux_id) {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(HalError::cleanup_failed(
             context,
@@ -42,7 +42,10 @@ fn unregister_descrambler_runtime_for_open_rollback(
     descrambler_id: i32,
     context: &'static str,
 ) -> Result<(), HalError> {
-    match runtime.unregister_descrambler_runtime(descrambler_id) {
+    match runtime
+        .descrambler_session_cleanup_txn()
+        .unregister_runtime(descrambler_id)
+    {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(HalError::cleanup_failed(
             context,
@@ -262,7 +265,7 @@ impl RootOpenTxn<'_> {
     ) -> Result<RuntimeObjectEntry, HalError> {
         let entry = self
             .runtime
-            .allocate_demux_runtime_for_public_id(demux_id)
+            .transact_allocate_demux_runtime_for_public_id(demux_id)
             .map_err(|error| {
                 registry_commit_error_to_hal(error, "demux runtime allocation failed")
             })?;
@@ -283,6 +286,7 @@ impl RootOpenTxn<'_> {
     fn prepare_descrambler_root_object(&mut self) -> Result<RuntimeObjectEntry, HalError> {
         let entry = self
             .runtime
+            .descrambler_mutation_context()
             .allocate_descrambler_runtime()
             .map_err(|error| {
                 registry_commit_error_to_hal(error, "descrambler runtime allocation failed")
@@ -381,7 +385,9 @@ impl RootOpenTxn<'_> {
                 return Err(HalError::Unsupported("injected handle preparation failure"));
             }
             // Preparedで割り当てたkind/id/generationはcommitで変化しない。
-            self.runtime.open_lnb_for_public_id(lnb_id)?;
+            self.runtime
+                .lnb_mutation_context()
+                .open_lnb_for_public_id(lnb_id)?;
             self.runtime
                 .object_table_mut()
                 .commit_prepared(entry.object_id, entry.generation)
@@ -543,7 +549,10 @@ mod tests {
                         .unwrap(),
                 )
             };
-            assert!(runtime.unregister_demux_runtime(id).unwrap().is_some());
+            assert!(runtime
+                .transact_unregister_demux_runtime(id)
+                .unwrap()
+                .is_some());
             assert_resource(&runtime, &old, false);
             let pending = runtime
                 .object_table()
@@ -650,7 +659,9 @@ mod tests {
     #[test]
     fn demux_open_skips_registry_only_allocation() {
         let mut runtime = shared_power_profile_runtime(LnbRegistryProfile::Px4Device15VOnly);
-        runtime.allocate_demux_runtime_for_public_id(1).unwrap();
+        runtime
+            .transact_allocate_demux_runtime_for_public_id(1)
+            .unwrap();
         assert!(matches!(
             runtime
                 .root_open_txn()
@@ -786,7 +797,12 @@ mod tests {
                 RootOpenRequest::Demux | RootOpenRequest::DemuxById(_) => {
                     assert_eq!(id, 1);
                     assert_eq!(
-                        runtime.unregister_demux_runtime(id).unwrap().unwrap().id.0,
+                        runtime
+                            .transact_unregister_demux_runtime(id)
+                            .unwrap()
+                            .unwrap()
+                            .id
+                            .0,
                         id
                     );
                     assert!(runtime
@@ -801,7 +817,8 @@ mod tests {
                 RootOpenRequest::Descrambler => {
                     assert_eq!(
                         runtime
-                            .unregister_descrambler_runtime(id)
+                            .descrambler_session_cleanup_txn()
+                            .unregister_runtime(id)
                             .unwrap()
                             .unwrap()
                             .id

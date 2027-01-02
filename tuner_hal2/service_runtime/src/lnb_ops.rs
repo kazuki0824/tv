@@ -82,14 +82,6 @@ impl TunerServiceRuntime {
         ))
     }
 
-    pub(crate) fn open_lnb_for_public_id(&mut self, lnb_id: i32) -> Result<(), HalError> {
-        self.lnb_mutation_context().open_lnb_for_public_id(lnb_id)
-    }
-
-    pub(crate) fn record_lnb_drop_leak(&mut self, lnb_id: i32) -> Result<(), HalError> {
-        self.lnb_mutation_context().record_lnb_drop_leak(lnb_id)
-    }
-
     #[cfg(test)]
     fn execute_lnb_control_for_test<F>(&mut self, lnb_id: i32, prepare: F) -> Result<(), HalError>
     where
@@ -256,7 +248,7 @@ pub fn record_lnb_drop_leak_after_domain_cleanup_command(
                 "LNB drop-leak object changed runtime id before record",
             ));
         }
-        guard.record_lnb_drop_leak(lnb_id)
+        guard.lnb_mutation_context().record_lnb_drop_leak(lnb_id)
     })
 }
 
@@ -1157,9 +1149,15 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                                 peer.0,
                                 LnbVoltageRequest::Voltage15V,
                             );
-                            service.record_lnb_drop_leak(peer.0).unwrap();
+                            service
+                                .lnb_mutation_context()
+                                .record_lnb_drop_leak(peer.0)
+                                .unwrap();
                         }
-                        _ => service.record_lnb_drop_leak(peer.0).unwrap(),
+                        _ => service
+                            .lnb_mutation_context()
+                            .record_lnb_drop_leak(peer.0)
+                            .unwrap(),
                     }
                     let peer_before = service.registry().lnb_runtime(peer).unwrap().generation();
                     let target_before =
@@ -1584,7 +1582,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .lnb_mutation_context()
                     .prepare_lnb_lifecycle_close(lnb_id, LnbLifecycleReason::PublicClose)
                     .unwrap();
-                assert!(service.record_lnb_drop_leak(lnb_id.0).is_err());
+                assert!(service
+                    .lnb_mutation_context()
+                    .record_lnb_drop_leak(lnb_id.0)
+                    .is_err());
                 let runtime = service.registry().lnb_runtime(lnb_id).unwrap();
                 assert_eq!(runtime.state(), LnbRuntimeState::Closing { logical: false });
                 assert!(runtime.last_failure().is_none());
@@ -1594,7 +1595,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
                     )
                     .unwrap();
-                service.record_lnb_drop_leak(lnb_id.0).unwrap();
+                service
+                    .lnb_mutation_context()
+                    .record_lnb_drop_leak(lnb_id.0)
+                    .unwrap();
                 let runtime = service.registry().lnb_runtime(lnb_id).unwrap();
                 assert_eq!(runtime.state(), LnbRuntimeState::Closed);
                 assert!(!runtime.drop_leak_recorded());
@@ -1603,7 +1607,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .lnb_control_txn()
                     .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
                     .unwrap();
-                assert!(service.record_lnb_drop_leak(lnb_id.0).is_err());
+                assert!(service
+                    .lnb_mutation_context()
+                    .record_lnb_drop_leak(lnb_id.0)
+                    .is_err());
                 let runtime = service.registry().lnb_runtime(lnb_id).unwrap();
                 assert_eq!(runtime.state(), LnbRuntimeState::Applying);
                 assert!(runtime.last_failure().is_none());
@@ -1611,7 +1618,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .lnb_control_txn()
                     .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
                     .unwrap();
-                service.record_lnb_drop_leak(lnb_id.0).unwrap();
+                service
+                    .lnb_mutation_context()
+                    .record_lnb_drop_leak(lnb_id.0)
+                    .unwrap();
                 let runtime = service.registry().lnb_runtime(lnb_id).unwrap();
                 assert_eq!(runtime.state(), LnbRuntimeState::Quarantined);
                 assert_eq!(
@@ -2001,6 +2011,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 let lnb_id = LnbRuntimeId(10001);
                 let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
                 service
+                    .lnb_mutation_context()
                     .lnb_mutation_context()
                     .open_lnb_for_public_id(lnb_id.0)
                     .unwrap();
@@ -2650,7 +2661,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     LnbVoltageRequest::Voltage15V,
                 );
                 if dropped {
-                    service.record_lnb_drop_leak(lnb.0).unwrap();
+                    service
+                        .lnb_mutation_context()
+                        .record_lnb_drop_leak(lnb.0)
+                        .unwrap();
                     assert!(service
                         .registry()
                         .lnb_close_requires_quarantine_recovery(lnb, LnbLifecycleReason::OwnerLoss)
@@ -2813,7 +2827,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 let frontend = FrontendRuntimeId(first);
                 let peer_frontend = FrontendRuntimeId(peer);
                 service.set_frontend_lnb(first, a.0).unwrap();
-                service.record_lnb_drop_leak(a.0).unwrap();
+                service
+                    .lnb_mutation_context()
+                    .record_lnb_drop_leak(a.0)
+                    .unwrap();
                 let runtime = Arc::new(Mutex::new(service));
                 // 初期値だけの間は実OFFを試み、open失敗は完了扱いしない。
                 for _ in 0..2 {
@@ -3132,7 +3149,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 );
                 assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend), None);
                 assert!(!guard.registry().lnb_has_active_control_worker(a).unwrap());
-                guard.record_lnb_drop_leak(a.0).unwrap();
+                guard
+                    .lnb_mutation_context()
+                    .record_lnb_drop_leak(a.0)
+                    .unwrap();
                 let reason = LnbLifecycleReason::OwnerLoss;
                 assert!(guard
                     .registry()
@@ -4117,6 +4137,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             );
             assert_eq!(first.registry_state(), LnbElectricalState::safe());
             guard
+                .lnb_mutation_context()
                 .lnb_mutation_context()
                 .open_lnb_for_public_id(first_id)
                 .unwrap();

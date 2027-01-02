@@ -1261,10 +1261,10 @@ mod raw_filter_event_projection_tests {
         kind: FilterConfigKind,
     ) -> (TunerServiceRuntime, i32, i32) {
         let demux = runtime
-            .allocate_demux_runtime()
+            .transact_allocate_demux_runtime()
             .expect("test demux allocation succeeds");
         let filter = runtime
-            .allocate_filter_runtime(demux.id.0)
+            .transact_allocate_filter_runtime(demux.id.0)
             .expect("test filter allocation succeeds");
         runtime
             .register_demux_filter_runtime(
@@ -1278,7 +1278,7 @@ mod raw_filter_event_projection_tests {
             )
             .expect("test filter registration succeeds");
         runtime
-            .configure_filter_runtime_request(
+            .transact_configure_filter_runtime_request(
                 filter.id.0,
                 FilterConfig {
                     open_type,
@@ -1288,7 +1288,7 @@ mod raw_filter_event_projection_tests {
             )
             .expect("test filter configuration succeeds");
         runtime
-            .start_filter_runtime(filter.id.0)
+            .transact_start_filter_runtime(filter.id.0)
             .expect("test filter start succeeds");
         let demux_object_id = AidlObjectId(10_000 + i64::from(demux.id.0));
         runtime
@@ -4113,10 +4113,13 @@ impl TunerServiceRuntime {
     ) -> Result<(), HalError> {
         let id = Self::public_runtime_unregister_id(entry)?;
         let removed = match entry.object_kind {
-            AidlObjectKind::Demux => self.unregister_demux_runtime(id)?.is_some(),
-            AidlObjectKind::Filter => self.unregister_filter_runtime(id)?.is_some(),
-            AidlObjectKind::Dvr => self.unregister_dvr_runtime(id)?.is_some(),
-            AidlObjectKind::Descrambler => self.unregister_descrambler_runtime(id)?.is_some(),
+            AidlObjectKind::Demux => self.transact_unregister_demux_runtime(id)?.is_some(),
+            AidlObjectKind::Filter => self.transact_unregister_filter_runtime(id)?.is_some(),
+            AidlObjectKind::Dvr => self.transact_unregister_dvr_runtime(id)?.is_some(),
+            AidlObjectKind::Descrambler => self
+                .descrambler_session_cleanup_txn()
+                .unregister_runtime(id)?
+                .is_some(),
             _ => {
                 return Err(HalError::internal(
                     HalInternalKind::InvariantViolation,

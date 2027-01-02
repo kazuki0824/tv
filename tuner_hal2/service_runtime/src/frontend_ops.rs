@@ -1901,7 +1901,10 @@ mod fixed_power_begin_tests {
                         .unwrap();
                 }
                 if prior_drop {
-                    service.record_lnb_drop_leak(a.0).unwrap();
+                    service
+                        .lnb_mutation_context()
+                        .record_lnb_drop_leak(a.0)
+                        .unwrap();
                 } else {
                     let apply = service
                         .lnb_control_txn()
@@ -3299,7 +3302,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                     Case::OneQuarantined => 1,
                     _ => 0,
                 } {
-                    let demux = service.allocate_demux_runtime().unwrap();
+                    let demux = service.transact_allocate_demux_runtime().unwrap();
                     service
                         .set_demux_frontend_data_source(demux.id.0, frontend.0)
                         .unwrap();
@@ -3516,7 +3519,10 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                     peer,
                     Peer::DropWithoutDemand | Peer::DropWithDemand | Peer::ReleasedDrop
                 ) {
-                    service.record_lnb_drop_leak(10002).unwrap();
+                    service
+                        .lnb_mutation_context()
+                        .record_lnb_drop_leak(10002)
+                        .unwrap();
                     if peer == Peer::ReleasedDrop {
                         let prepared = service
                             .lnb_mutation_context()

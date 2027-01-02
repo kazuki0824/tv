@@ -1,9 +1,6 @@
 use crate::boot::TunerServiceRuntime;
 use crate::object_method_use_case::ObjectMethodExecutionToken;
-use crate::registry::{
-    DemuxRegistryEntry, DemuxRuntimeId, DvrRegistryEntry, DvrRuntimeId, FilterRegistryEntry,
-    FilterRuntimeId, FrontendRuntimeId, RegistryCommitError,
-};
+use crate::registry::{DemuxRuntimeId, DvrRuntimeId, FilterRuntimeId, FrontendRuntimeId};
 use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, HalError, HalInternalKind, HalInvalidStateKind,
 };
@@ -368,42 +365,6 @@ impl RecordDvrFilterRelationTxn {
 
 impl TunerServiceRuntime {
     #[cfg(test)]
-    pub(crate) fn allocate_demux_runtime(
-        &mut self,
-    ) -> Result<DemuxRegistryEntry, RegistryCommitError> {
-        self.transact_allocate_demux_runtime()
-    }
-
-    pub(crate) fn allocate_demux_runtime_for_public_id(
-        &mut self,
-        id: i32,
-    ) -> Result<DemuxRegistryEntry, RegistryCommitError> {
-        self.transact_allocate_demux_runtime_for_public_id(id)
-    }
-
-    pub(crate) fn unregister_demux_runtime(
-        &mut self,
-        id: i32,
-    ) -> Result<Option<DemuxRegistryEntry>, HalError> {
-        self.transact_unregister_demux_runtime(id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn allocate_filter_runtime(
-        &mut self,
-        owner_demux_id: i32,
-    ) -> Result<FilterRegistryEntry, RegistryCommitError> {
-        self.transact_allocate_filter_runtime(owner_demux_id)
-    }
-
-    pub(crate) fn unregister_filter_runtime(
-        &mut self,
-        id: i32,
-    ) -> Result<Option<FilterRegistryEntry>, HalError> {
-        self.transact_unregister_filter_runtime(id)
-    }
-
-    #[cfg(test)]
     pub(crate) fn register_demux_filter_runtime(
         &mut self,
         owner_demux_id: i32,
@@ -424,67 +385,6 @@ impl TunerServiceRuntime {
             };
         }
         Ok(())
-    }
-
-    pub(crate) fn configure_filter_runtime_request(
-        &mut self,
-        filter_id: i32,
-        config: FilterConfig,
-    ) -> Result<(), HalError> {
-        self.transact_configure_filter_runtime_request(filter_id, config)
-    }
-
-    #[cfg(test)]
-    pub(super) fn start_filter_runtime(&mut self, filter_id: i32) -> Result<(), HalError> {
-        self.transact_start_filter_runtime(filter_id)
-    }
-
-    pub(crate) fn configure_filter_av_stream_type_request(
-        &mut self,
-        filter_id: i32,
-        request: FilterAvStreamTypeRequest,
-    ) -> Result<(), HalError> {
-        self.transact_configure_filter_av_stream_type_request(filter_id, request)
-    }
-
-    pub(crate) fn set_filter_delay_hint_request(
-        &mut self,
-        filter_id: i32,
-        request: FilterDelayHintRequest,
-    ) -> Result<(), HalError> {
-        self.transact_set_filter_delay_hint_request(filter_id, request)
-    }
-
-    pub(crate) fn set_filter_data_source_non_null(
-        &mut self,
-        demux_id: i32,
-        sink_filter_id: i32,
-        source_filter_id: i32,
-    ) -> Result<PipelineResetReport, HalError> {
-        self.transact_set_filter_data_source_non_null(demux_id, sink_filter_id, source_filter_id)
-    }
-
-    pub(crate) fn disconnect_filter_data_source(
-        &mut self,
-        demux_id: i32,
-        sink_filter_id: i32,
-    ) -> Result<(), HalError> {
-        self.transact_disconnect_filter_data_source(demux_id, sink_filter_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn allocate_dvr_runtime(
-        &mut self,
-        owner_demux_id: i32,
-    ) -> Result<DvrRegistryEntry, RegistryCommitError> {
-        self.transact_allocate_dvr_runtime(owner_demux_id)
-    }
-
-    pub(crate) fn unregister_dvr_runtime(
-        &mut self,
-        id: i32,
-    ) -> Result<Option<DvrRegistryEntry>, HalError> {
-        self.transact_unregister_dvr_runtime(id)
     }
 
     #[cfg(test)]
@@ -512,14 +412,6 @@ impl TunerServiceRuntime {
             };
         }
         Ok(())
-    }
-
-    pub(crate) fn configure_dvr_runtime_request(
-        &mut self,
-        dvr_id: i32,
-        request: DvrConfigureRequest,
-    ) -> Result<(), HalError> {
-        self.transact_configure_dvr_runtime_request(dvr_id, request)
     }
 }
 
@@ -585,7 +477,7 @@ impl TunerServiceRuntime {
             ));
         }
         let config = build_config(open_type)?;
-        self.configure_filter_runtime_request(filter_id, config)
+        self.transact_configure_filter_runtime_request(filter_id, config)
     }
 
     pub fn configure_filter_av_stream_type_for_object(
@@ -603,7 +495,7 @@ impl TunerServiceRuntime {
                 maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
             )?
             .public_id();
-        self.configure_filter_av_stream_type_request(filter_id, request)
+        self.transact_configure_filter_av_stream_type_request(filter_id, request)
     }
 
     pub fn plan_filter_runtime_noop_for_object(
@@ -734,7 +626,7 @@ impl TunerServiceRuntime {
             demux_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
         )?;
-        self.disconnect_filter_data_source(demux_id, sink_entry.public_id())
+        self.transact_disconnect_filter_data_source(demux_id, sink_entry.public_id())
     }
 
     pub fn configure_dvr_runtime_for_object(
@@ -752,7 +644,7 @@ impl TunerServiceRuntime {
                 maleicacid_tuner_hal2_domain_request::AidlObjectKind::Dvr,
             )?
             .public_id();
-        self.configure_dvr_runtime_request(dvr_id, request)
+        self.transact_configure_dvr_runtime_request(dvr_id, request)
     }
 
     pub fn start_dvr_for_object(
@@ -1147,7 +1039,7 @@ impl TunerServiceRuntime {
                 maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
             )?
             .public_id();
-        self.set_filter_delay_hint_request(filter_id, request)
+        self.transact_set_filter_delay_hint_request(filter_id, request)
     }
 }
 
@@ -1213,7 +1105,7 @@ impl TunerServiceRuntime {
                 "filter cannot use itself as source",
             ));
         }
-        self.set_filter_data_source_non_null(
+        self.transact_set_filter_data_source_non_null(
             demux_id,
             sink_entry.public_id(),
             source_entry.public_id(),
@@ -1287,7 +1179,9 @@ mod demux_frontend_source_diagnostic_tests {
                 lifecycle: RuntimeObjectLifecycle::Live,
             })
             .expect("frontend object registered for diagnostics");
-        let demux = runtime.allocate_demux_runtime().expect("demux allocation");
+        let demux = runtime
+            .transact_allocate_demux_runtime()
+            .expect("demux allocation");
         runtime
             .object_table_mut()
             .insert(RuntimeObjectEntry {

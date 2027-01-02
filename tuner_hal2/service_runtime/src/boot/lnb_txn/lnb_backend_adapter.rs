@@ -320,7 +320,10 @@ mod tests {
                     assert!(service
                         .has_frontend_cleanup_obligations(FrontendRuntimeId(worker_id), None));
                     assert!(!service.registry().lnb_has_active_control_worker(a).unwrap());
-                    service.record_lnb_drop_leak(a.0).unwrap();
+                    service
+                        .lnb_mutation_context()
+                        .record_lnb_drop_leak(a.0)
+                        .unwrap();
                     assert_eq!(
                         service
                             .registry()

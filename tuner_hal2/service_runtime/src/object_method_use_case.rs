@@ -1074,7 +1074,7 @@ mod execution_token_tests {
         shared
             .lock()
             .unwrap()
-            .configure_dvr_runtime_request(
+            .transact_configure_dvr_runtime_request(
                 dvr_id,
                 DvrConfigureRequest {
                     kind: DvrConfigureKind::Record,
@@ -1145,7 +1145,7 @@ mod execution_token_tests {
         {
             let mut runtime = shared.lock().unwrap();
             runtime
-                .configure_filter_runtime_request(
+                .transact_configure_filter_runtime_request(
                     filter_id,
                     FilterConfig {
                         open_type: FilterOpenType::TsPes,
@@ -1158,6 +1158,7 @@ mod execution_token_tests {
                 )
                 .unwrap();
             runtime
+                .descrambler_mutation_context()
                 .set_descrambler_demux_source(descrambler_id, demux_id)
                 .unwrap();
         }
@@ -1661,7 +1662,7 @@ mod tests {
         {
             let mut guard = runtime.lock().unwrap();
             guard
-                .configure_filter_runtime_request(
+                .transact_configure_filter_runtime_request(
                     pcr_open.filter_id,
                     FilterConfig {
                         open_type: FilterOpenType::TsPcr,

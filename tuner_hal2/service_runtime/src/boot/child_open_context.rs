@@ -224,7 +224,8 @@ impl TunerServiceRuntime {
         &mut self,
         id: i32,
     ) -> Result<Option<crate::registry::DemuxRegistryEntry>, HalError> {
-        self.cleanup_descramblers_for_demux_owner_loss(id)?;
+        self.descrambler_session_cleanup_txn()
+            .cleanup_for_demux_owner_loss(id)?;
         self.registry.unregister_demux(DemuxRuntimeId(id))
     }
 
