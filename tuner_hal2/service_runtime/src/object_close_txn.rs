@@ -4721,7 +4721,7 @@ mod frontend_root_reopen_tests {
             let mut service = runtime.lock().unwrap();
             // 正規closeの外で登録を消す故障注入。完了証跡を生成してはいけない。
             assert!(service
-                .unregister_filter_runtime(filter_id)
+                .transact_unregister_filter_runtime(filter_id)
                 .unwrap()
                 .is_some());
             let (entries, fence) = if quarantine {
