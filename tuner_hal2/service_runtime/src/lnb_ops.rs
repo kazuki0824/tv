@@ -46,22 +46,6 @@ impl TunerServiceRuntime {
         self.execute_lnb_control_for_test(lnb_id, |txn| txn.prepare_voltage(lnb_id, request))
     }
 
-    #[cfg(test)]
-    fn apply_lnb_tone(&mut self, lnb_id: i32, request: LnbToneRequest) -> Result<(), HalError> {
-        self.lnb_control_txn()
-            .reject_unsupported_tone(lnb_id, request)
-    }
-
-    #[cfg(test)]
-    fn apply_lnb_satellite_position(
-        &mut self,
-        lnb_id: i32,
-        request: LnbSetSatellitePositionRequest,
-    ) -> Result<(), HalError> {
-        self.lnb_control_txn()
-            .reject_unsupported_satellite_position(lnb_id, request)
-    }
-
     fn send_lnb_diseqc(&self, lnb_id: i32, payload: &[u8]) -> Result<(), HalError> {
         let lnb_key = LnbRuntimeId(lnb_id);
         if self.registry().lnb(lnb_key).is_none() {
@@ -1361,14 +1345,18 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             let mut service = shared_power_profile_runtime(profile);
             crate::tests::apply_public_voltage_for_test(&mut service, 10002, requested);
             assert!(matches!(
-                service.apply_lnb_tone(10001, LnbToneRequest::None),
+                service
+                    .lnb_control_txn()
+                    .reject_unsupported_tone(10001, LnbToneRequest::None),
                 Err(HalError::Unsupported(_))
             ));
             assert!(matches!(
-                service.apply_lnb_satellite_position(
-                    10001,
-                    LnbSetSatellitePositionRequest { position: 0 }
-                ),
+                service
+                    .lnb_control_txn()
+                    .reject_unsupported_satellite_position(
+                        10001,
+                        LnbSetSatellitePositionRequest { position: 0 }
+                    ),
                 Err(HalError::Unsupported(_))
             ));
             assert_eq!(
