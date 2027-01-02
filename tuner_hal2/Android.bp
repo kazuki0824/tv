@@ -53,13 +53,27 @@ rust_library {
     rustlibs: ["libnix"],
 }
 
-rust_library {
-    name: "libmaleicacid_tuner_hal2_control_core",
+rust_defaults {
+    name: "maleicacid_tuner_hal2_control_core_defaults",
     vendor: true,
     crate_name: "maleicacid_tuner_hal2_control_core",
     srcs: ["control/src/lib.rs"],
     edition: "2021",
     rustlibs: ["libmaleicacid_tuner_hal2_common"],
+}
+
+rust_library {
+    name: "libmaleicacid_tuner_hal2_control_core",
+    defaults: ["maleicacid_tuner_hal2_control_core_defaults"],
+}
+
+// 回収状態の競合注入はservice_runtimeの通常rust_test専用。
+// 同一crateの型を共有する推移依存も試験用rlibに揃え、本番の依存閉包へ混在させない。
+rust_library_rlib {
+    name: "libmaleicacid_tuner_hal2_control_core_reaper_test_support",
+    defaults: ["maleicacid_tuner_hal2_control_core_defaults"],
+    visibility: ["//visibility:private"],
+    features: ["test-reaper-state-lock"],
 }
 
 rust_library {
@@ -82,8 +96,8 @@ rust_library {
     ],
 }
 
-rust_library {
-    name: "libmaleicacid_tuner_hal2_device",
+rust_defaults {
+    name: "maleicacid_tuner_hal2_device_defaults",
     vendor: true,
     crate_name: "maleicacid_tuner_hal2_device",
     crate_root: "device/src/lib.rs",
@@ -107,6 +121,11 @@ rust_library {
         "device/src/runtime/live_pump.rs",
     ],
     edition: "2021",
+}
+
+rust_library {
+    name: "libmaleicacid_tuner_hal2_device",
+    defaults: ["maleicacid_tuner_hal2_device_defaults"],
     rustlibs: [
         "liblog_rust",
         "libmaleicacid_tuner_hal2_common",
@@ -115,8 +134,20 @@ rust_library {
     ],
 }
 
-rust_library {
-    name: "libmaleicacid_tuner_hal2_demux",
+rust_library_rlib {
+    name: "libmaleicacid_tuner_hal2_device_reaper_test_support",
+    defaults: ["maleicacid_tuner_hal2_device_defaults"],
+    visibility: ["//visibility:private"],
+    rustlibs: [
+        "liblog_rust",
+        "libmaleicacid_tuner_hal2_common",
+        "libmaleicacid_tuner_hal2_control_core_reaper_test_support",
+        "libnix",
+    ],
+}
+
+rust_defaults {
+    name: "maleicacid_tuner_hal2_demux_defaults",
     vendor: true,
     crate_name: "maleicacid_tuner_hal2_demux",
     crate_root: "demux/src/lib.rs",
@@ -148,6 +179,11 @@ rust_library {
         "demux/src/av/event.rs",
     ],
     edition: "2021",
+}
+
+rust_library {
+    name: "libmaleicacid_tuner_hal2_demux",
+    defaults: ["maleicacid_tuner_hal2_demux_defaults"],
     rustlibs: [
         "libmaleicacid_tuner_hal2_common",
         "libmaleicacid_tuner_hal2_fmq",
@@ -156,8 +192,20 @@ rust_library {
     ],
 }
 
-rust_library {
-    name: "libmaleicacid_tuner_hal2_descrambler",
+rust_library_rlib {
+    name: "libmaleicacid_tuner_hal2_demux_reaper_test_support",
+    defaults: ["maleicacid_tuner_hal2_demux_defaults"],
+    visibility: ["//visibility:private"],
+    rustlibs: [
+        "libmaleicacid_tuner_hal2_common",
+        "libmaleicacid_tuner_hal2_fmq",
+        "libmaleicacid_tuner_hal2_control_core_reaper_test_support",
+        "libmaleicacid_tuner_hal2_descrambler_reaper_test_support",
+    ],
+}
+
+rust_defaults {
+    name: "maleicacid_tuner_hal2_descrambler_defaults",
     vendor: true,
     crate_name: "maleicacid_tuner_hal2_descrambler",
     crate_root: "descrambler/src/lib.rs",
@@ -173,9 +221,21 @@ rust_library {
         "descrambler/src/runtime/pid_claim.rs",
     ],
     edition: "2021",
-    rustlibs: ["libmaleicacid_tuner_hal2_common", "libmaleicacid_tuner_hal2_control_core"],
     static_libs: ["libmaleicacid_cas_key_client"],
     shared_libs: ["libc++"],
+}
+
+rust_library {
+    name: "libmaleicacid_tuner_hal2_descrambler",
+    defaults: ["maleicacid_tuner_hal2_descrambler_defaults"],
+    rustlibs: ["libmaleicacid_tuner_hal2_common", "libmaleicacid_tuner_hal2_control_core"],
+}
+
+rust_library_rlib {
+    name: "libmaleicacid_tuner_hal2_descrambler_reaper_test_support",
+    defaults: ["maleicacid_tuner_hal2_descrambler_defaults"],
+    visibility: ["//visibility:private"],
+    rustlibs: ["libmaleicacid_tuner_hal2_common", "libmaleicacid_tuner_hal2_control_core_reaper_test_support"],
 }
 
 rust_library {
@@ -187,8 +247,8 @@ rust_library {
     rustlibs: ["libmaleicacid_tuner_hal2_common"],
 }
 
-rust_library {
-    name: "libmaleicacid_tuner_hal2_lnb",
+rust_defaults {
+    name: "maleicacid_tuner_hal2_lnb_defaults",
     vendor: true,
     crate_name: "maleicacid_tuner_hal2_lnb",
     crate_root: "lnb/src/lib.rs",
@@ -200,7 +260,19 @@ rust_library {
         "lnb/src/rail_registry.rs",
     ],
     edition: "2021",
+}
+
+rust_library {
+    name: "libmaleicacid_tuner_hal2_lnb",
+    defaults: ["maleicacid_tuner_hal2_lnb_defaults"],
     rustlibs: ["libmaleicacid_tuner_hal2_common", "libmaleicacid_tuner_hal2_resource_ledger", "libmaleicacid_tuner_hal2_control_core"],
+}
+
+rust_library_rlib {
+    name: "libmaleicacid_tuner_hal2_lnb_reaper_test_support",
+    defaults: ["maleicacid_tuner_hal2_lnb_defaults"],
+    visibility: ["//visibility:private"],
+    rustlibs: ["libmaleicacid_tuner_hal2_common", "libmaleicacid_tuner_hal2_resource_ledger", "libmaleicacid_tuner_hal2_control_core_reaper_test_support"],
 }
 
 rust_defaults {
@@ -283,14 +355,26 @@ rust_library_rlib {
 }
 
 
-rust_library {
-    name: "libmaleicacid_tuner_hal2_domain_request",
+rust_defaults {
+    name: "maleicacid_tuner_hal2_domain_request_defaults",
     vendor: true,
     crate_name: "maleicacid_tuner_hal2_domain_request",
     crate_root: "domain_request/src/lib.rs",
     srcs: ["domain_request/src/lib.rs"],
     edition: "2021",
+}
+
+rust_library {
+    name: "libmaleicacid_tuner_hal2_domain_request",
+    defaults: ["maleicacid_tuner_hal2_domain_request_defaults"],
     rustlibs: ["libmaleicacid_tuner_hal2_common", "libmaleicacid_tuner_hal2_demux"],
+}
+
+rust_library_rlib {
+    name: "libmaleicacid_tuner_hal2_domain_request_reaper_test_support",
+    defaults: ["maleicacid_tuner_hal2_domain_request_defaults"],
+    visibility: ["//visibility:private"],
+    rustlibs: ["libmaleicacid_tuner_hal2_common", "libmaleicacid_tuner_hal2_demux_reaper_test_support"],
 }
 
 rust_library {
@@ -642,15 +726,16 @@ rust_test {
         "service_runtime/src/worker_runtime.rs",
     ],
     edition: "2021",
+    features: ["test-reaper-state-lock"],
     rustlibs: [
         "liblog_rust",
-        "libmaleicacid_tuner_hal2_control_core",
+        "libmaleicacid_tuner_hal2_control_core_reaper_test_support",
         "libmaleicacid_tuner_hal2_common",
-        "libmaleicacid_tuner_hal2_domain_request",
-        "libmaleicacid_tuner_hal2_device",
-        "libmaleicacid_tuner_hal2_demux",
-        "libmaleicacid_tuner_hal2_descrambler",
-        "libmaleicacid_tuner_hal2_lnb",
+        "libmaleicacid_tuner_hal2_domain_request_reaper_test_support",
+        "libmaleicacid_tuner_hal2_device_reaper_test_support",
+        "libmaleicacid_tuner_hal2_demux_reaper_test_support",
+        "libmaleicacid_tuner_hal2_descrambler_reaper_test_support",
+        "libmaleicacid_tuner_hal2_lnb_reaper_test_support",
         "libmaleicacid_tuner_hal2_resource_ledger",
         "libstatic_assertions",
     ],
