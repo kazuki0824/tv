@@ -59,6 +59,12 @@ pub(crate) enum ThreadResultPoll<T> {
     Completed(Result<T, HalError>),
 }
 
+#[derive(Debug)]
+pub(crate) enum ThreadResultWaitFailure {
+    Pending(HalError),
+    Terminal(HalError),
+}
+
 pub(crate) struct ThreadResultOwner<T> {
     owner: WorkerHandle<T, HalError>,
     name: &'static str,
@@ -152,11 +158,17 @@ where
         }
     }
 
-    pub(crate) fn wait_until_finished(&self, deadline: Option<Instant>) -> Result<bool, HalError> {
-        self.owner
-            .wait_until_finished(deadline)
-            .map_err(|error| owner_failure_to_hal(error, self.name))
+    pub(crate) fn wait_until_finished(&self, deadline: Option<Instant>) -> Result<bool, ThreadResultWaitFailure> {
+        self.owner.wait_until_finished(deadline).map_err(|error| {
+            let failure = owner_failure_to_hal(error, self.name);
+            if error.is_pending_observer_failure() {
+                ThreadResultWaitFailure::Pending(failure)
+            } else {
+                ThreadResultWaitFailure::Terminal(failure)
+            }
+        })
     }
+
 }
 
 #[cfg(test)]
