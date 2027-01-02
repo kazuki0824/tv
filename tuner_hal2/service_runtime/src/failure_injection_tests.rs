@@ -362,7 +362,7 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
     resume_tx.send(()).expect("workerを隔離後に再開");
     assert!(
         matches!(
-            old_worker.join(),
+            old_worker.join(|error| panic!("予期しないjoin監視失敗: {error:?}")),
             WorkerTerminalResult::RuntimeFailure(HalError::InvalidState { .. })
         ),
         "Quarantined後の旧世代Playback消費はWorkerRuntimeへ失敗を返す"

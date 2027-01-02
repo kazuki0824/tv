@@ -77,7 +77,8 @@ use crate::dispatch::{
     dispatch_target_for, missing_adapter_transactions, ServiceRuntimeDispatchTarget,
 };
 use crate::frontend_worker_txn::{
-    FrontendWorkerCleanupDiagnosticSnapshot, SharedFrontendWorkerCleanupDiagnostics,
+    record_frontend_join_observer_failure, FrontendWorkerCleanupDiagnosticSnapshot,
+    SharedFrontendWorkerCleanupDiagnostics,
 };
 use crate::object_close_txn::{
     ObjectArtifactCleanupCommand, ObjectCleanupDiagnosticRecord, ObjectCleanupDiagnosticSnapshot,
@@ -433,25 +434,46 @@ fn descrambler_pid_claim_error_to_hal(error: DescramblerPidClaimError) -> HalErr
     }
 }
 
-fn frontend_demux_live_packet_sink(
+fn frontend_demux_live_pump_inputs(
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
     frontend_id: FrontendRuntimeId,
     frontend_generation: u64,
-) -> Result<Box<dyn FrontendLivePacketSink>, HalError> {
-    let dispatcher = {
+    worker_kind: FrontendWorkerKind,
+) -> Result<
+    (
+        Box<dyn FrontendLivePacketSink>,
+        impl Fn(HalError) + Send + Sync + 'static,
+    ),
+    HalError,
+> {
+    let (dispatcher, diagnostics) = {
         let guard = TunerServiceRuntime::lock_shared(
             runtime.as_ref(),
             "frontend demux live pump準備中にservice runtimeのロックが汚染されました",
         )?;
         guard.query().frontend_demux_delivery_targets(frontend_id)?;
-        guard.filter_event_dispatcher()?
+        (
+            guard.filter_event_dispatcher()?,
+            guard.frontend_worker_cleanup_diagnostic_sink(),
+        )
     };
-    Ok(Box::new(FrontendDemuxPacketSink::new(
+    let sink = Box::new(FrontendDemuxPacketSink::new(
         Arc::clone(runtime),
         frontend_id,
         frontend_generation,
         dispatcher,
-    )))
+    ));
+    let notice = move |error| {
+        // 既存storeが記録失敗を計数する。回収中の資源・実結果は変更しない。
+        let _diagnostic_result = record_frontend_join_observer_failure(
+            &diagnostics,
+            frontend_id,
+            worker_kind,
+            frontend_generation,
+            error,
+        );
+    };
+    Ok((sink, notice))
 }
 
 pub fn start_frontend_demux_live_pump_from_reader(
@@ -461,8 +483,13 @@ pub fn start_frontend_demux_live_pump_from_reader(
     reader: Box<dyn Read + Send>,
     descriptor: maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptor,
 ) -> Result<FrontendLivePumpOwner, HalError> {
-    let sink = frontend_demux_live_packet_sink(&runtime, frontend_id, frontend_generation)?;
-    FrontendLivePumpOwner::start(descriptor, reader, sink)
+    let (sink, notice) = frontend_demux_live_pump_inputs(
+        &runtime,
+        frontend_id,
+        frontend_generation,
+        FrontendWorkerKind::Tune,
+    )?;
+    FrontendLivePumpOwner::start(descriptor, reader, sink, notice)
 }
 
 pub(crate) fn prepare_frontend_demux_live_pump_from_reader(
@@ -475,9 +502,12 @@ pub(crate) fn prepare_frontend_demux_live_pump_from_reader(
     Option<maleicacid_tuner_hal2_device::PreparedFrontendLivePump>,
     maleicacid_tuner_hal2_device::FrontendLivePumpPrepareFailure,
 > {
-    let sink = frontend_demux_live_packet_sink(&runtime, frontend_id, caller.generation())
-        .map_err(maleicacid_tuner_hal2_device::FrontendLivePumpPrepareFailure::Operation)?;
-    maleicacid_tuner_hal2_device::FrontendLivePumpOwner::prepare(descriptor, reader, sink, caller)
+    let (sink, notice) =
+        frontend_demux_live_pump_inputs(&runtime, frontend_id, caller.generation(), caller.kind())
+            .map_err(maleicacid_tuner_hal2_device::FrontendLivePumpPrepareFailure::Operation)?;
+    maleicacid_tuner_hal2_device::FrontendLivePumpOwner::prepare(
+        descriptor, reader, sink, caller, notice,
+    )
 }
 
 /// サービス状態所有者に従属する読取り用診断参照。通常状態の変更権限を持たない。

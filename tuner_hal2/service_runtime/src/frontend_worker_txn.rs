@@ -190,7 +190,7 @@ struct FrontendWorkerReaperTicketGroup {
     pending: Vec<(FrontendWorkerKind, FrontendWorkerStopTicket)>,
     completed: Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
     #[cfg(test)]
-    before_wait_hook: Option<Box<dyn FnOnce(&FrontendWorkerReaperTicketGroup) + Send>>,
+    before_wait_hook: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl FrontendWorkerReaperTicketGroup {
@@ -222,7 +222,11 @@ impl FrontendWorkerReaperTicketGroup {
         for (kind, ticket) in self.pending {
             match poll(ticket) {
                 FrontendWorkerStopPoll::Completed(outcome) => self.completed.push((kind, outcome)),
-                FrontendWorkerStopPoll::Pending(ticket) => still_pending.push((kind, ticket)),
+                FrontendWorkerStopPoll::Pending(ticket)
+                | FrontendWorkerStopPoll::PendingFailure { ticket, error: _ } => {
+                    // 後者の型付き失敗は同じ票の既存診断先へ記録済み。回収義務を維持する。
+                    still_pending.push((kind, ticket));
+                }
             }
         }
         if still_pending.is_empty() {
@@ -237,20 +241,25 @@ impl FrontendWorkerReaperTicketGroup {
         // 最初の非ブロッキング検査が済み、先頭の期限待機に入る直前の試験同期点。
         #[cfg(test)]
         if let Some(hook) = self.before_wait_hook.take() {
-            hook(self);
+            hook();
         }
-        for (index, (_, ticket)) in self.pending.iter().enumerate() {
-            if ticket.wait_until_finished(deadline)? {
-                return Ok(Some(index));
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Ok(None);
-            }
+        if self.pending.is_empty() {
+            return Err(HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend worker reaper waited without a pending ticket",
+            ));
         }
-        Err(HalError::internal(
-            HalInternalKind::InvariantViolation,
-            "frontend worker reaper waited without a pending ticket",
-        ))
+        loop {
+            for (index, (_, ticket)) in self.pending.iter().enumerate() {
+                if ticket.wait_until_finished(deadline)? {
+                    return Ok(Some(index));
+                }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Ok(None);
+                }
+            }
+            // 回復可能なjoin監視失敗では期限前に未完が返る。同じ期限と全票を保持し、再観測する。
+        }
     }
 
     fn complete_signalled(&mut self, index: usize) -> Result<(), HalError> {
@@ -1127,6 +1136,7 @@ fn wait_for_replacement_on_reaper(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrontendWorkerCleanupDiagnosticKind {
     WorkerTerminal,
+    JoinObserverFailure,
     StopTuneObject,
     StopScanObject,
     ScanSubmitFailureRecord,
@@ -1214,6 +1224,7 @@ impl FrontendWorkerCleanupWorkerGeneration {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrontendWorkerCleanupStep {
     WorkerTerminal(FrontendWorkerKind),
+    JoinObserver(FrontendWorkerKind),
     StopWorker(FrontendWorkerKind),
     RecordScanCancelled,
     ClearLiveReaderDescriptor,
@@ -1236,6 +1247,12 @@ pub enum FrontendWorkerCleanupStepOutcome {
         worker_kind: FrontendWorkerKind,
         worker_generation: FrontendWorkerCleanupWorkerGeneration,
         category: WorkerFailureCategory,
+        result: Result<(), HalError>,
+    },
+    JoinObserver {
+        target: FrontendWorkerCleanupTarget,
+        worker_kind: FrontendWorkerKind,
+        worker_generation: FrontendWorkerCleanupWorkerGeneration,
         result: Result<(), HalError>,
     },
     StopWorker {
@@ -1417,6 +1434,7 @@ impl FrontendWorkerCleanupStepOutcome {
     pub fn target(&self) -> FrontendWorkerCleanupTarget {
         match self {
             Self::WorkerTerminal { target, .. }
+            | Self::JoinObserver { target, .. }
             | Self::StopWorker { target, .. }
             | Self::RecordScanCancelled { target, .. }
             | Self::ClearLiveReaderDescriptor { target, .. }
@@ -1448,6 +1466,7 @@ impl FrontendWorkerCleanupStepOutcome {
     pub fn worker_kind(&self) -> Option<FrontendWorkerKind> {
         match self {
             Self::WorkerTerminal { worker_kind, .. }
+            | Self::JoinObserver { worker_kind, .. }
             | Self::StopWorker { worker_kind, .. }
             | Self::CompleteReplacement { worker_kind, .. }
             | Self::CompleteStopObject { worker_kind, .. } => Some(*worker_kind),
@@ -1467,6 +1486,9 @@ impl FrontendWorkerCleanupStepOutcome {
     pub fn worker_generation(&self) -> Option<u64> {
         match self {
             Self::WorkerTerminal {
+                worker_generation, ..
+            }
+            | Self::JoinObserver {
                 worker_generation, ..
             }
             | Self::StopWorker {
@@ -1498,6 +1520,9 @@ impl FrontendWorkerCleanupStepOutcome {
         match self {
             Self::WorkerTerminal { worker_kind, .. } => {
                 FrontendWorkerCleanupStep::WorkerTerminal(*worker_kind)
+            }
+            Self::JoinObserver { worker_kind, .. } => {
+                FrontendWorkerCleanupStep::JoinObserver(*worker_kind)
             }
             Self::StopWorker { worker_kind, .. } => {
                 FrontendWorkerCleanupStep::StopWorker(*worker_kind)
@@ -1534,6 +1559,7 @@ impl FrontendWorkerCleanupStepOutcome {
     pub fn result(&self) -> Result<(), HalError> {
         match self {
             Self::WorkerTerminal { result, .. }
+            | Self::JoinObserver { result, .. }
             | Self::StopWorker { result, .. }
             | Self::RecordScanCancelled { result, .. }
             | Self::ClearLiveReaderDescriptor { result, .. }
@@ -1553,6 +1579,7 @@ impl FrontendWorkerCleanupStepOutcome {
     pub fn into_result(self) -> Result<(), HalError> {
         match self {
             Self::WorkerTerminal { result, .. }
+            | Self::JoinObserver { result, .. }
             | Self::StopWorker { result, .. }
             | Self::RecordScanCancelled { result, .. }
             | Self::ClearLiveReaderDescriptor { result, .. }
@@ -1667,6 +1694,33 @@ pub(crate) fn record_frontend_worker_terminal_failure(
     ))
 }
 
+// 回収監視の失敗はworker終端や物理後片付け失敗とは別事実。既存診断storeに記録する。
+pub(crate) fn record_frontend_join_observer_failure(
+    sink: &SharedFrontendWorkerCleanupDiagnostics,
+    frontend_id: FrontendRuntimeId,
+    worker_kind: FrontendWorkerKind,
+    generation: u64,
+    error: HalError,
+) -> Result<(), HalError> {
+    let target = FrontendWorkerCleanupTarget::frontend(frontend_id);
+    let mut report = FrontendWorkerCleanupExecutionReport::new();
+    report.push(FrontendWorkerCleanupStepOutcome::JoinObserver {
+        target,
+        worker_kind,
+        worker_generation: FrontendWorkerCleanupWorkerGeneration::Known(generation),
+        result: Err(error.clone()),
+    });
+    record_frontend_cleanup_diagnostic(
+        sink,
+        FrontendWorkerCleanupDiagnosticRecord::new(
+            FrontendWorkerCleanupDiagnosticKind::JoinObserverFailure,
+            target,
+            report,
+            Some(error),
+        ),
+    )
+}
+
 #[cfg(any(target_os = "android", test))]
 fn frontend_cleanup_diagnostic_is_error(record: &FrontendWorkerCleanupDiagnosticRecord) -> bool {
     let intrinsically_failed = match record.kind() {
@@ -1677,6 +1731,7 @@ fn frontend_cleanup_diagnostic_is_error(record: &FrontendWorkerCleanupDiagnostic
         | FrontendWorkerCleanupDiagnosticKind::WorkerReaperCompletion
         | FrontendWorkerCleanupDiagnosticKind::DeferredFixedPowerRelease => false,
         FrontendWorkerCleanupDiagnosticKind::WorkerTerminal
+        | FrontendWorkerCleanupDiagnosticKind::JoinObserverFailure
         | FrontendWorkerCleanupDiagnosticKind::ScanSubmitFailureRecord
         | FrontendWorkerCleanupDiagnosticKind::WorkerReaperDeadline => true,
     };
@@ -1759,6 +1814,15 @@ pub(crate) fn frontend_worker_registry_with_diagnostics(
     maleicacid_tuner_hal2_device::FrontendWorkerRegistry::with_diagnostic_writer(
         move |frontend_id, kind, generation, diagnostic| {
             let terminal = match diagnostic {
+                FrontendWorkerDiagnostic::JoinObserverFailure(error) => {
+                    return record_frontend_join_observer_failure(
+                        &sink,
+                        frontend_id,
+                        kind,
+                        generation,
+                        error,
+                    );
+                }
                 FrontendWorkerDiagnostic::OperationFailure(error) => {
                     crate::worker_runtime::WorkerTerminalResult::<()>::RuntimeFailure(error)
                 }
@@ -3091,6 +3155,7 @@ mod prepared_progress_registration_failure_tests {
                     Box::new(DropObservedReader(observed)),
                     Box::new(NoopSink),
                     &ctx,
+                    |error| panic!("予期しないjoin監視失敗: {error:?}"),
                 )
                 .map_err(FrontendLivePumpPrepareFailure::into_error)?
                 .ok_or_else(|| {
@@ -3210,6 +3275,7 @@ mod px4_stop_before_join_tests {
                 started: Some(started_tx),
             }),
             Box::new(DiscardPackets),
+            |error| panic!("予期しないjoin監視失敗: {error:?}"),
         )
         .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -4141,6 +4207,7 @@ mod px4_stop_before_join_tests {
                                     panic,
                                     invoked: invoked_tx,
                                 }),
+                                |error| panic!("予期しないjoin監視失敗: {error:?}"),
                             )
                             .unwrap(),
                         );
@@ -4265,6 +4332,7 @@ mod px4_stop_before_join_tests {
                     ),
                     Box::new(std::io::Cursor::new(Vec::<u8>::new())),
                     Box::new(DiscardPackets),
+                    |error| panic!("予期しないjoin監視失敗: {error:?}"),
                 )
                 .unwrap(),
             );
@@ -7648,6 +7716,46 @@ mod scan_contract_tests {
     use crate::worker_runtime::WorkerTerminalResult;
     use std::collections::VecDeque;
 
+    // TLS解放前の観測は一時的な競合だけ再試行する。汚染と期限超過は区別し、
+    // 呼出元でTLSを解放してから失敗を検査できるよう結果を返す。
+    fn snapshot_before_tls_release<T>(
+        runtime: &SharedRuntime,
+        snapshot: impl FnOnce(&TunerServiceRuntime) -> T,
+    ) -> Result<Option<T>, &'static str> {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match runtime.try_lock() {
+                Ok(guard) => return Ok(Some(snapshot(&guard))),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err("service runtime lock poisoned")
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
+    // 独立したカーネルのtask寿命を使い、試験からjoin observerを起動しない。
+    fn native_worker_task_path() -> std::path::PathBuf {
+        std::path::Path::new("/proc").join(std::fs::read_link("/proc/thread-self").unwrap())
+    }
+
+    fn wait_for_native_worker_exit(path: &std::path::Path) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match std::fs::metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) => panic!("worker task照会失敗: {error}"),
+                Ok(_) => assert!(Instant::now() < deadline, "worker taskが終了しません"),
+            }
+            std::thread::yield_now();
+        }
+    }
+
     fn begin_auto_scan_for_test(
         runtime: &SharedRuntime,
         object_id: AidlObjectId,
@@ -8889,7 +8997,7 @@ mod scan_contract_tests {
                         if deadline_expires {
                             // 旧TLSを解放せずに期限失敗・給電保持・保留予約を観測する。
                             let result = begin_rx.recv_timeout(Duration::from_secs(2));
-                            let before = runtime.try_lock().ok().map(|guard| {
+                            let before = snapshot_before_tls_release(&runtime, |guard| {
                                 (
                                     guard
                                         .query()
@@ -8919,7 +9027,7 @@ mod scan_contract_tests {
                             assert!(
                                 matches!(result.unwrap(), Err(ObjectMethodUseCaseBuildError::Runtime(error)) if error == expected)
                             );
-                            let (before, lease, pending) = before.unwrap();
+                            let (before, lease, pending) = before.unwrap().unwrap();
                             assert_eq!(before.generation, 1);
                             assert_eq!(before.state, FrontendRuntimeState::Failed);
                             assert_eq!(lease, Some(lnb_id));
@@ -9619,6 +9727,7 @@ mod scan_contract_tests {
             (FrontendCloseOwnerLoss, false),
             (WorkerReaperCompletion, false),
             (WorkerTerminal, true),
+            (JoinObserverFailure, true),
             (ScanSubmitFailureRecord, true),
             (WorkerReaperDeadline, true),
             (DeferredFixedPowerRelease, false),
@@ -9832,7 +9941,7 @@ mod scan_contract_tests {
                     .unwrap();
             });
             let result = result_rx.recv_timeout(Duration::from_millis(250));
-            let before = runtime.try_lock().ok().map(|guard| {
+            let before = snapshot_before_tls_release(&runtime, |guard| {
                 !guard
                     .registry()
                     .frontend_bound_demux_ids(FrontendRuntimeId(frontend_id))
@@ -9851,7 +9960,7 @@ mod scan_contract_tests {
                     "frontend worker did not finish within the close deadline",
                 ))
             );
-            assert_eq!(before, Some(true));
+            assert_eq!(before, Ok(Some(true)));
             reaper
                 .wait_until_frontend_released(
                     FrontendRuntimeId(frontend_id),
@@ -10189,6 +10298,7 @@ mod scan_contract_tests {
                     Box::new(std::io::Cursor::new(Vec::<u8>::new())),
                     Box::new(NoopSink),
                     &ctx,
+                    |error| panic!("予期しないjoin監視失敗: {error:?}"),
                 )
                 .map_err(FrontendLivePumpPrepareFailure::into_error)?
                 .ok_or_else(|| {
@@ -10300,6 +10410,7 @@ mod scan_contract_tests {
                     Box::new(std::io::Cursor::new(Vec::<u8>::new())),
                     Box::new(NoopSink),
                     &ctx,
+                    |error| panic!("予期しないjoin監視失敗: {error:?}"),
                 )
                 .map_err(FrontendLivePumpPrepareFailure::into_error)?
                 .ok_or_else(|| {
@@ -10380,6 +10491,7 @@ mod scan_contract_tests {
                     Box::new(std::io::Cursor::new(Vec::<u8>::new())),
                     Box::new(NoopSink),
                     &ctx,
+                    |error| panic!("予期しないjoin監視失敗: {error:?}"),
                 )
                 .map_err(FrontendLivePumpPrepareFailure::into_error)?
                 .ok_or_else(|| {
@@ -16953,7 +17065,7 @@ mod scan_contract_tests {
             FrontendWorkerKind::Tune,
             generation,
             move |ctx| {
-                tune_started_tx.send(()).unwrap();
+                tune_started_tx.send(native_worker_task_path()).unwrap();
                 while !ctx.cancel_requested() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -16977,7 +17089,7 @@ mod scan_contract_tests {
             },
         )
         .unwrap();
-        tune_started_rx
+        let tune_task = tune_started_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
         scan_started_rx
@@ -16993,13 +17105,8 @@ mod scan_contract_tests {
             FrontendWorkerKind::Scan,
             FrontendWorkerCancelReason::StopRequested,
         );
-        // 完了の観測だけを行い、ticketの回収・終端受理はreaperの正規経路に任せる。
-        // ScanをブロックしたままTuneの終了を確定し、実行スケジューリング依存を除く。
-        assert!(
-            tune.wait_until_finished(Some(Instant::now() + Duration::from_secs(1)))
-                .unwrap(),
-            "reaper投入前にTune workerの終端が確定していません"
-        );
+        // Scanを保留したまま、回収APIを呼ばずTuneの物理終了を確認する。
+        wait_for_native_worker_exit(&tune_task);
         assert_reaper_accepts_tune_before_scan(
             &runtime,
             frontend_id,
@@ -17008,7 +17115,7 @@ mod scan_contract_tests {
                 (FrontendWorkerKind::Tune, tune),
                 (FrontendWorkerKind::Scan, scan),
             ]),
-            Duration::from_millis(20),
+            Duration::from_millis(100),
             scan_release_tx,
         );
     }
@@ -17058,7 +17165,7 @@ mod scan_contract_tests {
             FrontendWorkerKind::Scan,
             generation,
             move |_ctx| {
-                scan_started_tx.send(()).unwrap();
+                scan_started_tx.send(native_worker_task_path()).unwrap();
                 let _ = scan_release_rx.recv_timeout(Duration::from_secs(4));
                 Err(HalError::Unsupported("scan failed after first close poll"))
             },
@@ -17067,7 +17174,7 @@ mod scan_contract_tests {
         tune_started_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
-        scan_started_rx
+        let scan_task = scan_started_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
         let tune = registry.request_stop_for_join(
@@ -17084,21 +17191,13 @@ mod scan_contract_tests {
             (FrontendWorkerKind::Tune, tune),
             (FrontendWorkerKind::Scan, scan),
         ]);
-        tickets.before_wait_hook = Some(Box::new(move |group| {
-            // 初回の両未完観測後、先頭Tune待機前に後続Scanだけ終了を確定する。
+        tickets.before_wait_hook = Some(Box::new(move || {
+            // 初回の両未完観測後、後続Scanだけ解放し、OS上の終了を確認する。
+            // 回収票へのアクセスを与えず、製品側のjoinを先行させない。
             scan_release_tx.send(()).unwrap();
-            let (_, scan) = group
-                .pending
-                .iter()
-                .find(|(kind, _)| *kind == FrontendWorkerKind::Scan)
-                .expect("後続Scanは初回観測で未完");
-            assert!(
-                scan.wait_until_finished(Some(Instant::now() + Duration::from_secs(2)))
-                    .unwrap(),
-                "期限の再観測前にScanが実際に終了していません"
-            );
+            wait_for_native_worker_exit(&scan_task);
         }));
-        let tickets = match tickets.wait_until_deadline(Instant::now() + Duration::from_millis(30))
+        let tickets = match tickets.wait_until_deadline(Instant::now() + Duration::from_millis(100))
         {
             FrontendWorkerStopWaitOutcome::TimedOut(tickets) => tickets,
             other => panic!(
@@ -17182,7 +17281,7 @@ mod scan_contract_tests {
             FrontendWorkerKind::Tune,
             generation,
             move |_ctx| {
-                tune_started_tx.send(()).unwrap();
+                tune_started_tx.send(native_worker_task_path()).unwrap();
                 let _ = tune_release_rx.recv_timeout(Duration::from_secs(4));
                 Err(HalError::Unsupported("late worker terminal failure"))
             },
@@ -17191,7 +17290,7 @@ mod scan_contract_tests {
         scan_started_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
-        tune_started_rx
+        let tune_task = tune_started_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
 
@@ -17209,20 +17308,11 @@ mod scan_contract_tests {
             (FrontendWorkerKind::Scan, scan),
             (FrontendWorkerKind::Tune, tune),
         ]);
-        tickets.before_wait_hook = Some(Box::new(move |tickets| {
-            // 初回try_completeでは両方未終了。先頭Scanの期限待機前に
-            // 後続Tuneを解放し、実際のスレッド終端まで有界に確認する。
+        tickets.before_wait_hook = Some(Box::new(move || {
+            // 初回の両未完観測後、後続Tuneだけ解放し、OS上の終了を確認する。
+            // 回収票へのアクセスを与えず、製品側のjoinを先行させない。
             tune_release_tx.send(()).unwrap();
-            let (_, tune) = tickets
-                .pending
-                .iter()
-                .find(|(kind, _)| *kind == FrontendWorkerKind::Tune)
-                .expect("Tuneは初回観測時点でpending");
-            assert!(
-                tune.wait_until_finished(Some(Instant::now() + Duration::from_secs(2)))
-                    .unwrap(),
-                "後続Tuneの実際の終了を確認できませんでした"
-            );
+            wait_for_native_worker_exit(&tune_task);
         }));
 
         assert_reaper_accepts_tune_before_scan(
@@ -17230,7 +17320,7 @@ mod scan_contract_tests {
             frontend_id,
             generation,
             tickets,
-            Duration::from_millis(30),
+            Duration::from_millis(100),
             scan_release_tx,
         );
     }
