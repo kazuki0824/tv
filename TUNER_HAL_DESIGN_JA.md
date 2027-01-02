@@ -734,6 +734,8 @@ Filterのtyped cleanup commandは、Filter producer / worker依存の停止・dr
 
 DVRのtyped cleanup commandは、DVR worker / queue依存の停止・cleanup要求、接続済みfilter relation解除、queue cleanup、`demux.unregister_dvr(dvr_id, generation)`、runtime object登録解除、DVR ledgerの最終releaseを依存順に`ObjectCloseTxn`へ渡す。worker lifecycle、queue epoch / cleanup、relation mutationの内部semanticsは各0-S-3B ownerを正本とする。
 
+公開runtime登録解除の成功は、同じruntime lock内で`ObjectCloseTxn`の既存未完後片付け義務へobject・世代ごとに記録する。再close・自律retry・隔離への移行では成功済みの登録解除を繰り返さず、未完対象の全件preflightを維持する。親cascadeの途中失敗後に子が独立した回収を行う場合も同一object・世代の成功記録だけを参照できる。
+
 `demux.unregister_filter()` / `demux.unregister_dvr()` のmissingを成功相当に扱えるのは、同一object / generationについてruntime failure経路で事前unregister済みというtyped記録が存在する場合だけとする。それ以外のmissingは公開close成功へ丸めない。
 
 cleanup commandの途中失敗後の後続command実行、未完step記録、同generationのrecovery `close()`、自律retry、authority移管、reaper進行、quarantine、公開操作拒否、ID / generation再利用可否は0-S-3Bの`ObjectCloseTxn`を唯一の正本とし、本節では再定義しない。

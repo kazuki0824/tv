@@ -377,7 +377,52 @@ impl ObjectRuntimeCleanupCommand {
     ) -> Result<(), ObjectCloseCleanupFailure> {
         self.fence
             .validate(runtime, CleanupStep::UnregisterRuntime)?;
-        unregister_public_runtime_entries(runtime, &self.entries, self.kind())
+        let kind = self.kind();
+        let public_runtime_entries: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry_requires_public_runtime_unregister(entry)
+                    && !runtime.object_table().runtime_unregister_completed(entry)
+            })
+            .collect();
+
+        // 通常close/Drop漏れで適用する検証は異なるが、未完の全件検証を先に行う契約は共通。
+        let mut preflight_collector = FirstErrorCollector::new();
+        for entry in &public_runtime_entries {
+            preflight_collector.push_result(match kind {
+                ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister => {
+                    runtime.validate_public_runtime_for_closed_aidl_entry(entry)
+                }
+                ObjectRuntimeCleanupKind::DropLeakPublicRuntimeUnregister => {
+                    runtime.validate_public_runtime_for_drop_leak_aidl_entry(entry)
+                }
+            });
+        }
+        preflight_collector.into_result().map_err(|error| {
+            ObjectCloseCleanupFailure::new(CleanupStep::UnregisterRuntime, error)
+        })?;
+
+        let mut cleanup_collector = FirstErrorCollector::new();
+        for entry in public_runtime_entries {
+            let result = match kind {
+                ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister => {
+                    runtime.unregister_public_runtime_for_closed_aidl_entry(entry)
+                }
+                ObjectRuntimeCleanupKind::DropLeakPublicRuntimeUnregister => {
+                    runtime.unregister_public_runtime_for_drop_leak_aidl_entry(entry)
+                }
+            };
+            // 登録解除の成功を、同じruntime lock内で既存の回収義務へ確定する。
+            cleanup_collector.push_result(result.and_then(|()| {
+                runtime
+                    .object_table_mut()
+                    .record_runtime_unregister_completed(&self.fence, entry)
+            }));
+        }
+        cleanup_collector
+            .into_result()
+            .map_err(|error| ObjectCloseCleanupFailure::new(CleanupStep::UnregisterRuntime, error))
     }
 
     pub fn execute_outcome_with<E: ObjectCloseRuntimeExecutor>(
@@ -726,6 +771,7 @@ struct CloseCleanupObligation {
     obligation_id: u64,
     recovery_requested_at: Option<Instant>,
     lnb_domain_close_completed: bool,
+    completed_runtime_unregistrations: BTreeSet<(AidlObjectId, AidlObjectGeneration)>,
     progress: CleanupObligationProgress,
 }
 
@@ -917,7 +963,7 @@ impl ObjectCloseCleanupAttempt {
             close_attempt: Some(completion.key),
         };
         let mut report = ObjectCleanupExecutionReport::new();
-        // 通常close計画ではowner callbackは高々1件で先頭にあり、再照合のretainも順序を保つ。
+        // 通常close計画ではowner callbackは高々1件で先頭に生成する。
         let mut artifact_cleanup_commands = artifact_cleanup_commands.into_iter().peekable();
         if let Some(command) = artifact_cleanup_commands
             .next_if(|target| target.kind == ObjectArtifactCleanupKind::OwnerCallbackRegistration)
@@ -1241,10 +1287,8 @@ fn artifact_cleanup_commands_for_close_plan(
     }
 
     for entry in entries {
-        if entry.object_id == target.object_id && entry.generation == target.generation {
-            continue;
-        }
-        if entry_has_callback_registration(runtime, entry) {
+        let is_root = entry.object_id == target.object_id && entry.generation == target.generation;
+        if !is_root && entry_has_callback_registration(runtime, entry) {
             let cleanup_kind = if target.object_kind == AidlObjectKind::Frontend
                 && entry.object_kind == AidlObjectKind::Lnb
             {
@@ -1262,47 +1306,6 @@ fn artifact_cleanup_commands_for_close_plan(
         }
     }
     commands
-}
-
-fn unregister_public_runtime_entries(
-    runtime: &mut TunerServiceRuntime,
-    entries: &[RuntimeObjectEntry],
-    kind: ObjectRuntimeCleanupKind,
-) -> Result<(), ObjectCloseCleanupFailure> {
-    let public_runtime_entries = entries
-        .iter()
-        .filter(|entry| entry_requires_public_runtime_unregister(entry));
-
-    // 通常close/Drop漏れで適用する検証は異なるが、全件検証を先に行う契約は共通。
-    let mut preflight_collector = FirstErrorCollector::new();
-    for entry in public_runtime_entries.clone() {
-        preflight_collector.push_result(match kind {
-            ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister => {
-                runtime.validate_public_runtime_for_closed_aidl_entry(entry)
-            }
-            ObjectRuntimeCleanupKind::DropLeakPublicRuntimeUnregister => {
-                runtime.validate_public_runtime_for_drop_leak_aidl_entry(entry)
-            }
-        });
-    }
-    preflight_collector
-        .into_result()
-        .map_err(|error| ObjectCloseCleanupFailure::new(CleanupStep::UnregisterRuntime, error))?;
-
-    let mut cleanup_collector = FirstErrorCollector::new();
-    for entry in public_runtime_entries {
-        cleanup_collector.push_result(match kind {
-            ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister => {
-                runtime.unregister_public_runtime_for_closed_aidl_entry(entry)
-            }
-            ObjectRuntimeCleanupKind::DropLeakPublicRuntimeUnregister => {
-                runtime.unregister_public_runtime_for_drop_leak_aidl_entry(entry)
-            }
-        });
-    }
-    cleanup_collector
-        .into_result()
-        .map_err(|error| ObjectCloseCleanupFailure::new(CleanupStep::UnregisterRuntime, error))
 }
 
 /// close時のcleanup責務と試行境界を永続的に保持する正本owner。
@@ -1612,6 +1615,7 @@ impl ObjectCloseTxn {
                     obligation_id,
                     recovery_requested_at: None,
                     lnb_domain_close_completed: false,
+                    completed_runtime_unregistrations: BTreeSet::new(),
                     progress: CleanupObligationProgress::Pending,
                 }))
             }
@@ -1670,6 +1674,36 @@ impl ObjectCloseTxn {
                 && obligation.obligation_id == attempt.obligation_id
                 && obligation.progress == CleanupObligationProgress::Executing(attempt.attempt_id)
         })
+    }
+
+    pub(crate) fn runtime_unregister_completed(&self, entry: &RuntimeObjectEntry) -> bool {
+        // 独立した子のcloseでも同一object・世代の成功記録は引き続き有効。
+        self.obligations.values().any(|obligation| {
+            obligation
+                .completed_runtime_unregistrations
+                .contains(&(entry.object_id, entry.generation))
+        })
+    }
+
+    pub(crate) fn record_runtime_unregister_completed(
+        &mut self,
+        fence: &ObjectCleanupExecutionFence,
+        entry: &RuntimeObjectEntry,
+    ) -> Result<(), HalError> {
+        let obligation = self
+            .obligations
+            .get_mut(&fence.object_id)
+            .filter(|obligation| obligation.generation == fence.generation)
+            .ok_or_else(|| {
+                HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "runtime unregister completion requires the current cleanup obligation",
+                )
+            })?;
+        obligation
+            .completed_runtime_unregistrations
+            .insert((entry.object_id, entry.generation));
+        Ok(())
     }
 
     pub(crate) fn lnb_domain_close_completed(
@@ -2177,11 +2211,16 @@ pub(crate) fn close_empty_demux_for_frontend_test(
     .unwrap();
     assert!(attempt.artifact_cleanup_commands.is_empty());
     assert!(attempt.domain_cleanup_command.is_none());
-    unregister_public_runtime_entries(
-        runtime,
-        &attempt.cascade_entries,
-        ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister,
+    ObjectRuntimeCleanupCommand::new(
+        attempt.cascade_entries.clone(),
+        ObjectCleanupExecutionFence::new(
+            runtime.object_table(),
+            attempt.completion.object_id,
+            attempt.completion.generation,
+            Some(attempt.completion.key),
+        ),
     )
+    .execute(runtime)
     .unwrap();
     finish_simulated_close(runtime, attempt.completion, Ok(())).unwrap();
 }
@@ -2873,8 +2912,10 @@ mod tests {
             ServiceBootOutcome::Ready,
         );
 
-        let demux = runtime.allocate_demux_runtime().unwrap();
-        let filter = runtime.allocate_filter_runtime(demux.id.0).unwrap();
+        let demux = runtime.transact_allocate_demux_runtime().unwrap();
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux.id.0)
+            .unwrap();
         runtime
             .register_demux_filter_runtime(
                 demux.id.0,
@@ -2939,11 +2980,16 @@ mod tests {
         .unwrap();
 
         // START一回性guardはrelation変更やcloseの拒否条件ではない。
-        unregister_public_runtime_entries(
-            &mut runtime,
-            &first.cascade_entries,
-            ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister,
+        ObjectRuntimeCleanupCommand::new(
+            first.cascade_entries.clone(),
+            ObjectCleanupExecutionFence::new(
+                runtime.object_table(),
+                first.completion.object_id,
+                first.completion.generation,
+                Some(first.completion.key),
+            ),
         )
+        .execute(&mut runtime)
         .expect("START中もdemuxと子filterを解除できる");
         assert!(runtime.registry().demux(demux.id).is_none());
         assert!(runtime.registry().filter(filter.id).is_none());
@@ -3837,6 +3883,8 @@ mod frontend_root_reopen_tests {
         runtime: Arc<std::sync::Mutex<TunerServiceRuntime>>,
         fail_later_step: bool,
         fail_callback: Option<AidlObjectId>,
+        fail_notifier: Option<AidlObjectId>,
+        notifier_worker: Option<DvrNotifierWorker>,
         callback_calls: Vec<(
             ObjectArtifactCleanupKind,
             AidlObjectId,
@@ -3855,6 +3903,8 @@ mod frontend_root_reopen_tests {
                 runtime,
                 fail_later_step,
                 fail_callback,
+                fail_notifier: None,
+                notifier_worker: None,
                 callback_calls: Vec::new(),
                 notifier_calls: Vec::new(),
             }
@@ -3885,9 +3935,29 @@ mod frontend_root_reopen_tests {
             command: ObjectArtifactCleanupCommand,
         ) -> Result<(), ObjectCloseCleanupFailure> {
             command.validate_execution(&self.runtime.lock().unwrap())?;
-            // このホストfixtureに通知workerはない。登録状況とは独立した停止指示の到達を検証する。
             self.notifier_calls
                 .push((command.object_id(), command.generation()));
+            if let Some(worker) = &self.notifier_worker {
+                assert_eq!(
+                    worker.registration.key(),
+                    (command.object_id(), command.generation())
+                );
+                worker.request_stop();
+            }
+            if self.fail_notifier == Some(command.object_id()) {
+                return Err(ObjectCloseCleanupFailure::new(
+                    command.step(),
+                    HalError::cleanup_failed("通知worker", "回収待ちの注入"),
+                ));
+            }
+            if let Some(worker) = self.notifier_worker.take() {
+                worker
+                    .join()
+                    .1
+                    .unwrap()
+                    .finish(&mut self.runtime.lock().unwrap())
+                    .unwrap();
+            }
             Ok(())
         }
     }
@@ -4143,7 +4213,18 @@ mod frontend_root_reopen_tests {
                 AidlObjectKind::Frontend | AidlObjectKind::Demux => &[None, Some(0), Some(1)],
                 _ => &[None, Some(0)],
             };
-            for &failed_callback_index in failed_callback_indices {
+            let cases = failed_callback_indices
+                .iter()
+                .copied()
+                .map(|index| (index, true))
+                .chain(
+                    failed_callback_indices
+                        .iter()
+                        .copied()
+                        .filter(|index| profile.is_none() && index.is_some())
+                        .map(|index| (index, false)),
+                );
+            for (failed_callback_index, fail_later_step) in cases {
                 let runtime = Arc::new(Mutex::new(
                     profile.map_or_else(TunerServiceRuntime::new, shared_power_profile_runtime),
                 ));
@@ -4205,7 +4286,7 @@ mod frontend_root_reopen_tests {
                     );
                     match target_kind {
                         AidlObjectKind::Filter => (filter.clone(), vec![filter], Vec::new(), dvr),
-                        AidlObjectKind::Dvr => (dvr.clone(), vec![dvr], Vec::new(), filter),
+                        AidlObjectKind::Dvr => (dvr.clone(), vec![dvr.clone()], vec![dvr], filter),
                         AidlObjectKind::Demux => (
                             parent,
                             vec![filter, dvr.clone()],
@@ -4310,8 +4391,8 @@ mod frontend_root_reopen_tests {
                     CloseRecheckExecutor::new(Arc::clone(&runtime), true, fail_id);
                 let order_b = expected_order(&b);
                 let (completion_b, report_b) = b.execute_cleanup_report_with_executor(
-                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), true, None),
-                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), true, None),
+                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), fail_later_step, None),
+                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), fail_later_step, None),
                     &mut artifacts_b,
                 );
                 assert!(report_b.first_error().is_some());
@@ -4337,6 +4418,15 @@ mod frontend_root_reopen_tests {
                         );
                     }
                     assert!(entry_has_callback_registration(&service, &control));
+                    if !fail_later_step {
+                        for entry in &callback_entries {
+                            assert!(service.object_table().runtime_unregister_completed(entry));
+                            assert!(service
+                                .validate_public_runtime_for_closed_aidl_entry(entry)
+                                .is_err());
+                        }
+                        assert!(service.object_table().runtime_unregister_completed(&root));
+                    }
                     a.begin_cleanup_attempt(&mut service).unwrap()
                 };
                 let mut artifacts_a = CloseRecheckExecutor::new(Arc::clone(&runtime), false, None);
@@ -4418,6 +4508,195 @@ mod frontend_root_reopen_tests {
                     control.generation()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn demux_close_keeps_completed_unregistrations_during_notifier_cleanup() {
+        use maleicacid_tuner_hal2_domain_request::{
+            DvrConfigureKind, DvrConfigureRequest, DvrDataFormat, DvrOpenKind,
+        };
+        use std::sync::Mutex;
+        // 通常retry・子の独立close後の親retry・隔離への引き継ぎ・DVR本人close。
+        for case in 0..4 {
+            let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+            let (demux, demux_id) = runtime
+                .lock()
+                .unwrap()
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::Demux)
+                .unwrap();
+            let dvr =
+                crate::tests::open_committed_test_dvr(&runtime, &demux, DvrOpenKind::Playback);
+            let dvr_id = i32::try_from(dvr.public_runtime_id().0).unwrap();
+            let worker = {
+                let mut service = runtime.lock().unwrap();
+                service
+                    .configure_dvr_runtime_request(
+                        dvr_id,
+                        DvrConfigureRequest {
+                            kind: DvrConfigureKind::Playback,
+                            status_mask: 0,
+                            low_threshold_bytes: 0,
+                            high_threshold_bytes: 0,
+                            data_format: DvrDataFormat::Ts,
+                            packet_size: 188,
+                        },
+                    )
+                    .unwrap();
+                service.transact_start_dvr_runtime(dvr_id).unwrap();
+                DvrNotifierStart::register(&mut service, dvr.object_id(), dvr.generation())
+                    .unwrap()
+                    .spawn(
+                        "close-notifier-test".to_string(),
+                        |context| {
+                            while !context.stop_requested() {
+                                context.wait_until(None);
+                            }
+                            Ok(())
+                        },
+                        || {},
+                    )
+                    .unwrap()
+            };
+            let close = |service: &mut TunerServiceRuntime, entry: &RuntimeObjectEntry, method| {
+                close_object_use_case(
+                    service,
+                    entry.object_id(),
+                    entry.generation(),
+                    entry.object_kind(),
+                    method,
+                )
+                .unwrap()
+                .begin_cleanup_attempt(service)
+                .unwrap()
+            };
+            let mut artifacts = CloseRecheckExecutor::new(Arc::clone(&runtime), false, None);
+            artifacts.notifier_worker = Some(worker);
+            if case != 3 {
+                artifacts.fail_notifier = Some(dvr.object_id());
+            }
+            let first = if case == 3 {
+                close(&mut runtime.lock().unwrap(), &dvr, AidlMethodCall::DvrClose)
+            } else {
+                close(
+                    &mut runtime.lock().unwrap(),
+                    &demux,
+                    AidlMethodCall::DemuxClose,
+                )
+            };
+            let (completion, report) = first.execute_cleanup_report_with_executor(
+                &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
+                &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
+                &mut artifacts,
+            );
+            assert_eq!(
+                artifacts.notifier_calls,
+                vec![(dvr.object_id(), dvr.generation())]
+            );
+            if case == 3 {
+                assert!(artifacts.notifier_worker.is_none());
+                assert!(artifacts.callback_calls.is_empty());
+                assert!(report.first_error().is_none());
+                let mut service = runtime.lock().unwrap();
+                finish_object_close_use_case(&mut service, completion).unwrap();
+                assert_eq!(
+                    service
+                        .object_table()
+                        .entry(dvr.object_id())
+                        .unwrap()
+                        .lifecycle,
+                    crate::RuntimeObjectLifecycle::Closed
+                );
+                assert!(service
+                    .validate_public_runtime_for_closed_aidl_entry(&demux)
+                    .is_ok());
+                continue;
+            }
+            assert_eq!(
+                report.first_error().unwrap().step(),
+                CleanupStep::StopWorker
+            );
+            {
+                let mut service = runtime.lock().unwrap();
+                assert!(service
+                    .validate_public_runtime_for_closed_aidl_entry(&demux)
+                    .is_err());
+                assert!(service
+                    .validate_public_runtime_for_closed_aidl_entry(&dvr)
+                    .is_err());
+                assert!(service.object_table().runtime_unregister_completed(&demux));
+                assert!(service.object_table().runtime_unregister_completed(&dvr));
+                assert!(finish_object_close_use_case(&mut service, completion).is_err());
+                assert!(matches!(
+                    service
+                        .root_open_txn()
+                        .open_root_object(crate::RootOpenRequest::DemuxById(demux_id)),
+                    Err(HalError::Unsupported(_))
+                ));
+            }
+            artifacts
+                .notifier_worker
+                .take()
+                .unwrap()
+                .join()
+                .1
+                .unwrap()
+                .finish(&mut runtime.lock().unwrap())
+                .unwrap();
+            let execute = |attempt: ObjectCloseCleanupAttempt| {
+                let (completion, report) = attempt.execute_cleanup_report_with_executor(
+                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
+                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
+                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
+                );
+                assert!(report.first_error().is_none(), "{:?}", report.first_error());
+                finish_object_close_use_case(&mut runtime.lock().unwrap(), completion).unwrap();
+            };
+            if case == 1 {
+                let child = close(&mut runtime.lock().unwrap(), &dvr, AidlMethodCall::DvrClose);
+                execute(child);
+            }
+            if case == 2 {
+                let plan = quarantine_object_drop_leak_use_case(
+                    &mut runtime.lock().unwrap(),
+                    demux.object_id(),
+                    demux.generation(),
+                )
+                .unwrap()
+                .expect_prepared();
+                let report = plan.execute_terminalization_report_with_executor(
+                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
+                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
+                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
+                );
+                assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+            } else {
+                let retry = close(
+                    &mut runtime.lock().unwrap(),
+                    &demux,
+                    AidlMethodCall::DemuxClose,
+                );
+                execute(retry);
+            }
+            let mut service = runtime.lock().unwrap();
+            for entry in [&demux, &dvr] {
+                assert_eq!(
+                    service
+                        .object_table()
+                        .entry(entry.object_id())
+                        .unwrap()
+                        .lifecycle,
+                    crate::RuntimeObjectLifecycle::Closed
+                );
+                assert!(!service.object_table().runtime_unregister_completed(entry));
+            }
+            assert!(!service.failure_state().snapshot().service_critical);
+            let (_, reopened_id) = service
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::DemuxById(demux_id))
+                .unwrap();
+            assert_eq!(reopened_id, demux_id);
         }
     }
 
@@ -6940,7 +7219,10 @@ mod frontend_root_reopen_tests {
                 voltage: LnbVoltage::Voltage15V,
                 ..LnbElectricalState::safe()
             };
-            service.record_lnb_drop_leak(a.0).unwrap();
+            service
+                .lnb_mutation_context()
+                .record_lnb_drop_leak(a.0)
+                .unwrap();
             let (started_tx, started_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             start_frontend_worker_fixture(

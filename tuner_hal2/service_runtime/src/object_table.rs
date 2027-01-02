@@ -7,7 +7,7 @@ use maleicacid_tuner_hal2_resource_ledger::{CleanupStep, LedgerGeneration, Ledge
 
 use crate::object_close_txn::{
     CloseCleanupAttemptKey, CloseCleanupAttemptOutcome, CloseCleanupAuthorityKey, DvrNotifierStart,
-    ObjectCloseTxn, ObjectCloseTxnStateError,
+    ObjectCleanupExecutionFence, ObjectCloseTxn, ObjectCloseTxnStateError,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -686,6 +686,25 @@ impl RuntimeObjectTable {
     ) -> bool {
         self.object_close_txn
             .attempt_is_current(object_id, generation, attempt)
+    }
+
+    pub(crate) fn runtime_unregister_completed(&self, entry: &RuntimeObjectEntry) -> bool {
+        self.object_close_txn.runtime_unregister_completed(entry)
+    }
+
+    pub(crate) fn record_runtime_unregister_completed(
+        &mut self,
+        fence: &ObjectCleanupExecutionFence,
+        entry: &RuntimeObjectEntry,
+    ) -> Result<(), HalError> {
+        if !fence.is_current(self) {
+            return Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "runtime unregister completion belongs to another table or inactive attempt",
+            ));
+        }
+        self.object_close_txn
+            .record_runtime_unregister_completed(fence, entry)
     }
 
     pub(crate) fn lnb_domain_close_completed(
