@@ -1440,18 +1440,8 @@ pub fn set_frontend_lnb_object_use_case(
             runtime.as_ref(),
             "frontend LNB割当中にservice runtimeのロックが汚染されました",
         )?;
-        let current_id = FrontendRuntimeId(
-            dispatch
-                .consume_for_object(
-                    &guard,
-                    object_id,
-                    object_generation,
-                    AidlObjectKind::Frontend,
-                )?
-                .public_id(),
-        );
-        let current = guard.query().frontend_entry_for_public_id(current_id)?;
-        if current.id != frontend_id {
+        let current_id = dispatch.consume_for_frontend(&guard, object_id, object_generation)?;
+        if current_id != frontend_id {
             return Err(HalError::internal(
                 maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
                 "frontend object changed runtime id before LNB assignment",

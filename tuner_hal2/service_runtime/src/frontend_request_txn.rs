@@ -376,12 +376,7 @@ impl TunerServiceRuntime {
         frontend_id: FrontendRuntimeId,
         request: &FrontendTuneRequest,
     ) -> Result<&FrontendRegistryEntry, HalError> {
-        let entry = self
-            .query()
-            .frontend_entry(frontend_id)
-            .ok_or(HalError::Unsupported(
-                "frontend runtime entry is not available",
-            ))?;
+        let entry = self.query().frontend_entry_for_public_id(frontend_id)?;
         validate_frontend_request_invalid_arguments_against_entry(entry, request)?;
         validate_frontend_request_availability_against_entry(entry, request)?;
         validate_frontend_lnb_candidate(self, entry, request)?;

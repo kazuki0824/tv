@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use crate::registry::LnbRegistryProfile;
+use crate::registry::{FrontendRuntimeId, LnbRegistryProfile};
 use maleicacid_tuner_hal2_common::{
     FrontendBackendKind, FrontendSystem, HalError, HalInternalKind, HalInvalidArgumentKind,
     HalInvalidStateKind,
@@ -563,6 +563,20 @@ impl ObjectMethodExecutionToken {
             .map_err(crate::error_mapping::object_table_error_to_hal)?;
         RuntimeObjectPublicEntry::from_checked_entry(entry)
             .map_err(|error| error.into_hal_for_object_method())
+    }
+
+    pub(crate) fn consume_for_frontend(
+        self,
+        runtime: &TunerServiceRuntime,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Result<FrontendRuntimeId, HalError> {
+        let entry =
+            self.consume_for_object(runtime, object_id, generation, AidlObjectKind::Frontend)?;
+        Ok(runtime
+            .query()
+            .frontend_entry_for_public_id(FrontendRuntimeId(entry.public_id()))?
+            .id)
     }
 }
 
