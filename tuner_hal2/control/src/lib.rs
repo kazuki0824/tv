@@ -24,30 +24,24 @@ impl WorkerRuntimeOwnerFailure {
     }
 
     pub fn into_hal(self, owner: &'static str) -> maleicacid_tuner_hal2_common::HalError {
-        use maleicacid_tuner_hal2_common::{HalError, HalInternalKind};
-        match self.into_terminal_result::<()>(owner) {
-            WorkerTerminalResult::RuntimeFailure(error) => error,
-            _ => HalError::internal(
+        use maleicacid_tuner_hal2_common::{
+            HalError, HalErrorDetail, HalInternalKind, WorkerLockKind,
+        };
+        match self {
+            Self::ThreadPanic => HalError::internal(
                 HalInternalKind::WorkerPanicOrJoinFailure,
-                format!("{owner}: {self:?}"),
+                format!("{owner}: thread panicked"),
             ),
-        }
-    }
-
-    pub fn into_terminal_result<T>(self, owner: &'static str) -> WorkerTerminalResult<T> {
-        use maleicacid_tuner_hal2_common::{HalError, HalInternalKind, WorkerLockKind};
-        let error = match self {
-            Self::ThreadPanic | Self::JoinFailure => {
-                return WorkerTerminalResult::PanicOrJoinFailure;
-            }
+            Self::JoinFailure => HalError::internal(
+                HalInternalKind::WorkerPanicOrJoinFailure,
+                format!("{owner}: thread join failed"),
+            ),
             Self::JoinObserverStartFailure { errno } => HalError::Io {
                 backend: owner,
                 operation: "物理join実行thread生成",
                 path: None,
                 errno,
-                detail: maleicacid_tuner_hal2_common::HalErrorDetail::new(
-                    "join observer could not start",
-                ),
+                detail: HalErrorDetail::new("join observer could not start"),
             },
             Self::ResultLockPoison => HalError::WorkerLockPoisoned {
                 owner,
@@ -57,14 +51,26 @@ impl WorkerRuntimeOwnerFailure {
                 owner,
                 lock: WorkerLockKind::Completion,
             },
-            Self::MissingReport
-            | Self::ResultAlreadyCollected
-            | Self::JoinObserverHandoffFailure => HalError::internal(
+            Self::MissingReport => HalError::internal(
                 HalInternalKind::InvariantViolation,
-                format!("{owner}: {self:?}"),
+                format!("{owner}: finished without report"),
             ),
-        };
-        WorkerTerminalResult::RuntimeFailure(error)
+            Self::ResultAlreadyCollected => HalError::internal(
+                HalInternalKind::InvariantViolation,
+                format!("{owner}: thread result already collected"),
+            ),
+            Self::JoinObserverHandoffFailure => HalError::internal(
+                HalInternalKind::InvariantViolation,
+                format!("{owner}: physical join handoff failed"),
+            ),
+        }
+    }
+
+    pub fn into_terminal_result<T>(self, owner: &'static str) -> WorkerTerminalResult<T> {
+        match self {
+            Self::ThreadPanic | Self::JoinFailure => WorkerTerminalResult::PanicOrJoinFailure,
+            _ => WorkerTerminalResult::RuntimeFailure(self.into_hal(owner)),
+        }
     }
 }
 
@@ -3401,25 +3407,102 @@ mod tests {
     }
 
     #[test]
-    fn owner_failure_keeps_missing_results_distinct_from_panic_and_join() {
-        use super::{WorkerRuntimeOwnerFailure, WorkerTerminalResult};
-        for failure in [
-            WorkerRuntimeOwnerFailure::MissingReport,
-            WorkerRuntimeOwnerFailure::ResultAlreadyCollected,
-        ] {
-            assert!(matches!(
-                failure.into_terminal_result::<()>("test"),
-                WorkerTerminalResult::RuntimeFailure(_)
-            ));
-        }
-        for failure in [
-            WorkerRuntimeOwnerFailure::ThreadPanic,
-            WorkerRuntimeOwnerFailure::JoinFailure,
-        ] {
-            assert_eq!(
-                failure.into_terminal_result::<()>("test"),
-                WorkerTerminalResult::PanicOrJoinFailure
-            );
+    fn owner_failure_conversion_preserves_typed_identity_and_terminal_category() {
+        use super::{WorkerRuntimeOwnerFailure as Failure, WorkerTerminalResult};
+        use maleicacid_tuner_hal2_common::{
+            HalError, HalErrorDetail, HalInternalKind, WorkerLockKind,
+        };
+        for owner in ["frontend", "DVR notifier"] {
+            for (failure, error, panic_or_join) in [
+                (
+                    Failure::ThreadPanic,
+                    HalError::internal(
+                        HalInternalKind::WorkerPanicOrJoinFailure,
+                        format!("{owner}: thread panicked"),
+                    ),
+                    true,
+                ),
+                (
+                    Failure::JoinFailure,
+                    HalError::internal(
+                        HalInternalKind::WorkerPanicOrJoinFailure,
+                        format!("{owner}: thread join failed"),
+                    ),
+                    true,
+                ),
+                (
+                    Failure::JoinObserverStartFailure { errno: Some(11) },
+                    HalError::Io {
+                        backend: owner,
+                        operation: "物理join実行thread生成",
+                        path: None,
+                        errno: Some(11),
+                        detail: HalErrorDetail::new("join observer could not start"),
+                    },
+                    false,
+                ),
+                (
+                    Failure::JoinObserverStartFailure { errno: None },
+                    HalError::Io {
+                        backend: owner,
+                        operation: "物理join実行thread生成",
+                        path: None,
+                        errno: None,
+                        detail: HalErrorDetail::new("join observer could not start"),
+                    },
+                    false,
+                ),
+                (
+                    Failure::JoinObserverHandoffFailure,
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        format!("{owner}: physical join handoff failed"),
+                    ),
+                    false,
+                ),
+                (
+                    Failure::ResultLockPoison,
+                    HalError::WorkerLockPoisoned {
+                        owner,
+                        lock: WorkerLockKind::Result,
+                    },
+                    false,
+                ),
+                (
+                    Failure::CompletionLockPoison,
+                    HalError::WorkerLockPoisoned {
+                        owner,
+                        lock: WorkerLockKind::Completion,
+                    },
+                    false,
+                ),
+                (
+                    Failure::MissingReport,
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        format!("{owner}: finished without report"),
+                    ),
+                    false,
+                ),
+                (
+                    Failure::ResultAlreadyCollected,
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        format!("{owner}: thread result already collected"),
+                    ),
+                    false,
+                ),
+            ] {
+                assert_eq!(failure.into_hal(owner), error);
+                assert_eq!(
+                    failure.into_terminal_result::<()>(owner),
+                    if panic_or_join {
+                        WorkerTerminalResult::PanicOrJoinFailure
+                    } else {
+                        WorkerTerminalResult::RuntimeFailure(error)
+                    }
+                );
+            }
         }
     }
 

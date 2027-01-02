@@ -2,56 +2,10 @@
 
 use std::time::Instant;
 
-use maleicacid_tuner_hal2_common::{HalError, HalErrorDetail, HalInternalKind, WorkerLockKind};
+use maleicacid_tuner_hal2_common::{HalError, HalErrorDetail};
 use maleicacid_tuner_hal2_control_core::{
-    WorkerContext, WorkerHandle, WorkerRuntime, WorkerRuntimeOwnerFailure, WorkerRuntimePoll,
-    WorkerTerminalResult,
+    WorkerContext, WorkerHandle, WorkerRuntime, WorkerRuntimePoll, WorkerTerminalResult,
 };
-
-fn owner_failure_to_hal(error: WorkerRuntimeOwnerFailure, name: &'static str) -> HalError {
-    let detail = match error {
-        WorkerRuntimeOwnerFailure::ThreadPanic => {
-            return HalError::internal(
-                HalInternalKind::WorkerPanicOrJoinFailure,
-                format!("{name}: thread panicked"),
-            );
-        }
-        WorkerRuntimeOwnerFailure::JoinFailure => {
-            return HalError::internal(
-                HalInternalKind::WorkerPanicOrJoinFailure,
-                format!("{name}: thread join failed"),
-            );
-        }
-        WorkerRuntimeOwnerFailure::JoinObserverStartFailure { errno } => {
-            return HalError::Io {
-                backend: name,
-                operation: "物理join実行thread生成",
-                path: None,
-                errno,
-                detail: HalErrorDetail::new("join observer could not start"),
-            };
-        }
-        WorkerRuntimeOwnerFailure::JoinObserverHandoffFailure => "physical join handoff failed",
-        WorkerRuntimeOwnerFailure::ResultLockPoison => {
-            return HalError::WorkerLockPoisoned {
-                owner: name,
-                lock: WorkerLockKind::Result,
-            };
-        }
-        WorkerRuntimeOwnerFailure::CompletionLockPoison => {
-            return HalError::WorkerLockPoisoned {
-                owner: name,
-                lock: WorkerLockKind::Completion,
-            };
-        }
-        WorkerRuntimeOwnerFailure::MissingReport => "finished without report",
-        WorkerRuntimeOwnerFailure::ResultAlreadyCollected => "thread result already collected",
-    };
-    HalError::internal(
-        HalInternalKind::InvariantViolation,
-        format!("{name}: {detail}"),
-    )
-}
 
 pub(crate) enum ThreadResultPoll<T> {
     Running,
@@ -122,11 +76,11 @@ where
         match self.owner.collect_if_finished() {
             WorkerRuntimePoll::Running => ThreadResultPoll::Running,
             WorkerRuntimePoll::PendingFailure(error) => {
-                ThreadResultPoll::PendingFailure(owner_failure_to_hal(error, self.name))
+                ThreadResultPoll::PendingFailure(error.into_hal(self.name))
             }
             WorkerRuntimePoll::Completed(result) => ThreadResultPoll::Completed(result),
             WorkerRuntimePoll::OwnerFailure(error) => {
-                ThreadResultPoll::Completed(Err(owner_failure_to_hal(error, self.name)))
+                ThreadResultPoll::Completed(Err(error.into_hal(self.name)))
             }
         }
     }
@@ -136,7 +90,7 @@ where
     ) -> Result<Option<WorkerTerminalResult<T>>, HalError> {
         match self.owner.collect_if_finished() {
             WorkerRuntimePoll::Running => Ok(None),
-            WorkerRuntimePoll::PendingFailure(error) => Err(owner_failure_to_hal(error, self.name)),
+            WorkerRuntimePoll::PendingFailure(error) => Err(error.into_hal(self.name)),
             WorkerRuntimePoll::Completed(Ok(result)) => {
                 Ok(Some(WorkerTerminalResult::Normal(result)))
             }
@@ -156,7 +110,7 @@ where
         let name = self.name;
         match self
             .owner
-            .join_after_stop(|error| notice(owner_failure_to_hal(error, name)))
+            .join_after_stop(|error| notice(error.into_hal(name)))
         {
             Ok(Ok(result)) => WorkerTerminalResult::Normal(result),
             Ok(Err(error)) => WorkerTerminalResult::RuntimeFailure(error),
@@ -168,10 +122,10 @@ where
         let name = self.name;
         match self
             .owner
-            .join_after_stop(|error| notice(owner_failure_to_hal(error, name)))
+            .join_after_stop(|error| notice(error.into_hal(name)))
         {
             Ok(result) => result,
-            Err(error) => Err(owner_failure_to_hal(error, name)),
+            Err(error) => Err(error.into_hal(name)),
         }
     }
 
@@ -180,7 +134,7 @@ where
         deadline: Option<Instant>,
     ) -> Result<bool, ThreadResultWaitFailure> {
         self.owner.wait_until_finished(deadline).map_err(|error| {
-            let failure = owner_failure_to_hal(error, self.name);
+            let failure = error.into_hal(self.name);
             if error.is_pending_observer_failure() {
                 ThreadResultWaitFailure::Pending(failure)
             } else {
@@ -196,56 +150,6 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn owner_poison_preserves_lock_identity() {
-        for (failure, lock) in [
-            (
-                WorkerRuntimeOwnerFailure::ResultLockPoison,
-                WorkerLockKind::Result,
-            ),
-            (
-                WorkerRuntimeOwnerFailure::CompletionLockPoison,
-                WorkerLockKind::Completion,
-            ),
-        ] {
-            assert_eq!(
-                owner_failure_to_hal(failure, "frontend"),
-                HalError::WorkerLockPoisoned {
-                    owner: "frontend",
-                    lock,
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn nested_owner_failure_keeps_join_kind() {
-        for failure in [
-            WorkerRuntimeOwnerFailure::ThreadPanic,
-            WorkerRuntimeOwnerFailure::JoinFailure,
-        ] {
-            assert!(matches!(
-                owner_failure_to_hal(failure, "frontend"),
-                HalError::Internal {
-                    kind: HalInternalKind::WorkerPanicOrJoinFailure,
-                    ..
-                }
-            ));
-        }
-        for failure in [
-            WorkerRuntimeOwnerFailure::MissingReport,
-            WorkerRuntimeOwnerFailure::ResultAlreadyCollected,
-        ] {
-            assert!(matches!(
-                owner_failure_to_hal(failure, "frontend"),
-                HalError::Internal {
-                    kind: HalInternalKind::InvariantViolation,
-                    ..
-                }
-            ));
-        }
-    }
-
-    #[test]
     fn adapter_reports_normal_completion() {
         let owner = ThreadResultOwner::start("normal", || Ok(7u32)).unwrap();
         assert_eq!(
@@ -258,22 +162,33 @@ mod tests {
 
     #[test]
     fn collected_result_does_not_become_a_panic() {
+        use maleicacid_tuner_hal2_common::HalInternalKind;
         let mut owner = ThreadResultOwner::start("collected", || Ok(7u32)).unwrap();
         assert!(owner.wait_until_finished(None).unwrap());
         assert_eq!(
             owner.collect_terminal_if_finished(),
             Ok(Some(WorkerTerminalResult::Normal(7)))
         );
-        assert!(matches!(
-            owner.join_terminal_after_stop(|error| panic!(
-                "unexpected pending observer failure: {error:?}"
-            )),
-            WorkerTerminalResult::RuntimeFailure(_)
-        ));
+        assert_eq!(
+            owner.join_terminal_after_stop(|error| panic!("予期しない監視失敗: {error:?}")),
+            WorkerTerminalResult::RuntimeFailure(HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "collected: thread result already collected",
+            ))
+        );
     }
 
     #[test]
     fn panic_keeps_its_terminal_category() {
+        use maleicacid_tuner_hal2_common::HalInternalKind;
+        let direct = ThreadResultOwner::<()>::start("panic", || panic!("injected")).unwrap();
+        assert_eq!(
+            direct.join_after_stop(|error| panic!("予期しない監視失敗: {error:?}")),
+            Err(HalError::internal(
+                HalInternalKind::WorkerPanicOrJoinFailure,
+                "panic: thread panicked"
+            ))
+        );
         let owner = ThreadResultOwner::<()>::start("panic", || panic!("injected")).unwrap();
         assert_eq!(
             owner.join_terminal_after_stop(|error| panic!(

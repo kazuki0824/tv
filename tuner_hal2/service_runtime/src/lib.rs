@@ -149,7 +149,6 @@ pub use worker_runtime::{
     WorkerRuntimeSupervisorStartOperation, WorkerRuntimeSupervisorStopDisposition,
     WorkerRuntimeWakeHandle, WorkerTerminalResult, CLEANUP_RETRY_SCHEDULE_MS,
     CLEANUP_TERMINAL_DEADLINE_MS, WORKER_IO_DEADLINE_MS, WORKER_REAPER_DEADLINE_MS,
-    WORKER_REAPER_WAIT_POLL_MS,
 };
 #[cfg(test)]
 mod failure_injection_tests;

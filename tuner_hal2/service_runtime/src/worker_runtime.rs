@@ -5,7 +5,6 @@ pub use maleicacid_tuner_hal2_control_core::{
     WorkerRuntimeSupervisorActiveEntry, WorkerRuntimeSupervisorReapingEntry,
     WorkerRuntimeSupervisorStartDisposition, WorkerRuntimeSupervisorStartOperation,
     WorkerRuntimeSupervisorStopDisposition, WorkerRuntimeWakeHandle, WorkerTerminalResult,
-    WORKER_REAPER_WAIT_POLL_MS,
 };
 
 pub const CLEANUP_RETRY_SCHEDULE_MS: &[u64] = &[0, 10, 100, 1_000];
