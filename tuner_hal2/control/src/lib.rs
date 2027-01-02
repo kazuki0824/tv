@@ -2330,12 +2330,23 @@ where
     }
 
     #[cfg(feature = "test-reaper-state-lock")]
-    pub fn with_pending_state_lock_for_test<T>(
+    pub fn with_reaper_state_lock_for_test<T>(
         &self,
+        terminal: bool,
         action: impl FnOnce() -> T,
     ) -> Result<T, maleicacid_tuner_hal2_common::HalError> {
-        let _guard = self.pending.lock_state()?;
-        Ok(action())
+        if terminal {
+            let _guard = self.pending.failure.terminal_failure.lock().map_err(|_| {
+                maleicacid_tuner_hal2_common::HalError::WorkerLockPoisoned {
+                    owner: "ワーカー回収終端",
+                    lock: maleicacid_tuner_hal2_common::WorkerLockKind::Result,
+                }
+            })?;
+            Ok(action())
+        } else {
+            let _guard = self.pending.lock_state()?;
+            Ok(action())
+        }
     }
 
     pub fn begin_release_wait<const N: usize>(
