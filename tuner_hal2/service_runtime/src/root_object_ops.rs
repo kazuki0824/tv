@@ -645,7 +645,10 @@ mod tests {
                         "descrambler session is closed",
                     )
                 }
-                _ => unreachable!(),
+                RootOpenRequest::FrontendById(_) => {
+                    // ループの入力はDemux、DemuxById(1)、Descramblerに限定される。
+                    unreachable!()
+                }
             };
             assert_resource(&runtime, &prepared, false);
             assert_eq!(

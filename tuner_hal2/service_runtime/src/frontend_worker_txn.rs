@@ -2,7 +2,9 @@ use std::io::Write;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use crate::boot::{prepare_frontend_demux_live_pump_from_reader, BoundDemuxGeneration};
+use crate::boot::{
+    prepare_frontend_demux_live_pump_from_reader, BoundDemuxGeneration, RuntimeObjectPublicEntry,
+};
 use crate::cleanup_execution::{
     CleanupExecutionDiagnosticSnapshot, CleanupExecutionReport, CleanupExecutionStepOutcome,
     SharedCleanupDiagnostics,
@@ -18,7 +20,7 @@ use crate::{
         FrontendFixedPowerPreparation, FrontendOperationEvent, FrontendTuneScanTxn,
         FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
     },
-    object_lifecycle::{aidl_frontend_public_runtime_id_for_domain_cleanup, aidl_object_live},
+    object_lifecycle::aidl_frontend_public_runtime_id_for_domain_cleanup,
     object_method_use_case::ObjectMethodExecutionToken,
     start_frontend_demux_live_pump_from_reader, ObjectDomainCleanupCommand, TunerServiceRuntime,
 };
@@ -1796,7 +1798,6 @@ fn ensure_frontend_ticket_still_targets_object(
     object_generation: AidlObjectGeneration,
     frontend_id: FrontendRuntimeId,
 ) -> Result<(), HalError> {
-    ensure_frontend_object_still_live(guard, object_id, object_generation)?;
     let resolved_frontend_id =
         resolve_frontend_object_for_method(guard, object_id, object_generation)?;
     if resolved_frontend_id != frontend_id {
@@ -2098,17 +2099,15 @@ fn resolve_frontend_object_for_method(
     generation: AidlObjectGeneration,
 ) -> Result<FrontendRuntimeId, HalError> {
     let entry = runtime
+        .object_table()
+        .entry_for_kind(object_id, generation, AidlObjectKind::Frontend)
+        .map_err(crate::error_mapping::object_table_error_to_hal)?;
+    let public_entry = RuntimeObjectPublicEntry::from_checked_entry(entry)
+        .map_err(|error| error.into_hal_for_object_method())?;
+    let frontend = runtime
         .query()
-        .frontend_entry_for_aidl_object(object_id, generation)?;
-    Ok(entry.id)
-}
-
-fn ensure_frontend_object_still_live(
-    runtime: &TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-) -> Result<(), HalError> {
-    aidl_object_live(runtime, object_id, generation, AidlObjectKind::Frontend)
+        .frontend_entry_for_public_id(FrontendRuntimeId(public_entry.public_id()))?;
+    Ok(frontend.id)
 }
 
 #[cfg(test)]
@@ -5632,7 +5631,6 @@ pub(crate) fn wait_for_frontend_reaper_release<'a>(
             runtime,
             "frontend reaper受付待機後にservice runtime lockが汚染されています",
         )?;
-        ensure_frontend_object_still_live(&guard, object_id, object_generation)?;
         let revalidated_frontend_id =
             resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
         if revalidated_frontend_id != frontend_id {
@@ -6583,7 +6581,6 @@ fn start_frontend_backend_scan_session_worker_impl(
             &runtime,
             "frontend scan power preparation runtime lock poisoned",
         )?;
-        ensure_frontend_object_still_live(&guard, object_id, object_generation)?;
         let revalidated_frontend_id =
             resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
         if revalidated_frontend_id != frontend_id {
