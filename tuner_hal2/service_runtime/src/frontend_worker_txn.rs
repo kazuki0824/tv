@@ -9722,6 +9722,49 @@ mod scan_contract_tests {
     }
 
     #[test]
+    fn join_observer_notice_keeps_typed_error_and_is_not_a_worker_terminal() {
+        use maleicacid_tuner_hal2_common::HalErrorDetail;
+        let runtime = TunerServiceRuntime::new();
+        let sink = runtime.frontend_worker_cleanup_diagnostic_sink();
+        let frontend_id = FrontendRuntimeId(7);
+        let error = HalError::Io {
+            backend: "maleicacid-frontend-live-pump",
+            operation: "物理join実行thread生成",
+            path: None,
+            errno: Some(11),
+            detail: HalErrorDetail::new("join observer could not start"),
+        };
+        let failure_state = runtime.failure_state().snapshot();
+        record_frontend_join_observer_failure(
+            &sink,
+            frontend_id,
+            FrontendWorkerKind::Tune,
+            12,
+            error.clone(),
+        )
+        .unwrap();
+        let snapshot = sink.snapshot().unwrap();
+        assert_eq!(snapshot.records().len(), 1);
+        let record = &snapshot.records()[0];
+        assert_eq!(
+            record.kind(),
+            FrontendWorkerCleanupDiagnosticKind::JoinObserverFailure
+        );
+        assert_eq!(
+            record.target(),
+            FrontendWorkerCleanupTarget::frontend(frontend_id)
+        );
+        assert_eq!(record.public_error(), Some(&error));
+        assert!(
+            matches!(record.report().outcomes(), [FrontendWorkerCleanupStepOutcome::JoinObserver {
+            target, worker_kind: FrontendWorkerKind::Tune,
+            worker_generation: FrontendWorkerCleanupWorkerGeneration::Known(12), result: Err(actual),
+        }] if *target == FrontendWorkerCleanupTarget::frontend(frontend_id) && actual == &error)
+        );
+        assert_eq!(runtime.failure_state().snapshot(), failure_state);
+    }
+
+    #[test]
     fn frontend_cleanup_severity_tracks_operation_and_actual_failure() {
         use FrontendWorkerCleanupDiagnosticKind::*;
         let target = FrontendWorkerCleanupTarget::frontend(FrontendRuntimeId(7));
