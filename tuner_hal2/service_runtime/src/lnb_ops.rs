@@ -2012,7 +2012,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
                 service
                     .lnb_mutation_context()
-                    .lnb_mutation_context()
                     .open_lnb_for_public_id(lnb_id.0)
                     .unwrap();
                 if prior_public_with_fixed {
@@ -4137,7 +4136,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             );
             assert_eq!(first.registry_state(), LnbElectricalState::safe());
             guard
-                .lnb_mutation_context()
                 .lnb_mutation_context()
                 .open_lnb_for_public_id(first_id)
                 .unwrap();
