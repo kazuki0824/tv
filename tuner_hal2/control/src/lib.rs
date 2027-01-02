@@ -1612,6 +1612,19 @@ where
     }
 }
 
+#[cfg(feature = "test-reaper-state-lock")]
+std::thread_local! {
+    static REGISTERED_REAPER_WAIT_CONTENDED_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "test-reaper-state-lock")]
+pub fn on_registered_reaper_wait_contended_for_test(action: impl FnOnce() + 'static) {
+    REGISTERED_REAPER_WAIT_CONTENDED_FOR_TEST.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(action));
+    });
+}
+
 /// 最初に保留を確認した呼出しの解放観測票。予約変更権限は持たない。
 #[must_use]
 pub struct WorkerReaperReleaseWait<K, V, const N: usize> {
@@ -1625,6 +1638,14 @@ pub struct WorkerReaperReleaseWait<K, V, const N: usize> {
 impl<K: Ord + Clone, V: Clone, const N: usize> WorkerReaperReleaseWait<K, V, N> {
     fn observe(&mut self) -> Result<WorkerReaperRelease, maleicacid_tuner_hal2_common::HalError> {
         let Some(mut state) = self.pending.try_lock_state()? else {
+            #[cfg(feature = "test-reaper-state-lock")]
+            if self.registered {
+                if let Some(action) =
+                    REGISTERED_REAPER_WAIT_CONTENDED_FOR_TEST.with(|slot| slot.borrow_mut().take())
+                {
+                    action();
+                }
+            }
             return Ok(WorkerReaperRelease::Contended);
         };
         let identity = std::sync::Arc::downgrade(&self.active);

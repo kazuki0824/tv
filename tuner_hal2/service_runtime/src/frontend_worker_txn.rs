@@ -9810,9 +9810,40 @@ mod scan_contract_tests {
         (runtime, reaper, object, request)
     }
 
+    fn verify_fixed_power_reaper_result(
+        runtime: &SharedRuntime,
+        reaper: &FrontendWorkerReaperHandle,
+        frontend: FrontendRuntimeId,
+        result: Result<FrontendFixedPowerPreparation, HalError>,
+        expect_rejection: bool,
+    ) {
+        let lease = || {
+            runtime
+                .lock()
+                .unwrap()
+                .registry()
+                .frontend_fixed_power_lnb(frontend)
+        };
+        if expect_rejection {
+            assert!(
+                matches!(result, Err(HalError::CleanupFailed { .. })),
+                "{result:?}"
+            );
+        } else {
+            let preparation = result.unwrap();
+            assert_eq!(lease(), Some(crate::registry::LnbRuntimeId(10001)));
+            FrontendTuneScanTxn::finish_fixed_power_after_begin(preparation, Ok(()), None).unwrap();
+            FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(runtime, frontend, 0)
+                .into_result()
+                .unwrap();
+        }
+        assert!(!reaper.has_pending_frontend(frontend).unwrap());
+        assert_eq!(lease(), None);
+    }
+
     #[test]
     fn fixed_power_initial_pending_receipt_survives_gate_handoff_and_original_deadline() {
-        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use crate::registry::LnbRegistryProfile;
         for profile in [
             LnbRegistryProfile::Px4Device15VOnly,
             LnbRegistryProfile::EarthPt1FixedLnb,
@@ -9866,50 +9897,7 @@ mod scan_contract_tests {
                         resume_tx.send(()).unwrap();
                         caller.join().unwrap()
                     });
-                    if late {
-                        assert!(
-                            matches!(result, Err(HalError::CleanupFailed { .. })),
-                            "{result:?}"
-                        );
-                        assert_eq!(
-                            runtime
-                                .lock()
-                                .unwrap()
-                                .registry()
-                                .frontend_fixed_power_lnb(frontend),
-                            None
-                        );
-                    } else {
-                        let preparation = result.unwrap();
-                        assert_eq!(
-                            runtime
-                                .lock()
-                                .unwrap()
-                                .registry()
-                                .frontend_fixed_power_lnb(frontend),
-                            Some(LnbRuntimeId(10001))
-                        );
-                        FrontendTuneScanTxn::finish_fixed_power_after_begin(
-                            preparation,
-                            Ok(()),
-                            None,
-                        )
-                        .unwrap();
-                        FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
-                            &runtime, frontend, 0,
-                        )
-                        .into_result()
-                        .unwrap();
-                    }
-                    assert!(!reaper.has_pending_frontend(frontend).unwrap());
-                    assert_eq!(
-                        runtime
-                            .lock()
-                            .unwrap()
-                            .registry()
-                            .frontend_fixed_power_lnb(frontend),
-                        None
-                    );
+                    verify_fixed_power_reaper_result(&runtime, &reaper, frontend, result, late);
                 }
             }
         }
@@ -9925,7 +9913,8 @@ mod scan_contract_tests {
             LnbRegistryProfile::EarthPt1FixedLnb,
         ] {
             for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
-                for terminal in [false, true] {
+                // 期限後再開の対照と、予約台帳／終端ロックの実競合を区別する。
+                for (contended, terminal) in [(false, false), (true, false), (true, true)] {
                     let (mut service, _adapter) =
                         frontend_power_profile_runtime(profile, false, false);
                     service.set_worker_reaper_deadline_for_test(50);
@@ -9952,8 +9941,14 @@ mod scan_contract_tests {
                         let (gate_tx, gate_rx) = mpsc::channel();
                         let (resume_tx, resume_rx) = mpsc::channel();
                         let (prepared_tx, prepared_rx) = mpsc::channel();
+                        let (contended_tx, contended_rx) = mpsc::channel();
                         let observed = runtime.clone();
                         let caller = scope.spawn(|| {
+                            if contended {
+                                maleicacid_tuner_hal2_control_core::on_registered_reaper_wait_contended_for_test(move || {
+                                    contended_tx.send(()).unwrap();
+                                });
+                            }
                             if kind == FrontendWorkerKind::Scan {
                                 SCAN_BEFORE_POWER_PREPARATION.with(|slot| {
                                     *slot.borrow_mut() = Some((scan_ready_tx, scan_go_rx));
@@ -10013,12 +10008,16 @@ mod scan_contract_tests {
                                 .frontend_fixed_power_lnb(frontend),
                             None
                         );
-                        reaper
-                            .runtime
-                            .with_reaper_state_lock_for_test(terminal, || {
-                                std::thread::sleep(Duration::from_millis(3));
-                            })
-                            .unwrap();
+                        if contended {
+                            // 呼出元をロック保持中に再開し、登録済み観測票による実際の競合を確認してから解放する。
+                            reaper
+                                .runtime
+                                .with_reaper_state_lock_for_test(terminal, || {
+                                    resume_tx.send(()).unwrap();
+                                    contended_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                })
+                                .unwrap();
+                        }
                         reaper
                             .release_replacement_reservation(old.take().unwrap())
                             .unwrap();
@@ -10026,14 +10025,11 @@ mod scan_contract_tests {
                             handoff.elapsed() < Duration::from_millis(50),
                             "期限内実解放の前提"
                         );
-                        // 初回保留確認と待機との間で、どちらの実状態ロックも競合させる。
-                        reaper
-                            .runtime
-                            .with_reaper_state_lock_for_test(terminal, || {
-                                std::thread::sleep(Duration::from_millis(60));
-                            })
-                            .unwrap();
-                        resume_tx.send(()).unwrap();
+                        if !contended {
+                            // こちらは競合を模擬せず、受理済み時刻証跡による期限後再開だけを確認する。
+                            std::thread::sleep(Duration::from_millis(60));
+                            resume_tx.send(()).unwrap();
+                        }
                         assert_eq!(
                             prepared_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
                             (Some(lnb), true)
@@ -10255,49 +10251,12 @@ mod scan_contract_tests {
                         holder.join().unwrap();
                         result
                     });
-                    if late || lock == 3 {
-                        assert!(
-                            matches!(result, Err(HalError::CleanupFailed { .. })),
-                            "{result:?}"
-                        );
-                        assert_eq!(
-                            runtime
-                                .lock()
-                                .unwrap()
-                                .registry()
-                                .frontend_fixed_power_lnb(frontend),
-                            None
-                        );
-                    } else {
-                        let preparation = result.unwrap();
-                        assert_eq!(
-                            runtime
-                                .lock()
-                                .unwrap()
-                                .registry()
-                                .frontend_fixed_power_lnb(frontend),
-                            Some(LnbRuntimeId(10001))
-                        );
-                        FrontendTuneScanTxn::finish_fixed_power_after_begin(
-                            preparation,
-                            Ok(()),
-                            None,
-                        )
-                        .unwrap();
-                        FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
-                            &runtime, frontend, 0,
-                        )
-                        .into_result()
-                        .unwrap();
-                    }
-                    assert!(!reaper.has_pending_frontend(frontend).unwrap());
-                    assert_eq!(
-                        runtime
-                            .lock()
-                            .unwrap()
-                            .registry()
-                            .frontend_fixed_power_lnb(frontend),
-                        None
+                    verify_fixed_power_reaper_result(
+                        &runtime,
+                        &reaper,
+                        frontend,
+                        result,
+                        late || lock == 3,
                     );
                 }
             }
