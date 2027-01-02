@@ -1986,6 +1986,7 @@ enum SupervisorWorkerState {
 struct WorkerRuntimeSupervisorMaps<K, A, R> {
     active: std::collections::BTreeMap<K, A>,
     reaping: std::collections::BTreeMap<K, R>,
+    last_reaped_key: Option<K>,
     starting: std::collections::BTreeMap<K, WorkerRuntimeSupervisorStarting>,
 }
 
@@ -1994,6 +1995,7 @@ impl<K, A, R> Default for WorkerRuntimeSupervisorMaps<K, A, R> {
         Self {
             active: std::collections::BTreeMap::new(),
             reaping: std::collections::BTreeMap::new(),
+            last_reaped_key: None,
             starting: std::collections::BTreeMap::new(),
         }
     }
@@ -2323,65 +2325,78 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
                 state.reaping.insert(key, R::from_terminal(key, active));
                 continue;
             }
-            let reaped = state.reaping.iter().find_map(|(key, reaping)| {
-                match reaping.supervisor_is_finished() {
-                    Ok(true) => Some(Ok(*key)),
-                    Ok(false) => None,
-                    Err(error) => Some(Err((*key, error))),
-                }
-            });
-            match reaped {
-                Some(Ok(key)) => {
+            use std::ops::Bound::{Excluded, Unbounded};
+            let deadline_due = |reaping: &R| {
+                !reaping.supervisor_deadline_reported()
+                    && reaping.supervisor_transferred_at().elapsed() >= self.deadline
+            };
+            let poll = |(key, reaping): (&K, &R)| match reaping.supervisor_is_finished() {
+                Ok(false) if !deadline_due(reaping) => None,
+                result => Some((*key, result)),
+            };
+            // 期限到来を優先し、それ以外は直前に処理したkeyの次から巡回する。
+            // 観測失敗を消費した票は必ず通知し、同じ票の再試行で他票を飢餓させない。
+            let reaped = state
+                .reaping
+                .iter()
+                .filter(|(_, entry)| deadline_due(entry))
+                .find_map(poll)
+                .or_else(|| match state.last_reaped_key {
+                    Some(key) => state
+                        .reaping
+                        .range((Excluded(key), Unbounded))
+                        .chain(state.reaping.range(..=key))
+                        .find_map(poll),
+                    None => state.reaping.iter().find_map(poll),
+                });
+            if let Some((key, result)) = reaped {
+                state.last_reaped_key = Some(key);
+                if result == Ok(true) {
                     let Some(reaping) = state.reaping.remove(&key) else {
                         continue;
                     };
+                    if state.reaping.is_empty() {
+                        state.last_reaped_key = None;
+                    }
                     return Ok((
                         Some(WorkerRuntimeSupervisorAction::Completed(reaping)),
                         None,
                     ));
                 }
-                Some(Err((key, error))) => {
-                    // observer起動失敗は終端ではない。通知後も同じreaping entryを保持。
-                    let Some(reaping) = state.reaping.get_mut(&key) else {
-                        continue;
-                    };
-                    let remaining = self
-                        .deadline
-                        .saturating_sub(reaping.supervisor_transferred_at().elapsed());
-                    let deadline_reached =
-                        !reaping.supervisor_deadline_reported() && remaining.is_zero();
-                    if deadline_reached {
-                        reaping.supervisor_mark_deadline_reported();
-                    }
-                    let target = reaping.supervisor_deadline_target();
-                    let poll = std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS);
-                    let wait = if reaping.supervisor_deadline_reported() {
-                        poll
-                    } else {
-                        remaining.min(poll)
-                    };
-                    return Ok((
-                        Some(WorkerRuntimeSupervisorAction::PendingFailure {
-                            target,
-                            error,
-                            deadline_reached,
-                        }),
-                        std::time::Instant::now().checked_add(wait),
-                    ));
-                }
-                None => {}
-            }
-            if let Some(target) = state.reaping.values_mut().find_map(|reaping| {
-                if !reaping.supervisor_deadline_reported()
-                    && reaping.supervisor_transferred_at().elapsed() >= self.deadline
-                {
+                let Some(reaping) = state.reaping.get_mut(&key) else {
+                    continue;
+                };
+                let deadline_reached = deadline_due(reaping);
+                if deadline_reached {
                     reaping.supervisor_mark_deadline_reported();
-                    Some(reaping.supervisor_deadline_target())
-                } else {
-                    None
                 }
-            }) {
-                return Ok((Some(WorkerRuntimeSupervisorAction::Deadline(target)), None));
+                let target = reaping.supervisor_deadline_target();
+                match result {
+                    Err(error) => {
+                        let poll = std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS);
+                        let wait = state
+                            .reaping
+                            .values()
+                            .filter(|entry| !entry.supervisor_deadline_reported())
+                            .map(|entry| {
+                                self.deadline
+                                    .saturating_sub(entry.supervisor_transferred_at().elapsed())
+                            })
+                            .fold(poll, std::time::Duration::min);
+                        return Ok((
+                            Some(WorkerRuntimeSupervisorAction::PendingFailure {
+                                target,
+                                error,
+                                deadline_reached,
+                            }),
+                            std::time::Instant::now().checked_add(wait),
+                        ));
+                    }
+                    Ok(false) => {
+                        return Ok((Some(WorkerRuntimeSupervisorAction::Deadline(target)), None))
+                    }
+                    Ok(true) => unreachable!(),
+                }
             }
             let next_wait = state
                 .reaping
@@ -3147,6 +3162,147 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn supervisor_observer_failure_does_not_starve_other_reaping_entries() {
+        use super::{
+            WorkerRuntimeOwnerFailure as Failure, WorkerRuntimeSupervisorAction as Action,
+            WorkerRuntimeSupervisorReapingEntry, WorkerTerminalResult,
+        };
+        use std::time::{Duration, Instant};
+        struct Entry {
+            key: u32,
+            worker: Option<WorkerRuntime<()>>,
+            error: Option<Failure>,
+            transferred_at: Instant,
+            reported: bool,
+        }
+        impl WorkerRuntimeSupervisorReapingEntry<u32, ()> for Entry {
+            type DeadlineTarget = u32;
+            fn from_terminal(_: u32, _: ()) -> Self {
+                unreachable!()
+            }
+            fn from_stop(_: u32, _: ()) -> Self {
+                unreachable!()
+            }
+            fn from_reset(_: u32, _: ()) -> Self {
+                unreachable!()
+            }
+            fn supervisor_is_finished(&self) -> Result<bool, Failure> {
+                if let Some(error) = self.error {
+                    return Err(error);
+                }
+                match self.worker.as_ref() {
+                    Some(worker) => worker.is_finished(),
+                    None => Ok(false),
+                }
+            }
+            fn supervisor_set_restart_requested(&mut self, _: bool) {}
+            fn supervisor_deadline_reported(&self) -> bool {
+                self.reported
+            }
+            fn supervisor_mark_deadline_reported(&mut self) {
+                self.reported = true;
+            }
+            fn supervisor_transferred_at(&self) -> Instant {
+                self.transferred_at
+            }
+            fn supervisor_deadline_target(&self) -> u32 {
+                self.key
+            }
+        }
+        let real_worker = || {
+            let worker =
+                WorkerRuntime::spawn("supervisor-fairness".into(), 1, 1, |_| Ok(()), || {})
+                    .unwrap();
+            assert!(worker
+                .handle
+                .as_ref()
+                .unwrap()
+                .wait_until_finished(Some(Instant::now() + Duration::from_secs(1)))
+                .unwrap());
+            worker
+        };
+        let budget = Duration::from_secs(10);
+        let supervisor = WorkerRuntime::supervisor::<u32, (), Entry>(4, budget);
+        let first_error = Failure::JoinObserverStartFailure { errno: Some(11) };
+        let other_error = Failure::JoinObserverHandoffFailure;
+        let now = Instant::now();
+        {
+            let mut state = supervisor.lock_supervisor_state().unwrap();
+            for (key, worker, error, transferred_at) in [
+                (1, Some(real_worker()), Some(first_error), now),
+                (2, Some(real_worker()), None, now),
+                (3, None, None, now - budget),
+                (4, Some(real_worker()), Some(other_error), now),
+            ] {
+                state.reaping.insert(
+                    key,
+                    Entry {
+                        key,
+                        worker,
+                        error,
+                        transferred_at,
+                        reported: false,
+                    },
+                );
+            }
+        }
+        let (action, _) = supervisor.take_supervisor_action().unwrap();
+        assert!(
+            matches!(action, Some(Action::Deadline(3))),
+            "後続票の期限は優先処理"
+        );
+        let (action, wait) = supervisor.take_supervisor_action().unwrap();
+        assert!(
+            matches!(action, Some(Action::PendingFailure { target: 4, error, deadline_reached: false }) if error == other_error)
+        );
+        assert!(wait.is_some());
+        let (action, wait) = supervisor.take_supervisor_action().unwrap();
+        assert!(
+            matches!(action, Some(Action::PendingFailure { target: 1, error, deadline_reached: false }) if error == first_error)
+        );
+        assert!(wait.is_some());
+        let (action, _) = supervisor.take_supervisor_action().unwrap();
+        let Some(Action::Completed(entry)) = action else {
+            panic!("先頭票の失敗は後続票の実回収を妨げない")
+        };
+        assert_eq!(entry.key, 2);
+        assert_eq!(
+            entry.worker.unwrap().join(|_| panic!("unexpected notice")),
+            WorkerTerminalResult::Normal(())
+        );
+        let (action, _) = supervisor.take_supervisor_action().unwrap();
+        assert!(matches!(
+            action,
+            Some(Action::PendingFailure { target: 4, .. })
+        ));
+        let (action, _) = supervisor.take_supervisor_action().unwrap();
+        assert!(matches!(
+            action,
+            Some(Action::PendingFailure { target: 1, .. })
+        ));
+        supervisor
+            .lock_supervisor_state()
+            .unwrap()
+            .reaping
+            .get_mut(&1)
+            .unwrap()
+            .error = None;
+        // エラーが解消すれば元の票・実join結果を消費できる。
+        assert!(matches!(
+            supervisor.take_supervisor_action().unwrap().0,
+            Some(Action::PendingFailure { target: 4, .. })
+        ));
+        let Some(Action::Completed(entry)) = supervisor.take_supervisor_action().unwrap().0 else {
+            panic!("元の回収義務が消失")
+        };
+        assert_eq!(entry.key, 1);
+        assert_eq!(
+            entry.worker.unwrap().join(|_| panic!("unexpected notice")),
+            WorkerTerminalResult::Normal(())
+        );
     }
 
     #[test]
