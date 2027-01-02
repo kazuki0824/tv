@@ -5378,9 +5378,7 @@ fn start_frontend_replacement_worker(
     reservation: &mut Option<FrontendWorkerReplacementReservation>,
 ) -> Result<(), HalError> {
     let frontend_id = plan.frontend_id();
-    let ticket = guard
-        .frontend_txn()
-        .prepare_backend_submit(kind, plan, None)?;
+    let ticket = guard.frontend_txn().prepare_backend_submit(kind, plan)?;
     let (activation_sender, activation_receiver) = mpsc::sync_channel(1);
     #[cfg(test)]
     let worker_barrier = START_WORKER_TEST_BARRIER.with(|barrier| barrier.borrow_mut().take());
@@ -6290,10 +6288,9 @@ fn run_frontend_backend_scan_session_worker(
             device_path.clone(),
             candidate,
         );
-        ticket =
-            guard
-                .frontend_txn()
-                .prepare_backend_submit(FrontendWorkerKind::Scan, plan, None)?;
+        ticket = guard
+            .frontend_txn()
+            .prepare_backend_submit(FrontendWorkerKind::Scan, plan)?;
     }
 }
 
@@ -8020,7 +8017,7 @@ mod scan_contract_tests {
                 FrontendDevicePath::new("/unused-stop-kind-test"),
                 request,
             );
-            let ticket = txn.prepare_backend_submit(active, plan, None).unwrap();
+            let ticket = txn.prepare_backend_submit(active, plan).unwrap();
             let worker_runtime = Arc::clone(&runtime);
             txn.start_worker_with_prepared_submit(
                 ticket,
@@ -9474,7 +9471,7 @@ mod scan_contract_tests {
             );
             let ticket = service
                 .frontend_txn()
-                .prepare_backend_submit(FrontendWorkerKind::Tune, plan, None)
+                .prepare_backend_submit(FrontendWorkerKind::Tune, plan)
                 .unwrap();
             let (started_tx, started_rx) = mpsc::channel();
             let (cancelled_tx, cancelled_rx) = mpsc::channel();
@@ -9736,7 +9733,7 @@ mod scan_contract_tests {
             );
             let ticket = service
                 .frontend_txn()
-                .prepare_backend_submit(FrontendWorkerKind::Tune, plan, None)
+                .prepare_backend_submit(FrontendWorkerKind::Tune, plan)
                 .unwrap();
             let runtime_for_worker = Arc::clone(&runtime);
             let demux_id_for_worker = demux.id.0;
@@ -9949,7 +9946,7 @@ mod scan_contract_tests {
             );
             let ticket = service
                 .frontend_txn()
-                .prepare_backend_submit(FrontendWorkerKind::Tune, plan, None)
+                .prepare_backend_submit(FrontendWorkerKind::Tune, plan)
                 .unwrap();
             let runtime_for_worker = Arc::clone(&runtime);
             let demux_id_for_worker = demux.id.0;
@@ -10093,7 +10090,7 @@ mod scan_contract_tests {
             );
             let ticket = service
                 .frontend_txn()
-                .prepare_backend_submit(FrontendWorkerKind::Tune, plan, None)
+                .prepare_backend_submit(FrontendWorkerKind::Tune, plan)
                 .unwrap();
             let (started_tx, started_rx) = mpsc::channel();
             service

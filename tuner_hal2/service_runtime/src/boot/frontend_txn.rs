@@ -698,7 +698,6 @@ impl<'a> FrontendTxn<'a> {
         &mut self,
         kind: FrontendWorkerKind,
         plan: maleicacid_tuner_hal2_device::FrontendBackendTunePlan,
-        previous_request: Option<maleicacid_tuner_hal2_common::FrontendTuneRequest>,
     ) -> Result<FrontendWorkerPreparedSubmitTicket, HalError> {
         let control_fd = self
             .runtime
@@ -714,7 +713,7 @@ impl<'a> FrontendTxn<'a> {
         self.runtime.frontend_workers.prepare_backend_submit(
             kind,
             plan.with_frontend_control_fd(control_fd),
-            previous_request,
+            None,
         )
     }
 }
@@ -756,7 +755,7 @@ mod backend_submit_control_fd_tests {
                 assert_eq!(
                     runtime
                         .frontend_txn()
-                        .prepare_backend_submit(kind, plan, None)
+                        .prepare_backend_submit(kind, plan)
                         .unwrap_err(),
                     HalError::invalid_state(
                         HalInvalidStateKind::InvalidLifecycle,

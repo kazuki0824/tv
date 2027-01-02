@@ -236,7 +236,7 @@ mod tests {
         );
         let ticket = runtime
             .frontend_txn()
-            .prepare_backend_submit(kind, plan, None)
+            .prepare_backend_submit(kind, plan)
             .unwrap();
         runtime.frontend_txn().start_worker_with_prepared_submit(
             ticket,
