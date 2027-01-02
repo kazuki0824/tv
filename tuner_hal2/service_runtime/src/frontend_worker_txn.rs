@@ -16831,6 +16831,35 @@ mod scan_contract_tests {
         );
     }
 
+    // 起動時のIdleではなく、実際の終端受理で状態が変わる操作世代を用意する。
+    fn commit_terminal_acceptance_fixture(
+        service: &mut TunerServiceRuntime,
+        frontend_id: i32,
+        kind: FrontendWorkerKind,
+    ) -> u64 {
+        let request = FrontendTuneRequest {
+            system: FrontendSystem::IsdbT,
+            frequency: 473_142_857,
+            end_frequency: None,
+            stream_id: None,
+            stream_id_kind: None,
+            bandwidth_hz: Some(6_000_000),
+            symbol_rate: None,
+            isdbt_layer_settings: Vec::new(),
+            partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+        };
+        match kind {
+            FrontendWorkerKind::Tune => {
+                crate::tests::commit_tune_for_test(service, frontend_id, request)
+            }
+            FrontendWorkerKind::Scan => crate::tests::commit_single_candidate_auto_scan_for_test(
+                service,
+                frontend_id,
+                &request,
+            ),
+        }
+    }
+
     #[test]
     fn reaper_accepts_completed_ticket_while_second_worker_is_blocked() {
         let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
@@ -16846,11 +16875,7 @@ mod scan_contract_tests {
                 )]),
                 ServiceBootOutcome::Ready,
             );
-            service
-                .query()
-                .frontend_runtime_snapshot(frontend_id)
-                .unwrap()
-                .generation
+            commit_terminal_acceptance_fixture(&mut service, frontend_id, FrontendWorkerKind::Tune)
         };
         let mut registry = frontend_worker_registry_with_diagnostics(
             runtime
@@ -16940,44 +16965,65 @@ mod scan_contract_tests {
                 accepted_completed: 0,
                 acceptance_failure: None,
                 transferred_at: Instant::now(),
-                deadline_action: Some(Box::new(move |_, _, error| {
-                    deadline_tx.send(error).unwrap();
+                deadline_action: Some(Box::new(move |runtime, group, error| {
+                    // 初回期限callbackの実受理済み結果と、同世代の操作状態を確認する。
+                    let snapshot = runtime
+                        .lock()
+                        .unwrap()
+                        .query()
+                        .frontend_runtime_snapshot(frontend_id)
+                        .unwrap();
+                    deadline_tx
+                        .send((
+                            error,
+                            group
+                                .completed
+                                .iter()
+                                .map(|(kind, _)| *kind)
+                                .collect::<Vec<_>>(),
+                            group
+                                .pending
+                                .iter()
+                                .map(|(kind, _)| *kind)
+                                .collect::<Vec<_>>(),
+                            snapshot.generation,
+                            snapshot.state,
+                        ))
+                        .unwrap();
                 })),
-                completion_action: Box::new(move |_, _, acceptance| {
-                    completion_tx.send(acceptance).unwrap();
+                completion_action: Box::new(move |_, outcomes, acceptance| {
+                    completion_tx.send((outcomes, acceptance)).unwrap();
                 }),
             })
             .unwrap();
-        deadline_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let terminal_count = || {
-            diagnostics
-                .snapshot()
-                .unwrap()
-                .records()
-                .iter()
-                .filter(|record| {
-                    record.kind() == FrontendWorkerCleanupDiagnosticKind::WorkerTerminal
-                        && record.frontend_id() == frontend_id
-                })
-                .count()
-        };
-        assert_eq!(terminal_count(), 1, "残りのscan終了前にTune終端を受理する");
+        let (error, completed, pending, observed_generation, state) =
+            deadline_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(error.is_none(), "初回期限でterminal受理に失敗: {error:?}");
+        assert_eq!(completed, vec![FrontendWorkerKind::Tune]);
+        assert_eq!(pending, vec![FrontendWorkerKind::Scan]);
+        assert_eq!(observed_generation, generation);
+        assert_eq!(state, FrontendRuntimeState::Failed);
         assert!(reaper
             .has_pending_frontend(FrontendRuntimeId(frontend_id))
             .unwrap());
         scan_release_tx.send(()).unwrap();
-        assert!(completion_rx
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .is_ok());
+        let (outcomes, acceptance) = completion_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(acceptance.is_ok());
+        assert_eq!(
+            outcomes.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            vec![FrontendWorkerKind::Tune, FrontendWorkerKind::Scan]
+        );
         reaper
             .wait_until_frontend_released(FrontendRuntimeId(frontend_id), Duration::from_secs(2))
             .unwrap();
-        assert_eq!(
-            terminal_count(),
-            1,
-            "継続後にTuneの終端を二重受理してはならない"
-        );
+        let snapshot = runtime
+            .lock()
+            .unwrap()
+            .query()
+            .frontend_runtime_snapshot(frontend_id)
+            .unwrap();
+        assert_eq!(snapshot.generation, generation);
+        assert_eq!(snapshot.state, FrontendRuntimeState::Failed);
     }
 
     #[test]
@@ -16995,11 +17041,7 @@ mod scan_contract_tests {
                 )]),
                 ServiceBootOutcome::Ready,
             );
-            service
-                .query()
-                .frontend_runtime_snapshot(frontend_id)
-                .unwrap()
-                .generation
+            commit_terminal_acceptance_fixture(&mut service, frontend_id, FrontendWorkerKind::Scan)
         };
         let mut registry = frontend_worker_registry_with_diagnostics(
             runtime
@@ -17085,24 +17127,21 @@ mod scan_contract_tests {
         assert_eq!(tickets.pending[0].0, FrontendWorkerKind::Tune);
         assert_eq!(tickets.completed.len(), 1, "同一期限でScan完了を採取する");
         assert_eq!(tickets.completed[0].0, FrontendWorkerKind::Scan);
-        accept_frontend_worker_terminal_outcomes(&runtime, &tickets.completed).unwrap();
-        let diagnostics = runtime
-            .lock()
-            .unwrap()
-            .frontend_worker_cleanup_diagnostic_sink();
-        let terminal_count = || {
-            diagnostics
-                .snapshot()
+        let snapshot = || {
+            runtime
+                .lock()
                 .unwrap()
-                .records()
-                .iter()
-                .filter(|record| {
-                    record.kind() == FrontendWorkerCleanupDiagnosticKind::WorkerTerminal
-                        && record.frontend_id() == frontend_id
-                })
-                .count()
+                .query()
+                .frontend_runtime_snapshot(frontend_id)
+                .unwrap()
         };
-        assert_eq!(terminal_count(), 1, "closeの期限処理でScanの終端を受理する");
+        assert_eq!(
+            snapshot().state,
+            FrontendRuntimeState::Scanning { generation }
+        );
+        accept_frontend_worker_terminal_outcomes(&runtime, &tickets.completed).unwrap();
+        assert_eq!(snapshot().generation, generation);
+        assert_eq!(snapshot().state, FrontendRuntimeState::Failed);
 
         tune_release_tx.send(()).unwrap();
         match tickets.wait_until_deadline(Instant::now() + Duration::from_secs(2)) {
@@ -17126,11 +17165,7 @@ mod scan_contract_tests {
                 )]),
                 ServiceBootOutcome::Ready,
             );
-            service
-                .query()
-                .frontend_runtime_snapshot(frontend_id)
-                .unwrap()
-                .generation
+            commit_terminal_acceptance_fixture(&mut service, frontend_id, FrontendWorkerKind::Tune)
         };
         let mut registry = frontend_worker_registry_with_diagnostics(
             runtime
@@ -17215,7 +17250,6 @@ mod scan_contract_tests {
         )
         .unwrap();
         let (deadline_tx, deadline_rx) = mpsc::channel();
-        let deadline_diagnostics = diagnostics.clone();
         let (completion_tx, completion_rx) = mpsc::channel();
         reaper
             .enqueue(FrontendWorkerReaperJob {
@@ -17229,71 +17263,66 @@ mod scan_contract_tests {
                 accepted_completed: 0,
                 acceptance_failure: None,
                 transferred_at: Instant::now(),
-                deadline_action: Some(Box::new(move |_, _, error| {
-                    // 再投入後ではなく、初回期限callback内で受理済み結果を確定する。
-                    let accepted_at_first_deadline = deadline_diagnostics
-                        .snapshot()
+                deadline_action: Some(Box::new(move |runtime, group, error| {
+                    // 初回期限callbackの実受理済み結果と、同世代の操作状態を確認する。
+                    let snapshot = runtime
+                        .lock()
                         .unwrap()
-                        .records()
-                        .iter()
-                        .filter(|record| {
-                            record.kind() == FrontendWorkerCleanupDiagnosticKind::WorkerTerminal
-                                && record.frontend_id() == frontend_id
-                        })
-                        .count();
+                        .query()
+                        .frontend_runtime_snapshot(frontend_id)
+                        .unwrap();
                     deadline_tx
-                        .send((error, accepted_at_first_deadline))
+                        .send((
+                            error,
+                            group
+                                .completed
+                                .iter()
+                                .map(|(kind, _)| *kind)
+                                .collect::<Vec<_>>(),
+                            group
+                                .pending
+                                .iter()
+                                .map(|(kind, _)| *kind)
+                                .collect::<Vec<_>>(),
+                            snapshot.generation,
+                            snapshot.state,
+                        ))
                         .unwrap();
                 })),
-                completion_action: Box::new(move |_, _, result| {
-                    completion_tx.send(result).unwrap();
+                completion_action: Box::new(move |_, outcomes, acceptance| {
+                    completion_tx.send((outcomes, acceptance)).unwrap();
                 }),
             })
             .unwrap();
 
-        let (terminal_error, first_deadline_count) =
+        let (error, completed, pending, observed_generation, state) =
             deadline_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(
-            terminal_error.is_none(),
-            "初回期限でterminal受理に失敗: {terminal_error:?}"
-        );
-        assert_eq!(
-            first_deadline_count, 1,
-            "後続Tuneの終了結果が初回期限callbackまでに受理されていません"
-        );
-        let terminal_count = || {
-            diagnostics
-                .snapshot()
-                .unwrap()
-                .records()
-                .iter()
-                .filter(|record| {
-                    record.kind() == FrontendWorkerCleanupDiagnosticKind::WorkerTerminal
-                        && record.frontend_id() == frontend_id
-                })
-                .count()
-        };
-        assert_eq!(
-            terminal_count(),
-            1,
-            "後続Tuneの終端が初回期限時に受理されていません"
-        );
+        assert!(error.is_none(), "初回期限でterminal受理に失敗: {error:?}");
+        assert_eq!(completed, vec![FrontendWorkerKind::Tune]);
+        assert_eq!(pending, vec![FrontendWorkerKind::Scan]);
+        assert_eq!(observed_generation, generation);
+        assert_eq!(state, FrontendRuntimeState::Failed);
         assert!(reaper
             .has_pending_frontend(FrontendRuntimeId(frontend_id))
             .unwrap());
         scan_release_tx.send(()).unwrap();
-        assert!(completion_rx
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .is_ok());
+        let (outcomes, acceptance) = completion_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(acceptance.is_ok());
+        assert_eq!(
+            outcomes.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            vec![FrontendWorkerKind::Tune, FrontendWorkerKind::Scan]
+        );
         reaper
             .wait_until_frontend_released(FrontendRuntimeId(frontend_id), Duration::from_secs(2))
             .unwrap();
-        assert_eq!(
-            terminal_count(),
-            1,
-            "後続Tuneが継続試行で二重受理されています"
-        );
+        let snapshot = runtime
+            .lock()
+            .unwrap()
+            .query()
+            .frontend_runtime_snapshot(frontend_id)
+            .unwrap();
+        assert_eq!(snapshot.generation, generation);
+        assert_eq!(snapshot.state, FrontendRuntimeState::Failed);
     }
 
     #[test]

@@ -987,21 +987,9 @@ fn frontend_backend_submit_cleanup_result(
         Ok(FrontendBackendSubmitThreadOutcome::Failed(failure)) => {
             return Err(failure);
         }
-        Ok(FrontendBackendSubmitThreadOutcome::Claimed(session)) => {
-            let stop_result = session.close();
-            let invariant = HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "frontend backend submitの後片付けで取得済みsessionを検出しました",
-            );
-            match stop_result {
-                Ok(()) => Err(invariant),
-                Err(stop_error) => Err(compose_primary_cleanup_failure(
-                    "frontend backend submitの後片付け",
-                    invariant,
-                    stop_error,
-                )),
-            }
-        }
+        // Claim送信後にthread終端だけが期限を超える場合、取得済みsessionは正規結果。
+        // 呼出し元へ渡せなくなったsessionの物理close結果を回収結果とする。
+        Ok(FrontendBackendSubmitThreadOutcome::Claimed(session)) => session.close(),
         Err(error) => Err(error),
     };
     result.map_err(|error| frontend_backend_submit_thread_failure(generation, error))
@@ -3391,6 +3379,179 @@ mod tests {
             failure.error,
             HalError::internal(HalInternalKind::InvariantViolation, "遅延submit失敗を模擬",)
         );
+    }
+
+    #[test]
+    fn claimed_submit_after_deadline_recovers_actual_close_result() {
+        use crate::{
+            FrontendWorkerKind, FrontendWorkerRegistry, FrontendWorkerStopOutcome,
+            FrontendWorkerStopPoll,
+        };
+
+        for poll in [false, true] {
+            for close_fails in [false, true] {
+                let backend = FrontendBackendKind::Px4CharDevice;
+                let control = FrontendControlFd::new(backend, FrontendDevicePath::new("/dev/null"));
+                let session = FrontendBackendSession::open_session_for_test(
+                    backend,
+                    &control,
+                    File::open("/dev/null").unwrap(),
+                )
+                .unwrap();
+                // PX4 STOPを必要とする条件では/dev/nullのioctlが確実に拒否される。
+                session
+                    .streaming_started
+                    .store(close_fails, Ordering::Release);
+                let (ready_sender, ready) = mpsc::sync_channel(1);
+                ready_sender
+                    .send(FrontendBackendSubmitReady::Submitted)
+                    .unwrap();
+                let (disposition, disposition_receiver) = mpsc::sync_channel(1);
+                let (claimed_tx, claimed_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let owner = ThreadResultOwner::start("claim deadline fixture", move || {
+                    assert_eq!(
+                        disposition_receiver.recv().unwrap(),
+                        FrontendBackendSubmitDisposition::Claim
+                    );
+                    claimed_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(FrontendBackendSubmitThreadOutcome::Claimed(session))
+                })
+                .unwrap();
+                let ticket = FrontendBackendSubmitTicket {
+                    generation: 101,
+                    ready,
+                    disposition,
+                    owner: Some(owner),
+                };
+                let pending = match ticket.wait_until(Instant::now() + Duration::from_millis(20)) {
+                    FrontendBackendSubmitWait::TimedOut(ticket) => ticket,
+                    other => panic!("Claim後のthread終了を保留: {other:?}"),
+                };
+                claimed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let mut registry = FrontendWorkerRegistry::default();
+                let pending = registry.retain_backend_submit_cleanup(
+                    FrontendRuntimeId(1),
+                    FrontendWorkerKind::Tune,
+                    101,
+                    pending,
+                );
+                assert!(registry.has_cleanup_obligations());
+                assert!(control.has_active_worker().unwrap());
+                release_tx.send(()).unwrap();
+                assert!(pending
+                    .wait_until_finished(Some(Instant::now() + Duration::from_secs(2)))
+                    .unwrap());
+                let outcome = if poll {
+                    match pending.try_complete() {
+                        FrontendWorkerStopPoll::Completed(outcome) => outcome,
+                        other => panic!("thread終端後の回収結果が必要: {other:?}"),
+                    }
+                } else {
+                    pending.complete()
+                };
+                if close_fails {
+                    assert!(
+                        matches!(
+                            outcome,
+                            FrontendWorkerStopOutcome::BackendSubmitFailed {
+                                failure: FrontendBackendSubmitFailure {
+                                    generation: 101,
+                                    rollback_succeeded: false,
+                                    error: HalError::IoctlFailed {
+                                        op: "PTX_STOP_STREAMING",
+                                        ..
+                                    },
+                                    ..
+                                },
+                                ..
+                            }
+                        ),
+                        "{outcome:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            outcome,
+                            FrontendWorkerStopOutcome::Completed {
+                                generation: 101,
+                                result: Ok(()),
+                                cleanup_result: Ok(()),
+                                ..
+                            }
+                        ),
+                        "{outcome:?}"
+                    );
+                }
+                assert_eq!(registry.has_cleanup_obligations(), close_fails);
+                assert!(!control.has_active_worker().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn submit_claim_in_time_still_checks_notification_consistency() {
+        let backend = FrontendBackendKind::LinuxDvb;
+        let control = FrontendControlFd::new(backend, FrontendDevicePath::new("/dev/null"));
+        for timed in [false, true] {
+            let control = control.clone();
+            let ticket = FrontendBackendSubmitTicket::start_with(101, move || {
+                Ok(FrontendBackendSession::open_session_for_test(
+                    backend,
+                    &control,
+                    File::open("/dev/null").unwrap(),
+                )
+                .unwrap())
+            })
+            .unwrap();
+            let session = if timed {
+                match ticket.wait_until(Instant::now() + Duration::from_secs(2)) {
+                    FrontendBackendSubmitWait::Completed(result) => result.unwrap(),
+                    other => panic!("期限内に取得できませんでした: {other:?}"),
+                }
+            } else {
+                ticket.wait().unwrap()
+            };
+            session.close().unwrap();
+        }
+        assert!(!control.has_active_worker().unwrap());
+
+        // 実threadでは成立しない通知矛盾を模擬し、不変条件の検出が残ることを確認する。
+        let session = FrontendBackendSession::open_session_for_test(
+            backend,
+            &control,
+            File::open("/dev/null").unwrap(),
+        )
+        .unwrap();
+        let (ready_sender, ready) = mpsc::sync_channel(1);
+        ready_sender
+            .send(FrontendBackendSubmitReady::Failed)
+            .unwrap();
+        let (disposition, _) = mpsc::sync_channel(1);
+        let owner = ThreadResultOwner::start("contradictory claim fixture", move || {
+            Ok(FrontendBackendSubmitThreadOutcome::Claimed(session))
+        })
+        .unwrap();
+        let ticket = FrontendBackendSubmitTicket {
+            generation: 101,
+            ready,
+            disposition,
+            owner: Some(owner),
+        };
+        let failure = match ticket.wait_until(Instant::now() + Duration::from_secs(2)) {
+            FrontendBackendSubmitWait::Completed(result) => result.unwrap_err(),
+            other => panic!("矛盾した終端の回収結果が必要: {other:?}"),
+        };
+        assert_eq!(
+            failure.error,
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend backend submitは失敗を報告しましたがsessionを返しました"
+            )
+        );
+        assert!(!failure.rollback_succeeded);
+        assert!(!control.has_active_worker().unwrap());
     }
 
     #[test]
