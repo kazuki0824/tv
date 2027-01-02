@@ -2188,7 +2188,7 @@ impl DvrNotifierWorker {
         self.worker.is_body_finished()
     }
 
-    pub fn is_finished(&self) -> bool {
+    pub fn is_finished(&self) -> Result<bool, crate::WorkerRuntimeOwnerFailure> {
         self.worker.is_finished()
     }
 
@@ -2198,11 +2198,15 @@ impl DvrNotifierWorker {
 
     pub fn join(
         self,
+        notice: impl FnOnce(HalError),
     ) -> (
         crate::ClassifiedWorkerTerminalResult<()>,
         DvrNotifierJoinCompletion,
     ) {
-        let (terminal, joined) = match self.worker.join_with_result() {
+        let (terminal, joined) = match self
+            .worker
+            .join_with_result(|error| notice(error.into_hal("DVR notifier")))
+        {
             Ok(terminal) => (terminal, true),
             Err(error) => (error.into_terminal_result("DVR notifier"), false),
         };
@@ -2336,7 +2340,7 @@ mod tests {
                 || {},
             )
             .unwrap();
-        let (terminal, completion) = worker.join();
+        let (terminal, completion) = worker.join(|error| panic!("unexpected notice: {error:?}"));
         assert!(matches!(
             terminal,
             crate::ClassifiedWorkerTerminalResult::Failure { .. }
@@ -2418,7 +2422,7 @@ mod tests {
                 !crate::WorkerRuntime::wait_for_reaper_release(Duration::ZERO, pending).unwrap()
             );
             worker.request_stop();
-            let (terminal, receipt) = worker.join();
+            let (terminal, receipt) = worker.join(|error| panic!("unexpected notice: {error:?}"));
             assert!(pending().unwrap(), "物理join後も完了票受理までは未完");
             receipt.finish(&mut runtime.lock().unwrap()).unwrap();
             if fail_join {

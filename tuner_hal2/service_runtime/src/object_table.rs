@@ -2595,7 +2595,11 @@ mod qg_object_lifecycle_tests {
                 assert!(!finish_report(&mut runtime));
             }
             // 同じID・世代の別runtimeのworkerでも、こちらの隔離を完了できない。
-            foreign_worker.join().1.finish(&mut runtime).unwrap();
+            foreign_worker
+                .join(|error| panic!("unexpected notice: {error:?}"))
+                .1
+                .finish(&mut runtime)
+                .unwrap();
             assert_eq!(
                 runtime.object_table().entry(object_id).unwrap().lifecycle,
                 RuntimeObjectLifecycle::Quarantined
@@ -2604,7 +2608,11 @@ mod qg_object_lifecycle_tests {
                 .object_table()
                 .object_close_txn
                 .has_outstanding_obligation(object_id, generation));
-            worker.join().1.finish(&mut runtime).unwrap();
+            worker
+                .join(|error| panic!("unexpected notice: {error:?}"))
+                .1
+                .finish(&mut runtime)
+                .unwrap();
             if !report_first {
                 assert!(finish_report(&mut runtime));
             }

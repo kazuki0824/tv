@@ -19,7 +19,7 @@ use maleicacid_tuner_hal2_service_runtime::{
     DvrPostCommitNotificationPhase, DvrStatusNotifierCleanupDiagnosticRecord,
     DvrStatusPollSnapshot, ObjectArtifactCleanupCommand, ObjectCloseCleanupFailure,
     TunerServiceRuntime, WorkerFailureClassifier, WorkerRuntime, WorkerRuntimeSupervisor,
-    WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry,
+    WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry, WorkerRuntimeOwnerFailure,
     WorkerRuntimeSupervisorReapingEntry, WorkerRuntimeSupervisorStartDisposition,
     WorkerRuntimeSupervisorStartOperation, WorkerRuntimeSupervisorStopDisposition,
     WorkerTerminalResult,
@@ -119,7 +119,7 @@ impl WorkerRuntimeSupervisorReapingEntry<DvrStatusNotifierKey, DvrStatusNotifier
         Self::from_supervisor_transfer(key, active, DvrStatusNotifierTransferReason::Reset)
     }
 
-    fn supervisor_is_finished(&self) -> bool {
+    fn supervisor_is_finished(&self) -> Result<bool, WorkerRuntimeOwnerFailure> {
         self.notifier.worker.is_finished()
     }
 
@@ -154,6 +154,7 @@ enum DvrStatusNotifierTransferReason {
 enum DvrStatusNotifierSupervisorAction {
     Completed(DvrStatusNotifierReaperJob),
     Deadline(AidlObjectHandle),
+    PendingFailure { handle: AidlObjectHandle, error: WorkerRuntimeOwnerFailure, deadline_reached: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -254,6 +255,7 @@ impl DvrStatusNotifierSupervisor {
             WorkerRuntimeSupervisorAction::Deadline(handle) => {
                 DvrStatusNotifierSupervisorAction::Deadline(handle)
             }
+            WorkerRuntimeSupervisorAction::PendingFailure { target, error, deadline_reached } => DvrStatusNotifierSupervisorAction::PendingFailure { handle: target, error, deadline_reached },
         });
         Ok((action, next_wait))
     }
@@ -1023,7 +1025,11 @@ fn finish_reaped_dvr_status_notifier(
 ) {
     let handle = job.handle;
     let restart_requested = job.restart_requested;
-    let (terminal, join_completion) = job.notifier.worker.join();
+    let (terminal, join_completion) = job.notifier.worker.join(|error| {
+        if let Some(context) = context.as_ref() {
+            record_dvr_notifier_cleanup_control_failure(context, handle, error);
+        }
+    });
     let cleanup_result = match &terminal {
         ClassifiedWorkerTerminalResult::Normal(())
         | ClassifiedWorkerTerminalResult::StopRequested => Ok(()),
@@ -1140,6 +1146,15 @@ pub(crate) fn start_dvr_status_notifier_reaper(
                     }
                     Some(DvrStatusNotifierSupervisorAction::Deadline(handle)) => {
                         handle_dvr_status_notifier_reaper_deadline(context.upgrade(), handle);
+                    }
+                    Some(DvrStatusNotifierSupervisorAction::PendingFailure { handle, error, deadline_reached }) => {
+                        if let Some(context) = context.upgrade() {
+                            record_dvr_notifier_cleanup_control_failure(&context, handle, error.into_hal("DVR notifier"));
+                        }
+                        if deadline_reached {
+                            handle_dvr_status_notifier_reaper_deadline(context.upgrade(), handle);
+                        }
+                        control.wait_until(deadline);
                     }
                     None => control.wait_until(deadline),
                 }

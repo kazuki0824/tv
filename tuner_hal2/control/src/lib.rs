@@ -1,7 +1,7 @@
 use maleicacid_tuner_hal2_common::WorkerCleanupFailureKind;
 use maleicacid_tuner_hal2_common::{PoisonTrackedMutex, RuntimeLockKind};
 
-const WORKER_REAPER_WAIT_POLL_MS: u64 = 10;
+pub const WORKER_REAPER_WAIT_POLL_MS: u64 = 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkerRuntimeOwnerFailure {
@@ -2061,7 +2061,11 @@ pub enum WorkerRuntimeSupervisorStopDisposition {
 pub enum WorkerRuntimeSupervisorAction<R, T> {
     Completed(R),
     Deadline(T),
-    PendingFailure(T, WorkerRuntimeOwnerFailure),
+    PendingFailure {
+        target: T,
+        error: WorkerRuntimeOwnerFailure,
+        deadline_reached: bool,
+    },
 }
 
 pub type WorkerRuntimeSupervisorActionPoll<R, T> = (
@@ -2323,7 +2327,7 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
                 match reaping.supervisor_is_finished() {
                     Ok(true) => Some(Ok(*key)),
                     Ok(false) => None,
-                    Err(error) => Some(Err((reaping.supervisor_deadline_target(), error))),
+                    Err(error) => Some(Err((*key, error))),
                 }
             });
             match reaped {
@@ -2336,11 +2340,33 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
                         None,
                     ));
                 }
-                Some(Err((target, error))) => {
+                Some(Err((key, error))) => {
                     // observer起動失敗は終端ではない。通知後も同じreaping entryを保持。
+                    let Some(reaping) = state.reaping.get_mut(&key) else {
+                        continue;
+                    };
+                    let remaining = self
+                        .deadline
+                        .saturating_sub(reaping.supervisor_transferred_at().elapsed());
+                    let deadline_reached =
+                        !reaping.supervisor_deadline_reported() && remaining.is_zero();
+                    if deadline_reached {
+                        reaping.supervisor_mark_deadline_reported();
+                    }
+                    let target = reaping.supervisor_deadline_target();
+                    let poll = std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS);
+                    let wait = if reaping.supervisor_deadline_reported() {
+                        poll
+                    } else {
+                        remaining.min(poll)
+                    };
                     return Ok((
-                        Some(WorkerRuntimeSupervisorAction::PendingFailure(target, error)),
-                        None,
+                        Some(WorkerRuntimeSupervisorAction::PendingFailure {
+                            target,
+                            error,
+                            deadline_reached,
+                        }),
+                        std::time::Instant::now().checked_add(wait),
                     ));
                 }
                 None => {}

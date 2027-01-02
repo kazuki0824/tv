@@ -1,10 +1,11 @@
 pub use maleicacid_tuner_hal2_control_core::{
-    WorkerContext, WorkerHandle, WorkerRuntime, WorkerRuntimeReaperGroupUpdate,
-    WorkerRuntimeReaperPending, WorkerRuntimeReaperQueue, WorkerRuntimeReaperReservation,
-    WorkerRuntimeSupervisor, WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry,
-    WorkerRuntimeSupervisorReapingEntry, WorkerRuntimeSupervisorStartDisposition,
-    WorkerRuntimeSupervisorStartOperation, WorkerRuntimeSupervisorStopDisposition,
-    WorkerRuntimeWakeHandle, WorkerTerminalResult,
+    WorkerContext, WorkerHandle, WorkerRuntime, WorkerRuntimeOwnerFailure,
+    WorkerRuntimeReaperGroupUpdate, WorkerRuntimeReaperPending, WorkerRuntimeReaperQueue,
+    WorkerRuntimeReaperReservation, WorkerRuntimeSupervisor, WorkerRuntimeSupervisorAction,
+    WorkerRuntimeSupervisorActiveEntry, WorkerRuntimeSupervisorReapingEntry,
+    WorkerRuntimeSupervisorStartDisposition, WorkerRuntimeSupervisorStartOperation,
+    WorkerRuntimeSupervisorStopDisposition, WorkerRuntimeWakeHandle, WorkerTerminalResult,
+    WORKER_REAPER_WAIT_POLL_MS,
 };
 
 pub const CLEANUP_RETRY_SCHEDULE_MS: &[u64] = &[0, 10, 100, 1_000];
@@ -14,9 +15,10 @@ pub const WORKER_REAPER_DEADLINE_MS: u64 = 10_000;
 
 pub fn join_worker_classified<T>(
     worker: WorkerRuntime<T>,
+    notice: impl FnOnce(WorkerRuntimeOwnerFailure),
 ) -> crate::diagnostics::ClassifiedWorkerTerminalResult<T> {
     crate::worker_failure_classifier::WorkerFailureClassifier::classify_terminal(
-        worker.join(),
+        worker.join(notice),
         "worker panicked or could not be joined",
     )
 }
