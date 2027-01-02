@@ -3732,7 +3732,9 @@ mod raw_filter_event_projection_tests {
                             },
                         )
                         .unwrap();
-                    runtime.attach_dvr_filter(dvr.0, leaf).unwrap();
+                    runtime
+                        .attach_dvr_filter(dvr, FilterRuntimeId(leaf))
+                        .unwrap();
                     DemuxUnregisterTarget::Dvr(dvr)
                 } else {
                     let (root, _) = attach_test_raw_chain(&mut runtime, demux_id, leaf, pid, 2);
@@ -8808,7 +8810,11 @@ mod raw_filter_event_projection_tests {
                 .set_descrambler_demux_source(descrambler_id, demux_id)
                 .unwrap();
             service
-                .add_descrambler_pid_non_null_source(descrambler_id, 0x100, filter_id)
+                .add_descrambler_pid_non_null_source(
+                    DescramblerRuntimeId(descrambler_id),
+                    0x100,
+                    FilterRuntimeId(filter_id),
+                )
                 .unwrap();
             let mut reconfigured = config;
             if generation_mismatch {
@@ -9776,7 +9782,9 @@ mod raw_filter_event_projection_tests {
                 },
             )
             .unwrap();
-        runtime.attach_dvr_filter(dvr, filter_id).unwrap();
+        runtime
+            .attach_dvr_filter(DvrRuntimeId(dvr), FilterRuntimeId(filter_id))
+            .unwrap();
         runtime.transact_start_dvr_runtime(dvr).unwrap();
         runtime.packet_pipeline_diagnostics = BoundedDiagnosticStore::new(1);
         for (cc, trick, fixed) in [(0, 0x20, 0x80), (1, 0x21, 0x80), (2, 0x21, 0)] {
