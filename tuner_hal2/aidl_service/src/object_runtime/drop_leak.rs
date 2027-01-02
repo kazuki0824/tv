@@ -22,8 +22,8 @@ pub(crate) fn drop_leak_object(
         return Ok(());
     }
     let method = close_method_for_drop(handle.object_kind()).map_err(status_from_hal_error)?;
-    let result =
-        execute_close_after_preflight_once(context, handle, method).map_err(status_from_hal_error);
+    let result = execute_close_after_preflight_once(context, handle, method, false)
+        .map_err(status_from_hal_error);
     if result.is_err() {
         context
             .enqueue_cleanup_retry(handle)
