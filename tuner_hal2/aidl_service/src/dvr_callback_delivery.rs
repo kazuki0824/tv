@@ -1246,8 +1246,26 @@ fn finish_dvr_status_notifier_cleanup_with(
         }
         return Ok(());
     }
+    // 停止移管の確認後は同じclose実行権限による回収完了票の照会だけを行う。
+    // 完了・回収中の停止応答では再開始要求も解除済み。開始中・競合だけを再照会する。
+    let mut stop_handoff = None;
     let mut observe = || {
-        let disposition = signal_stop()?;
+        let disposition = match stop_handoff {
+            Some(disposition) => Some(disposition),
+            None => {
+                let disposition = signal_stop()?;
+                if matches!(
+                    disposition,
+                    Some(
+                        WorkerRuntimeSupervisorStopDisposition::Complete
+                            | WorkerRuntimeSupervisorStopDisposition::ReapingPending
+                    )
+                ) {
+                    stop_handoff = disposition;
+                }
+                disposition
+            }
+        };
         let Some(runtime) =
             TunerServiceRuntime::try_lock_shared(runtime, "DVR通知worker回収完了確認")?
         else {
@@ -2058,6 +2076,282 @@ mod tests {
                 // 異なるownerの取消しでは現登録を消費しない。
                 if let Some(registration) = registration.take() {
                     registration.cancel_unstarted(&mut runtime.lock().unwrap());
+                }
+            }
+        }
+    }
+
+    struct TestNotifierStart {
+        notifier: DvrStatusNotifier,
+        pause: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    }
+
+    impl WorkerRuntimeSupervisorStartOperation<DvrStatusNotifier> for TestNotifierStart {
+        fn start(self) -> Result<DvrStatusNotifier, HalError> {
+            if let Some((entered, resume)) = self.pause {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            Ok(self.notifier)
+        }
+    }
+
+    #[test]
+    fn ordinary_close_reads_receipt_after_confirmed_stop_handoff() {
+        use maleicacid_tuner_hal2_service_runtime::{
+            close_object_use_case, finish_object_close_use_case, DvrNotifierJoinCompletion,
+        };
+        use std::sync::mpsc;
+
+        for kind in [DvrOpenKind::Playback, DvrOpenKind::Record] {
+            for stop_state in [0, 1, 2] {
+                for outcome in [0, 1, 2, 3] {
+                    let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                    let entry = runtime
+                        .lock()
+                        .unwrap()
+                        .root_open_txn()
+                        .open_root_object(RootOpenRequest::Demux)
+                        .unwrap()
+                        .0;
+                    let demux = AidlObjectHandle::new(
+                        AidlObjectKind::Demux,
+                        entry.object_id(),
+                        entry.generation(),
+                    );
+                    let dvr = open_dvr_for_test(&runtime, demux, kind);
+                    let registration = DvrNotifierStart::register(
+                        &mut runtime.lock().unwrap(),
+                        dvr.object_id(),
+                        dvr.generation(),
+                    )
+                    .unwrap();
+                    let worker = registration
+                        .spawn(
+                            "停止移管後の通知worker".into(),
+                            |ctx| {
+                                while !ctx.stop_requested() {
+                                    ctx.wait_until(None);
+                                }
+                                Ok(())
+                            },
+                            move || {
+                                if outcome == 2 {
+                                    panic!("実join失敗を注入");
+                                }
+                            },
+                        )
+                        .unwrap();
+                    // 監督自身の実worker回収期限は製品値を使用し、close側の試験期限だけを短縮する。
+                    let supervisor = DvrStatusNotifierSupervisor::from_snapshot(
+                        runtime.lock().unwrap().capability_snapshot(),
+                    );
+                    let key = DvrStatusNotifierKey::new(dvr);
+                    let join_receipt = || -> DvrNotifierJoinCompletion {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        loop {
+                            match supervisor.runtime.take_supervisor_action().unwrap().0 {
+                                Some(WorkerRuntimeSupervisorAction::Completed(job)) => {
+                                    assert_eq!(job.key, key);
+                                    return job.notifier.worker.join(|error| panic!("{error:?}")).1;
+                                }
+                                None => {
+                                    assert!(Instant::now() < deadline);
+                                    std::thread::yield_now();
+                                }
+                                _ => panic!("監督の実回収に失敗しました"),
+                            }
+                        }
+                    };
+                    let begin = || {
+                        let mut guard = runtime.lock().unwrap();
+                        close_object_use_case(
+                            &mut guard,
+                            dvr.object_id(),
+                            dvr.generation(),
+                            dvr.object_kind(),
+                            AidlMethodCall::DvrClose,
+                        )
+                        .unwrap()
+                        .begin_cleanup_attempt(&mut guard)
+                        .unwrap()
+                    };
+                    std::thread::scope(|scope| {
+                        let (entered_tx, entered_rx) = mpsc::channel();
+                        let (resume_tx, resume_rx) = mpsc::channel();
+                        let mut resume = Some(resume_tx);
+                        let notifier = DvrStatusNotifier { worker };
+                        let start = if stop_state == 2 {
+                            // 実開始中に停止を要求し、開始中だけは再照会が必要であることを確認する。
+                            let supervisor = &supervisor;
+                            let start = scope.spawn(move || {
+                                supervisor
+                                    .runtime
+                                    .start_supervised(
+                                        key,
+                                        TestNotifierStart {
+                                            notifier,
+                                            pause: Some((entered_tx, resume_rx)),
+                                        },
+                                    )
+                                    .unwrap()
+                            });
+                            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            Some(start)
+                        } else {
+                            supervisor
+                                .runtime
+                                .start_supervised(
+                                    key,
+                                    TestNotifierStart {
+                                        notifier,
+                                        pause: None,
+                                    },
+                                )
+                                .unwrap();
+                            None
+                        };
+                        let pre_receipt = if stop_state == 1 {
+                            // 監督から取出し済みでも、実回収票受理前は未完である。
+                            assert_eq!(
+                                supervisor.signal_stop(dvr, false).unwrap(),
+                                Some(WorkerRuntimeSupervisorStopDisposition::ReapingPending),
+                            );
+                            Some(join_receipt())
+                        } else {
+                            None
+                        };
+                        let (handoff_tx, handoff_rx) = mpsc::channel::<Instant>();
+                        let mut handoff = Some(handoff_tx);
+                        let runtime_for_receipt = &runtime;
+                        let collect = scope.spawn(move || {
+                            let deadline = handoff_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            let receipt = pre_receipt.unwrap_or_else(join_receipt);
+                            let accept_at = if outcome == 1 {
+                                deadline + Duration::from_millis(30)
+                            } else {
+                                deadline - Duration::from_millis(35)
+                            };
+                            std::thread::sleep(accept_at.saturating_duration_since(Instant::now()));
+                            if outcome == 3 {
+                                // 実jobは回収済みでも受付がない場合は成功にしてはならない。
+                                drop(receipt);
+                            } else {
+                                receipt
+                                    .finish(&mut runtime_for_receipt.lock().unwrap())
+                                    .unwrap();
+                            }
+                        });
+                        let (completion, report) = begin().execute_cleanup_report_with_executor(
+                            &mut RuntimeExecutor(&runtime),
+                            &mut NoDomainCleanup,
+                            &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
+                                let deadline = Instant::now() + Duration::from_millis(100);
+                                let mut starting = 0;
+                                let mut confirmed = false;
+                                let mut repeated = 0;
+                                let result = finish_dvr_status_notifier_cleanup_with(
+                                    &runtime, &command, Some(deadline), || {
+                                        if confirmed {
+                                            repeated += 1;
+                                        }
+                                        let disposition = supervisor.signal_stop(dvr, true)?;
+                                        match disposition {
+                                            Some(WorkerRuntimeSupervisorStopDisposition::StartPending) => {
+                                                starting += 1;
+                                                if let Some(resume) = resume.take() {
+                                                    resume.send(()).unwrap();
+                                                }
+                                            }
+                                            Some(WorkerRuntimeSupervisorStopDisposition::ReapingPending
+                                                | WorkerRuntimeSupervisorStopDisposition::Complete) => {
+                                                confirmed = true;
+                                                if let Some(handoff) = handoff.take() {
+                                                    handoff.send(deadline).unwrap();
+                                                }
+                                            }
+                                            None => {}
+                                        }
+                                        Ok(disposition)
+                                    },
+                                );
+                                assert!(confirmed);
+                                assert_eq!(starting > 0, stop_state == 2);
+                                assert_eq!(repeated, 0, "確定済み停止を再要求しました");
+                                if outcome >= 2 {
+                                    let expected = command
+                                        .dvr_notifier_cleanup_release(&runtime.lock().unwrap())
+                                        .unwrap_err()
+                                        .into_error();
+                                    assert_eq!(result, Err(expected));
+                                }
+                                result.map_err(|error| ObjectCloseCleanupFailure::new(command.step(), error))
+                            }),
+                        );
+                        let result =
+                            finish_object_close_use_case(&mut runtime.lock().unwrap(), completion);
+                        assert_eq!(result.is_ok(), outcome == 0);
+                        match outcome {
+                            0 => assert!(report.first_error().is_none()),
+                            1 => assert!(matches!(
+                                report.first_error().unwrap().into_error(),
+                                HalError::CleanupFailed { .. }
+                            )),
+                            2 => assert!(matches!(
+                                report.first_error().unwrap().into_error(),
+                                HalError::Internal {
+                                    kind: HalInternalKind::InvariantViolation,
+                                    ..
+                                }
+                            )),
+                            _ => assert!(matches!(
+                                report.first_error().unwrap().into_error(),
+                                HalError::Internal {
+                                    kind: HalInternalKind::WorkerPanicOrJoinFailure,
+                                    ..
+                                }
+                            )),
+                        }
+                        collect.join().unwrap();
+                        if let Some(start) = start {
+                            assert_eq!(
+                                start.join().unwrap(),
+                                WorkerRuntimeSupervisorStartDisposition::ReapingPending
+                            );
+                        }
+                        if outcome == 1 {
+                            // 遅い実回収票は同じcloseの再試行で受理し、停止を再要求しない。
+                            let (completion, report) = begin()
+                                .execute_cleanup_report_with_executor(
+                                    &mut RuntimeExecutor(&runtime),
+                                    &mut NoDomainCleanup,
+                                    &mut TestNotifierExecutor(
+                                        |command: ObjectArtifactCleanupCommand| {
+                                            finish_dvr_status_notifier_cleanup_with(
+                                                &runtime,
+                                                &command,
+                                                None,
+                                                || panic!("受理済みの票を再照会しません"),
+                                            )
+                                            .map_err(
+                                                |error| {
+                                                    ObjectCloseCleanupFailure::new(
+                                                        command.step(),
+                                                        error,
+                                                    )
+                                                },
+                                            )
+                                        },
+                                    ),
+                                );
+                            assert!(report.first_error().is_none());
+                            assert!(finish_object_close_use_case(
+                                &mut runtime.lock().unwrap(),
+                                completion
+                            )
+                            .is_ok());
+                        }
+                    });
                 }
             }
         }
