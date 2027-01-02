@@ -319,17 +319,32 @@ impl RuntimeObjectTable {
         &self.domain_cleanup_identity
     }
 
+    fn entry_binding_is_occupied(&self, entry: &RuntimeObjectEntry) -> bool {
+        !entry.lifecycle.is_terminal()
+            || self
+                .object_close_txn
+                .has_outstanding_obligation(entry.object_id, entry.generation)
+    }
+
+    pub(crate) fn runtime_binding_is_occupied(
+        &self,
+        kind: AidlObjectKind,
+        ledger_id: LedgerId,
+    ) -> bool {
+        self.entries.values().any(|entry| {
+            entry.object_kind == kind
+                && entry.ledger_id == ledger_id
+                && self.entry_binding_is_occupied(entry)
+        })
+    }
+
     fn insert_with_lifecycle(
         &mut self,
         mut entry: RuntimeObjectEntry,
         lifecycle: RuntimeObjectLifecycle,
     ) -> Result<(), RuntimeObjectTableError> {
         if let Some(existing) = self.entries.get(&entry.object_id) {
-            if !existing.lifecycle.is_terminal()
-                || self
-                    .object_close_txn
-                    .has_outstanding_obligation(existing.object_id, existing.generation)
-            {
+            if self.entry_binding_is_occupied(existing) {
                 return Err(RuntimeObjectTableError::DuplicateObjectId {
                     object_id: entry.object_id,
                     existing_kind: existing.object_kind,
@@ -337,14 +352,7 @@ impl RuntimeObjectTable {
                 });
             }
         }
-        if self.entries.values().any(|existing| {
-            existing.object_kind == entry.object_kind
-                && existing.ledger_id == entry.ledger_id
-                && (!existing.lifecycle.is_terminal()
-                    || self
-                        .object_close_txn
-                        .has_outstanding_obligation(existing.object_id, existing.generation))
-        }) {
+        if self.runtime_binding_is_occupied(entry.object_kind, entry.ledger_id) {
             return Err(RuntimeObjectTableError::DuplicateRuntimeBinding {
                 object_kind: entry.object_kind,
                 runtime_id: entry.ledger_id,

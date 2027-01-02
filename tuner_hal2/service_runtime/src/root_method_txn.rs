@@ -166,7 +166,7 @@ impl RootCommandRequest {
     }
 }
 
-fn public_root_api(api: AidlApi) -> AidlMethodCall {
+pub(crate) fn public_root_api(api: AidlApi) -> AidlMethodCall {
     AidlMethodCall::PublicApi {
         object: AidlObjectKind::Tuner,
         api,
@@ -180,7 +180,7 @@ fn unsupported_root_api(api: AidlApi) -> AidlMethodCall {
     }
 }
 
-fn preflight_root_method_dispatch(
+pub(crate) fn preflight_root_method_dispatch(
     runtime: &mut TunerServiceRuntime,
     method: AidlMethodCall,
 ) -> Result<(), HalError> {

@@ -1,13 +1,12 @@
 use crate::boot::TunerServiceRuntime;
 use crate::error_mapping::{object_table_error_to_hal, registry_commit_error_to_hal};
-use crate::method_dispatch::plan_object_method_dispatch;
 use crate::open_rollback::finish_open_rollback;
-use crate::root_method_txn::{is_public_demux_id, published_demux_ids};
+use crate::root_method_txn::{
+    is_public_demux_id, preflight_root_method_dispatch, public_root_api, published_demux_ids,
+};
 use crate::{RuntimeObjectEntry, RuntimeOwnerRelation};
 use maleicacid_tuner_hal2_common::{fail_after_cleanup, HalError};
-use maleicacid_tuner_hal2_domain_request::{
-    AidlApi, AidlMethodAdapter, AidlMethodCall, AidlObjectKind,
-};
+use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlObjectKind};
 
 fn register_root_object(
     runtime: &mut TunerServiceRuntime,
@@ -51,21 +50,6 @@ fn unregister_descrambler_runtime_for_open_rollback(
         )),
         Err(error) => Err(error),
     }
-}
-
-fn preflight_root_method_dispatch(
-    runtime: &mut TunerServiceRuntime,
-    api: AidlApi,
-) -> Result<(), HalError> {
-    let method_plan = AidlMethodAdapter::plan(AidlMethodCall::PublicApi {
-        object: AidlObjectKind::Tuner,
-        api,
-    })?;
-    plan_object_method_dispatch(
-        runtime,
-        method_plan.command_plan,
-        method_plan.executable_request,
-    )
 }
 
 /// 公開root objectのopen transactionごとに生成する、呼出し単位のowner。
@@ -155,7 +139,7 @@ impl RootOpenTxn<'_> {
         &mut self,
         request: RootOpenRequest,
     ) -> Result<RuntimeObjectEntry, HalError> {
-        preflight_root_method_dispatch(self.runtime, request.api())?;
+        preflight_root_method_dispatch(self.runtime, public_root_api(request.api()))?;
         match request {
             RootOpenRequest::FrontendById(id) => self.prepare_frontend_root_object_for_id(id),
             RootOpenRequest::Demux => self.prepare_demux_root_object(),
@@ -239,7 +223,7 @@ impl RootOpenTxn<'_> {
         let demux_id = published_demux_ids(self.runtime.capability_snapshot())?
             .iter()
             .copied()
-            .find(|demux_id| !self.runtime.query().has_demux_id(*demux_id))
+            .find(|demux_id| self.demux_id_is_available(*demux_id))
             .ok_or(HalError::Unsupported(
                 "no published demux lease is available",
             ))?;
@@ -256,12 +240,20 @@ impl RootOpenTxn<'_> {
                 "demux id is not published by the capability snapshot",
             ));
         }
-        if self.runtime.query().has_demux_id(demux_id) {
+        if !self.demux_id_is_available(demux_id) {
             return Err(HalError::Unsupported(
                 "published demux id is already leased",
             ));
         }
         self.prepare_demux_for_available_id(demux_id)
+    }
+
+    fn demux_id_is_available(&self, demux_id: i32) -> bool {
+        !self.runtime.query().has_demux_id(demux_id)
+            && !self.runtime.object_table().runtime_binding_is_occupied(
+                AidlObjectKind::Demux,
+                maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(demux_id)),
+            )
     }
 
     fn prepare_demux_for_available_id(
@@ -330,7 +322,7 @@ impl RootOpenTxn<'_> {
         lnb_id: i32,
         #[cfg(test)] fail_prepared: Option<&mut Option<RuntimeObjectEntry>>,
     ) -> Result<RuntimeObjectEntry, HalError> {
-        preflight_root_method_dispatch(self.runtime, AidlApi::TunerOpenLnbById)?;
+        preflight_root_method_dispatch(self.runtime, public_root_api(AidlApi::TunerOpenLnbById))?;
         let lnb_key = crate::registry::LnbRuntimeId(lnb_id);
         if !self.runtime.query().has_lnb_id(lnb_id) {
             return Err(HalError::invalid_argument(
@@ -422,7 +414,7 @@ impl RootOpenTxn<'_> {
         &mut self,
         lnb_name: &str,
     ) -> Result<(i32, RuntimeObjectEntry), HalError> {
-        preflight_root_method_dispatch(self.runtime, AidlApi::TunerOpenLnbByName)?;
+        preflight_root_method_dispatch(self.runtime, public_root_api(AidlApi::TunerOpenLnbByName))?;
         if lnb_name.is_empty() {
             return Err(HalError::invalid_argument(
                 maleicacid_tuner_hal2_common::HalInvalidArgumentKind::NumericRange,
@@ -508,6 +500,166 @@ mod tests {
             ),
             other => panic!("unexpected kind: {other:?}"),
         }
+    }
+
+    #[test]
+    fn demux_open_waits_for_object_close_after_domain_unregister() {
+        use crate::object_close_txn::CloseCleanupAttemptOutcome;
+        use maleicacid_tuner_hal2_common::HalInvalidArgumentKind;
+        use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
+
+        for quarantine in [false, true] {
+            let mut runtime = shared_power_profile_runtime(LnbRegistryProfile::Px4Device15VOnly);
+            let (old, id) = runtime
+                .root_open_txn()
+                .open_root_object(RootOpenRequest::DemuxById(1))
+                .unwrap();
+            assert_eq!(id, 1);
+            assert!(matches!(
+                runtime
+                    .root_open_txn()
+                    .open_root_object(RootOpenRequest::DemuxById(id)),
+                Err(HalError::Unsupported(_))
+            ));
+
+            let attempt = if quarantine {
+                assert!(runtime
+                    .begin_quarantine_cleanup_with_owned_lnbs(old.object_id(), old.generation())
+                    .unwrap()
+                    .is_some());
+                None
+            } else {
+                let (_, authority) = runtime
+                    .begin_close_cascade_with_owned_lnbs(
+                        old.object_id(),
+                        old.generation(),
+                        CleanupStep::UnregisterRuntime,
+                    )
+                    .unwrap();
+                Some(
+                    runtime
+                        .object_table_mut()
+                        .begin_close_cleanup_attempt(old.object_id(), old.generation(), authority)
+                        .unwrap(),
+                )
+            };
+            assert!(runtime.unregister_demux_runtime(id).unwrap().is_some());
+            assert_resource(&runtime, &old, false);
+            let pending = runtime
+                .object_table()
+                .entry(old.object_id())
+                .unwrap()
+                .clone();
+            assert_eq!(
+                pending.lifecycle,
+                if quarantine {
+                    RuntimeObjectLifecycle::Quarantined
+                } else {
+                    RuntimeObjectLifecycle::Closing {
+                        step: CleanupStep::UnregisterRuntime,
+                    }
+                }
+            );
+
+            // 公開IDのruntime解放だけでは古い公開世代の回収完了にならない。
+            assert!(matches!(
+                runtime
+                    .root_open_txn()
+                    .open_root_object(RootOpenRequest::DemuxById(id)),
+                Err(HalError::Unsupported(_))
+            ));
+            assert_resource(&runtime, &old, false);
+            let (other, other_id) = runtime
+                .root_open_txn()
+                .open_root_object(RootOpenRequest::Demux)
+                .unwrap();
+            assert_eq!(other_id, 2);
+            assert!(matches!(
+                runtime
+                    .root_open_txn()
+                    .open_root_object(RootOpenRequest::Demux),
+                Err(HalError::Unsupported(_))
+            ));
+            assert_eq!(
+                runtime
+                    .root_open_txn()
+                    .open_root_object(RootOpenRequest::DemuxById(-1)),
+                Err(HalError::invalid_argument(
+                    HalInvalidArgumentKind::NumericRange,
+                    "demux id is not published by the capability snapshot",
+                ))
+            );
+            assert_resource(&runtime, &old, false);
+            assert_eq!(
+                runtime.object_table().entry(old.object_id()),
+                Some(&pending)
+            );
+
+            if let Some(attempt) = attempt {
+                runtime
+                    .object_table_mut()
+                    .finish_close_cleanup_attempt(
+                        old.object_id(),
+                        old.generation(),
+                        attempt,
+                        CloseCleanupAttemptOutcome::Complete,
+                    )
+                    .unwrap();
+            } else {
+                assert!(runtime
+                    .object_table_mut()
+                    .finish_quarantined_cleanup_report(old.object_id(), old.generation(), &[])
+                    .unwrap());
+            }
+            assert_eq!(
+                runtime
+                    .object_table()
+                    .entry(old.object_id())
+                    .unwrap()
+                    .lifecycle,
+                RuntimeObjectLifecycle::Closed
+            );
+            let (reopened, reopened_id) = runtime
+                .root_open_txn()
+                .open_root_object(if quarantine {
+                    RootOpenRequest::DemuxById(id)
+                } else {
+                    RootOpenRequest::Demux
+                })
+                .unwrap();
+            assert_eq!(reopened_id, id);
+            assert_ne!(reopened.object_id(), old.object_id());
+            assert_eq!(reopened.lifecycle, RuntimeObjectLifecycle::Live);
+            assert_resource(&runtime, &reopened, true);
+            assert_resource(&runtime, &other, true);
+            assert_eq!(
+                runtime.object_table().entry(other.object_id()),
+                Some(&other)
+            );
+        }
+    }
+
+    #[test]
+    fn demux_open_skips_registry_only_allocation() {
+        let mut runtime = shared_power_profile_runtime(LnbRegistryProfile::Px4Device15VOnly);
+        runtime.allocate_demux_runtime_for_public_id(1).unwrap();
+        assert!(matches!(
+            runtime
+                .root_open_txn()
+                .open_root_object(RootOpenRequest::DemuxById(1)),
+            Err(HalError::Unsupported(_))
+        ));
+        let (_, id) = runtime
+            .root_open_txn()
+            .open_root_object(RootOpenRequest::Demux)
+            .unwrap();
+        assert_eq!(id, 2);
+        assert!(matches!(
+            runtime
+                .root_open_txn()
+                .open_root_object(RootOpenRequest::Demux),
+            Err(HalError::Unsupported(_))
+        ));
     }
 
     #[test]
