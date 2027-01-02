@@ -1220,6 +1220,12 @@ mod tests {
                 .unwrap();
                 let mut guard = runtime.lock().unwrap();
                 guard
+                    .commit_prepared_child_object(
+                        runtime_open.runtime_entry.object_id(),
+                        runtime_open.runtime_entry.generation(),
+                    )
+                    .unwrap();
+                guard
                     .unregister_aidl_object_after_registration_failure_for_test(
                         runtime_open.runtime_entry.object_id(),
                         runtime_open.runtime_entry.generation(),
@@ -1275,6 +1281,12 @@ mod tests {
                 .unwrap();
                 let mut guard = runtime.lock().unwrap();
                 guard
+                    .commit_prepared_child_object(
+                        runtime_open.runtime_entry.object_id(),
+                        runtime_open.runtime_entry.generation(),
+                    )
+                    .unwrap();
+                guard
                     .unregister_aidl_object_after_registration_failure_for_test(
                         runtime_open.runtime_entry.object_id(),
                         runtime_open.runtime_entry.generation(),
@@ -1326,6 +1338,34 @@ mod tests {
             .unwrap();
         drop(guard);
         runtime
+    }
+
+    #[test]
+    fn shared_runtime_with_live_object_remaps_published_child() {
+        use maleicacid_tuner_hal2_service_runtime::RuntimeObjectLifecycleSnapshot;
+
+        for kind in [AidlObjectKind::Filter, AidlObjectKind::Dvr] {
+            let object_id = AidlObjectId(91_080);
+            let generation = AidlObjectGeneration(2);
+            let runtime = shared_runtime_with_live_object(kind, object_id, generation, 91_080);
+            let snapshots = runtime
+                .lock()
+                .unwrap()
+                .runtime_object_diagnostic_snapshots();
+            assert_eq!(snapshots.len(), 2);
+            let child = snapshots
+                .iter()
+                .find(|snapshot| snapshot.object_kind() == kind)
+                .unwrap();
+            assert_eq!(child.object_id(), object_id);
+            assert_eq!(child.generation(), generation);
+            assert_eq!(child.lifecycle(), RuntimeObjectLifecycleSnapshot::Live);
+            assert_ne!(child.public_runtime_id().0, 91_080);
+            assert!(snapshots.iter().any(|snapshot| {
+                snapshot.object_kind() == AidlObjectKind::Demux
+                    && snapshot.lifecycle() == RuntimeObjectLifecycleSnapshot::Live
+            }));
+        }
     }
 
     fn shared_runtime_with_object_table_only(
