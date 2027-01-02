@@ -19,7 +19,7 @@ fn shared_runtime_with_live_object(
     runtime
         .lock()
         .unwrap()
-        .register_aidl_object_for_runtime(
+        .register_aidl_object_for_runtime_for_test(
             kind,
             object_id,
             generation,

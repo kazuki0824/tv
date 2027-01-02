@@ -444,6 +444,7 @@ impl AidlServiceContext {
             match self.cleanup_retry_disposition(handle)? {
                 AidlObjectCleanupDisposition::QuarantineSupervised => return Ok(()),
                 AidlObjectCleanupDisposition::QuarantineAwaitingReport
+                | AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation
                 | AidlObjectCleanupDisposition::RequiresIsolation => {}
                 disposition if disposition.recovery_settled() => return Err(error),
                 _ => {
@@ -481,7 +482,7 @@ impl AidlServiceContext {
         origin: AidlObjectHandle,
         target: AidlObjectHandle,
     ) {
-        for handle in [origin, target] {
+        for handle in std::iter::once(origin).chain((target != origin).then_some(target)) {
             if let Err(error) = self
                 .cleanup_reaper_queue
                 .supervise_unqueued_owner(Arc::downgrade(self), handle)
@@ -1233,18 +1234,15 @@ impl AidlServiceContext {
 #[cfg(test)]
 mod lock_poison_tests {
     use super::*;
+    use maleicacid_tuner_hal2_service_runtime::RootOpenRequest;
 
     #[test]
     fn cleanup_retry_without_pending_obligation_is_not_service_critical() {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
-
         let mut runtime = TunerServiceRuntime::new();
         let demux = runtime
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .expect("Demux作成が成功する");
         let handle =
             AidlObjectHandle::new(AidlObjectKind::Demux, demux.object_id(), demux.generation());

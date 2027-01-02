@@ -7,6 +7,8 @@ on:
       - "tuner_hal2/**/Cargo.toml"
       - "tuner_hal2/host_ci/Cargo.lock"
       - "tuner_hal2/host_ci/rust-toolchain.toml"
+      - "tuner_hal2/host_ci/service_runtime/tests/*.stderr"
+      - "tuner_hal2/DESIGN_JA.md"
       - ".github/workflows/tuner-hal2-host-rust-ci.yml"
   push:
     branches: [main]
@@ -15,6 +17,8 @@ on:
       - "tuner_hal2/**/Cargo.toml"
       - "tuner_hal2/host_ci/Cargo.lock"
       - "tuner_hal2/host_ci/rust-toolchain.toml"
+      - "tuner_hal2/host_ci/service_runtime/tests/*.stderr"
+      - "tuner_hal2/DESIGN_JA.md"
       - ".github/workflows/tuner-hal2-host-rust-ci.yml"
 
 permissions:
@@ -106,7 +110,9 @@ jobs:
       - name: Type-check production service_runtime with AOSP warning policy
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo check -p maleicacid-tuner-hal2-service-runtime-host-ci --lib --locked
+        run: cargo check -p maleicacid-tuner-hal2-service-runtime-host-ci --lib --locked --no-default-features
+      - name: ホスト専用機能を無効化したservice_runtime試験の型検査
+        run: cargo check -p maleicacid-tuner-hal2-service-runtime-host-ci --tests --locked --no-default-features
 
   unit-tests:
     name: Unit tests (${{ matrix.package }})
@@ -126,9 +132,81 @@ jobs:
           persist-credentials: false
       - name: Packageのunit testsを実行
         run: cargo test -p "${{ matrix.package }}" --lib --locked
-      - name: 所有境界のcompile_fail試験を実行
-        if: matrix.package == 'maleicacid-tuner-hal2-control-host-ci'
+      - name: Packageの文書試験を実行
         run: cargo test -p "${{ matrix.package }}" --doc --locked
+      - name: 発行元以外からの構築・操作を拒否する診断を照合
+        if: matrix.package == 'maleicacid-tuner-hal2-service-runtime-host-ci'
+        shell: bash
+        run: |
+          # メソッドの非公開エラーがフィールドの診断を抑制するため、2群に分ける。
+          for target in issuer_build issuer_access; do
+            output="$RUNNER_TEMP/$target.json"
+            status=0
+            cargo rustc --locked --profile check -p "${{ matrix.package }}" --test "$target" \
+              --message-format=json -- --cfg issuer_probe > "$output" || status=$?
+            test "$status" -eq 101
+            # 同名の生成関数と引数の不一致は呼び出し箇所も照合する。重複は残す。
+            jq -r '
+              select(.reason == "compiler-message") | .message
+              | select(.level == "error" and (.spans | length > 0))
+              | [.code.code, .message,
+                 (if .code.code == "E0624" or .code.code == "E0308" or .code.code == "E0061"
+                  then .spans[] | select(.is_primary) | .text[].text | sub("^ +"; "")
+                  else empty end)]
+              | @tsv
+            ' "$output" | LC_ALL=C sort | diff -u "service_runtime/tests/$target.stderr" -
+          done
+      - name: LNB物理操作境界を静的検査
+        if: matrix.package == 'maleicacid-tuner-hal2-service-runtime-host-ci'
+        run: |
+          python3 - <<'PYCODE'
+          import re
+          from pathlib import Path
+
+          root = Path("..").resolve()
+          design = (root / "DESIGN_JA.md").read_text(encoding="utf-8")
+          def owner(name):
+              anchors = re.findall(r"`(service_runtime/src/[^ `]+\.rs)::" + name + r"`", design)
+              assert len(anchors) == 1 and (root / anchors[0]).is_file(), name
+              return root / anchors[0]
+
+          adapter = owner("ServiceRuntimeLnbProfileAdapter")
+          relation = owner("FrontendLnbRelationTxn")
+          adapter_only = {"FrontendBackendLnbApplyPlan", "apply_frontend_backend_lnb_voltage_classified"}
+          device_only = {"FE_SET_VOLTAGE", "PTXT_SET_LNB_VOLTAGE",
+                         "PTX_ENABLE_LNB_POWER", "PTX_DISABLE_LNB_POWER", "ptx_enable_lnb_power_scalar"}
+          io_symbols = adapter_only | device_only
+          assignment_symbols = {"assignment_leases", "commit_lnb_assignment", "release_lnb_assignment"}
+
+          # Rust側のcompile_failを補完し、公開device APIの規範owner以外の利用候補も検出する。
+          def violations(source, symbols, allowed):
+              pattern = re.compile(r"\b(?:" + "|".join(sorted(symbols)) + r")\b")
+              return [(number, symbol) for number, line in enumerate(source.splitlines(), 1)
+                      if not line.lstrip().startswith("//")
+                      for symbol in pattern.findall(line) if symbol not in allowed]
+
+          for symbols, allowed in [(io_symbols, adapter_only), (assignment_symbols, {"assignment_leases"})]:
+              assert violations("\n".join(sorted(allowed)), symbols, allowed) == []
+              assert {symbol for _, symbol in violations("\n".join(f"use owner::{s} as alias;" for s in symbols),
+                                                         symbols, set())} == symbols
+              assert violations("\n".join(f"// {s}" for s in symbols), symbols, set()) == []
+              assert {symbol for _, symbol in violations("\n".join(sorted(symbols)), symbols, allowed)} == symbols - allowed
+
+          errors = []
+          for path in sorted(root.rglob("*.rs")):
+              relative = path.relative_to(root)
+              if relative.parts[0] == "device" or "target" in relative.parts:
+                  continue
+              source = path.read_text(encoding="utf-8")
+              for line, symbol in violations(source, io_symbols, adapter_only if path == adapter else set()):
+                  errors.append(f"{relative}:{line}: LnbRegistryを迂回する物理電圧操作候補: {symbol}")
+              if relative.parts[:2] == ("service_runtime", "src"):
+                  for line, symbol in violations(source, assignment_symbols, {"assignment_leases"} if path == relation else set()):
+                      errors.append(f"{relative}:{line}: FrontendLnbRelationTxnを迂回する割当変更候補: {symbol}")
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print("LNB voltage plans, I/O and assignment mutation stay within their designated owners.")
+          PYCODE
 
   concurrency-loom:
     runs-on: ubuntu-latest

@@ -1,4 +1,4 @@
-use crate::object_handle::{AidlObjectHandle, AidlObjectHandleError, AidlObjectKind};
+use crate::object_handle::AidlObjectHandle;
 use crate::object_runtime::drop_leak_object_from_drop;
 use crate::service_context::{SharedAidlServiceContext, SharedTunerRuntime};
 use binder::Interface;
@@ -11,12 +11,12 @@ pub struct DescramblerAidlObject {
 impl Interface for DescramblerAidlObject {}
 
 impl DescramblerAidlObject {
-    pub fn new(
+    // ルートopenで検証し確定したhandleから実オブジェクトを生成する。
+    pub(crate) fn from_root_open(
         handle: AidlObjectHandle,
         context: SharedAidlServiceContext,
-    ) -> Result<Self, AidlObjectHandleError> {
-        handle.ensure_kind(AidlObjectKind::Descrambler)?;
-        Ok(Self { handle, context })
+    ) -> Self {
+        Self { handle, context }
     }
 
     pub const fn handle(&self) -> AidlObjectHandle {

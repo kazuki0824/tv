@@ -663,8 +663,14 @@ pub struct DvrFilterLinkRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LnbVoltageRequest {
     None,
+    Voltage5V,
     Voltage11V,
+    Voltage12V,
+    Voltage13V,
+    Voltage14V,
     Voltage15V,
+    Voltage18V,
+    Voltage19V,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -16,8 +16,8 @@ pub struct RootFrontendInfoSnapshot {
     pub capability: FrontendCapabilitySnapshot,
 }
 
-impl From<FrontendRegistryEntry> for RootFrontendInfoSnapshot {
-    fn from(entry: FrontendRegistryEntry) -> Self {
+impl From<&FrontendRegistryEntry> for RootFrontendInfoSnapshot {
+    fn from(entry: &FrontendRegistryEntry) -> Self {
         Self {
             id: entry.id.0,
             backend: entry.backend,
@@ -166,7 +166,7 @@ impl RootCommandRequest {
     }
 }
 
-fn public_root_api(api: AidlApi) -> AidlMethodCall {
+pub(crate) fn public_root_api(api: AidlApi) -> AidlMethodCall {
     AidlMethodCall::PublicApi {
         object: AidlObjectKind::Tuner,
         api,
@@ -180,7 +180,7 @@ fn unsupported_root_api(api: AidlApi) -> AidlMethodCall {
     }
 }
 
-fn preflight_root_method_dispatch(
+pub(crate) fn preflight_root_method_dispatch(
     runtime: &mut TunerServiceRuntime,
     method: AidlMethodCall,
 ) -> Result<(), HalError> {
@@ -188,7 +188,7 @@ fn preflight_root_method_dispatch(
     plan_object_method_dispatch(
         runtime,
         method_plan.command_plan,
-        method_plan.executable_request.clone(),
+        method_plan.executable_request,
     )
 }
 
@@ -204,7 +204,7 @@ impl TunerServiceRuntime {
                 Ok(RootQueryResponse::FrontendIds(query.frontend_ids()))
             }
             RootQueryRequest::FrontendInfo { frontend_id } => query
-                .frontend_entry(frontend_id)
+                .frontend_entry(maleicacid_tuner_hal2_common::FrontendRuntimeId(frontend_id))
                 .map(RootFrontendInfoSnapshot::from)
                 .map(RootQueryResponse::FrontendInfo)
                 .ok_or_else(|| {

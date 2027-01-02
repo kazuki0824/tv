@@ -260,14 +260,18 @@ impl core::fmt::Debug for FrontendLivePumpOwner {
     }
 }
 
+type FrontendLivePumpJoinNotice = Arc<dyn Fn(HalError) + Send + Sync>;
+
 pub struct FrontendLivePumpOwner {
     thread_result: ThreadResultOwner<Result<FrontendLivePumpReport, HalError>>,
+    join_notice: FrontendLivePumpJoinNotice,
     progress: Arc<FrontendLivePumpProgress>,
 }
 
 #[must_use = "準備済みライブTSポンプはactivateまたはjoin_after_stopで消費してください"]
 pub struct PreparedFrontendLivePump {
     thread_result: ThreadResultOwner<Result<FrontendLivePumpReport, HalError>>,
+    join_notice: FrontendLivePumpJoinNotice,
     start_gate: Arc<AtomicBool>,
     progress: Arc<FrontendLivePumpProgress>,
 }
@@ -285,6 +289,7 @@ impl FrontendLivePumpOwner {
         descriptor: FrontendLiveReaderDescriptor,
         mut reader: Box<dyn Read + Send>,
         mut sink: Box<dyn FrontendLivePacketSink>,
+        join_notice: impl Fn(HalError) + Send + Sync + 'static,
     ) -> Result<Self, HalError> {
         let progress = Arc::new(FrontendLivePumpProgress::default());
         let worker_progress = Arc::clone(&progress);
@@ -302,6 +307,7 @@ impl FrontendLivePumpOwner {
             })?;
         Ok(Self {
             thread_result,
+            join_notice: Arc::new(join_notice),
             progress,
         })
     }
@@ -311,8 +317,9 @@ impl FrontendLivePumpOwner {
         reader: Box<dyn Read + Send>,
         sink: Box<dyn FrontendLivePacketSink>,
         caller: &FrontendWorkerContext,
+        join_notice: impl Fn(HalError) + Send + Sync + 'static,
     ) -> Result<Option<PreparedFrontendLivePump>, FrontendLivePumpPrepareFailure> {
-        PreparedFrontendLivePump::start(descriptor, reader, sink, caller)
+        PreparedFrontendLivePump::start(descriptor, reader, sink, caller, Arc::new(join_notice))
     }
 
     pub fn progress(&self) -> Arc<FrontendLivePumpProgress> {
@@ -327,13 +334,18 @@ impl FrontendLivePumpOwner {
     pub fn collect_if_finished(&mut self) -> FrontendLivePumpJoinOutcome {
         match self.thread_result.collect_if_finished() {
             ThreadResultPoll::Running => FrontendLivePumpJoinOutcome::Running,
+            ThreadResultPoll::PendingFailure(error) => {
+                (self.join_notice)(error);
+                FrontendLivePumpJoinOutcome::Running
+            }
             ThreadResultPoll::Completed(result) => FrontendLivePumpJoinOutcome::Completed(result),
         }
     }
 
     pub fn join_after_stop(self) -> Result<Result<FrontendLivePumpReport, HalError>, HalError> {
         self.request_stop();
-        self.thread_result.join_after_stop()
+        self.thread_result
+            .join_after_stop(|error| (self.join_notice)(error))
     }
 }
 
@@ -347,6 +359,7 @@ impl PreparedFrontendLivePump {
         mut reader: Box<dyn Read + Send>,
         mut sink: Box<dyn FrontendLivePacketSink>,
         caller: &FrontendWorkerContext,
+        join_notice: FrontendLivePumpJoinNotice,
     ) -> Result<Option<Self>, FrontendLivePumpPrepareFailure> {
         let caller_wake = caller.clone();
         #[cfg(test)]
@@ -392,7 +405,7 @@ impl PreparedFrontendLivePump {
         if caller.cancel_requested() {
             thread_result.request_stop();
             let report = thread_result
-                .join_after_stop()
+                .join_after_stop(|error| join_notice(error))
                 .map_err(FrontendLivePumpPrepareFailure::CleanupUnconfirmed)?
                 .map_err(FrontendLivePumpPrepareFailure::Operation)?;
             debug_assert!(report.stopped_by_cancel);
@@ -409,7 +422,7 @@ impl PreparedFrontendLivePump {
 
                 thread_result.request_stop();
                 let report = thread_result
-                    .join_after_stop()
+                    .join_after_stop(|error| join_notice(error))
                     .map_err(FrontendLivePumpPrepareFailure::CleanupUnconfirmed)?
                     .map_err(FrontendLivePumpPrepareFailure::Operation)?;
                 debug_assert!(report.stopped_by_cancel);
@@ -420,6 +433,7 @@ impl PreparedFrontendLivePump {
 
         Ok(Some(Self {
             thread_result,
+            join_notice,
             start_gate,
             progress,
         }))
@@ -430,13 +444,15 @@ impl PreparedFrontendLivePump {
         self.thread_result.wake();
         FrontendLivePumpOwner {
             thread_result: self.thread_result,
+            join_notice: self.join_notice,
             progress: self.progress,
         }
     }
 
     pub fn join_after_stop(self) -> Result<Result<FrontendLivePumpReport, HalError>, HalError> {
         self.thread_result.request_stop();
-        self.thread_result.join_after_stop()
+        self.thread_result
+            .join_after_stop(|error| (self.join_notice)(error))
     }
 }
 
@@ -595,7 +611,11 @@ fn io_error_to_hal(
 
 #[cfg(test)]
 mod tests {
+    fn unexpected_join_notice(error: HalError) {
+        panic!("unexpected observer notice: {error:?}");
+    }
     use super::*;
+    use maleicacid_tuner_hal2_common::FrontendRuntimeId;
     use std::io::Cursor;
     use std::sync::mpsc;
 
@@ -611,34 +631,42 @@ mod tests {
         let mut registry = FrontendWorkerRegistry::default();
         let (prepared_tx, prepared_rx) = mpsc::channel();
         registry
-            .start(1, FrontendWorkerKind::Tune, 1, move |ctx| {
-                let prepared = FrontendLivePumpOwner::prepare(
-                    descriptor(),
-                    Box::new(reader),
-                    Box::new(sink),
-                    &ctx,
-                )
-                .map_err(FrontendLivePumpPrepareFailure::into_error)?
-                .ok_or_else(|| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "試験用の準備済みライブTSポンプが取消されました",
+            .start(
+                FrontendRuntimeId(1),
+                FrontendWorkerKind::Tune,
+                1,
+                move |ctx| {
+                    let prepared = FrontendLivePumpOwner::prepare(
+                        descriptor(),
+                        Box::new(reader),
+                        Box::new(sink),
+                        &ctx,
+                        unexpected_join_notice,
                     )
-                })?;
-                prepared_tx.send(prepared).map_err(|_| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "試験用の準備済みライブTSポンプを返却できませんでした",
-                    )
-                })
-            })
+                    .map_err(FrontendLivePumpPrepareFailure::into_error)?
+                    .ok_or_else(|| {
+                        HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "試験用の準備済みライブTSポンプが取消されました",
+                        )
+                    })?;
+                    prepared_tx.send(prepared).map_err(|_| {
+                        HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "試験用の準備済みライブTSポンプを返却できませんでした",
+                        )
+                    })
+                },
+            )
             .unwrap();
 
         let prepared = prepared_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("準備済みライブTSポンプを受信できませんでした");
         for _ in 0..100 {
-            if let Some(outcome) = registry.take_completed(1, FrontendWorkerKind::Tune) {
+            if let Some(outcome) =
+                registry.take_completed(FrontendRuntimeId(1), FrontendWorkerKind::Tune)
+            {
                 assert!(matches!(
                     outcome,
                     FrontendWorkerStopOutcome::Completed { result: Ok(()), .. }
@@ -653,12 +681,18 @@ mod tests {
     #[test]
     fn prepared_active_and_cancelled_progress_follow_real_pump_owner() {
         use crate::runtime::frontend_runtime::FrontendRuntime;
-        use maleicacid_tuner_hal2_common::FrontendBackendKind;
+        use crate::runtime::FrontendControlFd;
+        use maleicacid_tuner_hal2_common::{FrontendBackendKind, FrontendDevicePath};
 
         let prepared = prepare_for_test(Cursor::new(packet(9).to_vec()), VecSink::default());
         let progress = prepared.progress();
-        let mut frontend =
-            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
+        let mut frontend = FrontendRuntime::new_with_frontend_control_fd(
+            7,
+            FrontendControlFd::new(
+                FrontendBackendKind::Px4CharDevice,
+                FrontendDevicePath::new("/dev/test-frontend"),
+            ),
+        );
         frontend.commit_generation(1).unwrap();
         frontend
             .record_live_pump_progress(1, Arc::clone(&progress))
@@ -715,26 +749,32 @@ mod tests {
         let (result_tx, result_rx) = mpsc::channel();
 
         registry
-            .start(frontend_id, FrontendWorkerKind::Tune, 1, move |ctx| {
-                let prepared = FrontendLivePumpOwner::prepare(
-                    FrontendLiveReaderDescriptor::dvb_dvr_device(
-                        frontend_id,
-                        maleicacid_tuner_hal2_common::FrontendDevicePath::new(
-                            "/dev/dvb/adapter0/dvr9",
+            .start(
+                FrontendRuntimeId(frontend_id),
+                FrontendWorkerKind::Tune,
+                1,
+                move |ctx| {
+                    let prepared = FrontendLivePumpOwner::prepare(
+                        FrontendLiveReaderDescriptor::dvb_dvr_device(
+                            frontend_id,
+                            maleicacid_tuner_hal2_common::FrontendDevicePath::new(
+                                "/dev/dvb/adapter0/dvr9",
+                            ),
                         ),
-                    ),
-                    Box::new(Cursor::new(Vec::<u8>::new())),
-                    Box::new(VecSink::default()),
-                    &ctx,
-                );
-                let report = prepared.map(|owner| owner.is_none());
-                result_tx.send(report).map_err(|_| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "試験用の準備結果を送信できませんでした",
-                    )
-                })
-            })
+                        Box::new(Cursor::new(Vec::<u8>::new())),
+                        Box::new(VecSink::default()),
+                        &ctx,
+                        unexpected_join_notice,
+                    );
+                    let report = prepared.map(|owner| owner.is_none());
+                    result_tx.send(report).map_err(|_| {
+                        HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "試験用の準備結果を送信できませんでした",
+                        )
+                    })
+                },
+            )
             .unwrap();
 
         child_entered_rx
@@ -744,7 +784,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
         let stop_ticket = registry.request_stop_for_join(
-            frontend_id,
+            FrontendRuntimeId(frontend_id),
             FrontendWorkerKind::Tune,
             FrontendWorkerCancelReason::StopRequested,
         );
@@ -816,7 +856,7 @@ mod tests {
             Ok((result, sink))
         })
         .unwrap()
-        .join_after_stop()
+        .join_after_stop(unexpected_join_notice)
         .unwrap()
     }
 
@@ -917,6 +957,7 @@ mod tests {
                 ready: Some(ready_tx),
             }),
             Box::new(VecSink::default()),
+            unexpected_join_notice,
         )
         .unwrap();
         ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -1068,7 +1109,7 @@ mod tests {
                 )
             })
             .unwrap()
-            .join_after_stop()
+            .join_after_stop(unexpected_join_notice)
             .unwrap_err();
             match error {
                 HalError::Io {
@@ -1094,6 +1135,7 @@ mod tests {
             descriptor(),
             Box::new(Cursor::new(bytes)),
             Box::new(VecSink::default()),
+            unexpected_join_notice,
         )
         .unwrap();
         let mut completed_report = None;
@@ -1127,6 +1169,7 @@ mod tests {
             descriptor(),
             Box::new(FailingReader),
             Box::new(VecSink::default()),
+            unexpected_join_notice,
         )
         .unwrap();
         let mut completed = false;
@@ -1233,6 +1276,7 @@ mod tests {
             descriptor(),
             Box::new(Cursor::new(data)),
             Box::new(SecondFails(0)),
+            unexpected_join_notice,
         )
         .unwrap();
         let progress = owner.progress();
@@ -1263,6 +1307,7 @@ mod tests {
             descriptor(),
             Box::new(PanickingReader),
             Box::new(VecSink::default()),
+            unexpected_join_notice,
         )
         .unwrap();
         let progress = owner.progress();
@@ -1282,6 +1327,7 @@ mod tests {
     #[test]
     fn live_pump_owner_missing_report_is_error() {
         let owner = FrontendLivePumpOwner {
+            join_notice: Arc::new(unexpected_join_notice),
             progress: Arc::new(FrontendLivePumpProgress::default()),
             thread_result: ThreadResultOwner::start(
                 "live-pump-owner-failure-test",
@@ -1297,6 +1343,7 @@ mod tests {
     #[test]
     fn live_pump_owner_missing_report_is_error_after_join() {
         let owner = FrontendLivePumpOwner {
+            join_notice: Arc::new(unexpected_join_notice),
             progress: Arc::new(FrontendLivePumpProgress::default()),
             thread_result: ThreadResultOwner::start(
                 "live-pump-owner-failure-test",

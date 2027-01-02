@@ -1,6 +1,4 @@
 use crate::{registry::RegistryCommitError, RuntimeCommandDispatchError, RuntimeObjectTableError};
-#[cfg(test)]
-use maleicacid_tuner_hal2_common::HalInvalidArgumentKind;
 use maleicacid_tuner_hal2_common::{HalError, HalInternalKind, HalInvalidStateKind};
 
 pub(crate) fn command_dispatch_error_to_hal(error: RuntimeCommandDispatchError) -> HalError {
@@ -73,12 +71,6 @@ pub(crate) fn registry_commit_error_to_hal(
     context: &'static str,
 ) -> HalError {
     match error {
-        #[cfg(test)]
-        RegistryCommitError::MissingFrontendId { .. }
-        | RegistryCommitError::MissingLnbId { .. }
-        | RegistryCommitError::LnbFrontendMismatch { .. } => {
-            HalError::invalid_argument(HalInvalidArgumentKind::NumericRange, context)
-        }
         RegistryCommitError::DuplicateFrontendId { .. }
         | RegistryCommitError::DuplicateDemuxId { .. }
         | RegistryCommitError::DuplicateLnbId { .. }
@@ -87,7 +79,9 @@ pub(crate) fn registry_commit_error_to_hal(
         | RegistryCommitError::DuplicateDescramblerId { .. } => {
             HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, context)
         }
-        RegistryCommitError::RuntimeIdExhausted { .. } => {
+        RegistryCommitError::RuntimeIdExhausted { .. }
+        | RegistryCommitError::InvalidFrontendCapability { .. }
+        | RegistryCommitError::InvalidFrontendLnbProfile { .. } => {
             HalError::internal(HalInternalKind::InvariantViolation, context)
         }
     }

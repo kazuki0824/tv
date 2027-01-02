@@ -91,34 +91,87 @@ pub(crate) struct CleanupReaperQueue {
     idle_park_notice: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
     #[cfg(test)]
     admission_grace_notice: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
+    #[cfg(test)]
+    drop_terminal_notice: Option<
+        std::sync::mpsc::Sender<
+            Result<
+                maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult<()>,
+                maleicacid_tuner_hal2_service_runtime::WorkerRuntimeOwnerFailure,
+            >,
+        >,
+    >,
 }
 
 impl Drop for CleanupReaperQueue {
     fn drop(&mut self) {
+        use maleicacid_tuner_hal2_service_runtime::{
+            WorkerRuntimeOwnerFailure, WorkerTerminalResult,
+        };
         let worker = match self.runtime.lock() {
             Ok(mut owner) => owner.admission_worker.take(),
             Err(error) => {
                 log::error!("cleanup受付監督ownerの破棄中にロック汚染: {error:?}");
+                Self::record_terminal_failure(
+                    self.service_runtime.get(),
+                    "admission owner lock poison during Drop",
+                );
                 None
             }
         };
         if let Some(worker) = worker {
             worker.request_stop();
-            // 無期限joinは禁止。完了済みの場合はtyped resultを必ず検査する。
-            if worker.is_finished() {
-                match worker.join() {
-                    maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::Normal(())
-                    | maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::StopRequested => {}
-                    maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::RuntimeFailure(error) => {
+            let runtime = self.service_runtime.get().cloned();
+            #[cfg(test)]
+            let notice = self.drop_terminal_notice.take();
+            // native joinが未完なら既存の一回限りの回収へ結果受理も移管する。
+            // 初回のis_finished照会がfalseでも、唯一の物理結果を捨てない。
+            worker.defer_terminal_result(move |terminal, observer_failure| {
+                let report_observer_failure = |error| {
+                    log::error!("cleanup受付監督workerのjoin観測失敗: {error:?}");
+                    Self::record_terminal_failure(
+                        runtime.as_ref(),
+                        "physical join observer failure during Drop",
+                    );
+                };
+                if let Some(error) = observer_failure {
+                    report_observer_failure(error);
+                }
+                match &terminal {
+                    Ok(WorkerTerminalResult::Normal(()) | WorkerTerminalResult::StopRequested) => {}
+                    Ok(WorkerTerminalResult::RuntimeFailure(error)) => {
                         log::error!("cleanup受付監督workerの終了失敗: {error:?}");
-                        self.record_terminal_failure("runtime failure during Drop");
+                        Self::record_terminal_failure(
+                            runtime.as_ref(),
+                            "runtime failure during Drop",
+                        );
                     }
-                    maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::PanicOrJoinFailure => {
+                    Ok(WorkerTerminalResult::PanicOrJoinFailure)
+                    | Err(
+                        WorkerRuntimeOwnerFailure::ThreadPanic
+                        | WorkerRuntimeOwnerFailure::JoinFailure,
+                    ) => {
                         log::error!("cleanup受付監督workerのjoin/panic異常");
-                        self.record_terminal_failure("panic or join failure during Drop");
+                        Self::record_terminal_failure(
+                            runtime.as_ref(),
+                            "panic or join failure during Drop",
+                        );
+                    }
+                    Err(error) if error.is_pending_observer_failure() => {
+                        report_observer_failure(*error)
+                    }
+                    Err(error) => {
+                        log::error!("cleanup受付監督workerの物理回収結果を取得できない: {error:?}");
+                        Self::record_terminal_failure(
+                            runtime.as_ref(),
+                            "physical join result unavailable during Drop",
+                        );
                     }
                 }
-            }
+                #[cfg(test)]
+                if let Some(notice) = notice {
+                    let _ = notice.send(terminal);
+                }
+            });
         }
     }
 }
@@ -144,6 +197,12 @@ impl core::fmt::Debug for CleanupReaperQueue {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ADMISSION_HANDOFFS_FOR_TEST: std::cell::RefCell<Option<Vec<AidlObjectHandle>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl CleanupReaperQueue {
     pub(crate) fn from_snapshot(snapshot: CapabilitySnapshot) -> Self {
         Self {
@@ -161,6 +220,8 @@ impl CleanupReaperQueue {
             idle_park_notice: std::sync::Mutex::new(None),
             #[cfg(test)]
             admission_grace_notice: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            drop_terminal_notice: None,
         }
     }
 
@@ -189,12 +250,13 @@ impl CleanupReaperQueue {
         }
     }
 
-    fn record_terminal_failure(&self, reason: &'static str) {
-        if let Some(runtime) = self
-            .service_runtime
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-        {
+    fn record_terminal_failure(
+        service_runtime: Option<
+            &Weak<std::sync::Mutex<maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime>>,
+        >,
+        reason: &'static str,
+    ) {
+        if let Some(runtime) = service_runtime.and_then(Weak::upgrade) {
             maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::mark_shared_service_critical(&runtime);
         } else {
             // service owner消滅後は、公開中のHALを停止する根拠が残っていない。
@@ -293,6 +355,14 @@ impl CleanupReaperQueue {
         // 予約が残る間にlaneから引き渡された要求も、同じ義務へ保持する。
         service.request_cleanup_recovery(handle)?;
         let notified = self.wake_monitor();
+        #[cfg(test)]
+        if notified.is_ok() {
+            ADMISSION_HANDOFFS_FOR_TEST.with(|slot| {
+                if let Some(handoffs) = slot.borrow_mut().as_mut() {
+                    handoffs.push(handle);
+                }
+            });
+        }
         if notified.is_err() {
             // 起動後のworker異常終端はwakeのCLOSED bitで検出する。
             maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::mark_shared_service_critical(
@@ -306,13 +376,39 @@ impl CleanupReaperQueue {
         use maleicacid_tuner_hal2_service_runtime::{WorkerRuntime, WorkerTerminalResult};
 
         let mut owner = self.runtime.lock().map_err(HalError::LockPoisoned)?;
-        if owner
+        let finished = match owner
             .admission_worker
             .as_ref()
-            .is_some_and(WorkerRuntime::is_finished)
+            .map(WorkerRuntime::is_finished)
+            .transpose()
         {
+            Ok(finished) => finished.unwrap_or(false),
+            Err(error) => {
+                // 回収照会の失敗から物理終了を推定しない。唯一のworkerはownerに残す。
+                drop(owner);
+                Self::record_terminal_failure(
+                    self.service_runtime.get(),
+                    "admission worker completion check failed",
+                );
+                return Err(
+                    match error.into_terminal_result::<()>("cleanup-admission") {
+                        WorkerTerminalResult::RuntimeFailure(error) => error,
+                        WorkerTerminalResult::PanicOrJoinFailure => HalError::WorkerReaperPanicked,
+                        _ => HalError::WorkerReaperUnavailable,
+                    },
+                );
+            }
+        };
+        if finished {
             if let Some(finished) = owner.admission_worker.take() {
-                match finished.join() {
+                drop(owner);
+                match finished.join(|error| {
+                    log::error!("cleanup受付監督workerのjoin観測失敗: {error:?}");
+                    Self::record_terminal_failure(
+                        self.service_runtime.get(),
+                        "admission worker join observer failure",
+                    );
+                }) {
                     WorkerTerminalResult::Normal(()) | WorkerTerminalResult::StopRequested => {
                         // 生存中のserviceで監督workerが終了した場合、過去の起床先を
                         // 別workerへ付け替えず、現行workerの異常終端として扱う。
@@ -360,7 +456,7 @@ impl CleanupReaperQueue {
             })?
             .clone();
         let weak_queue = Arc::downgrade(self);
-        let observer_context = context.clone();
+        let observer_runtime = self.service_runtime.get().cloned();
         #[cfg(test)]
         let budget = self.policy.terminal_deadline;
         let retry_delay = self.policy.retry_delays[1];
@@ -386,11 +482,14 @@ impl CleanupReaperQueue {
                         .check_health()
                         .map_err(CleanupReaperQueue::classify_enqueue_error)?;
                     let mut handed_off = false;
-                    let tasks: Vec<CleanupJob> = context.cleanup_recovery_requests()?
+                    let tasks: Vec<CleanupJob> = context
+                        .cleanup_recovery_requests()?
                         .into_iter()
                         .map(|request| CleanupJob {
                             handle: AidlObjectHandle::new(
-                                request.object_kind, request.object_id, request.generation,
+                                request.object_kind,
+                                request.object_id,
+                                request.generation,
                             ),
                             registered_at: request.requested_at,
                             execution_started_at: None,
@@ -420,6 +519,20 @@ impl CleanupReaperQueue {
                             AidlObjectCleanupDisposition::QuarantineAwaitingReport => {
                                 continue;
                             }
+                            AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation => {
+                                crate::dvr_callback_delivery::confirm_quarantined_dvr_notifiers(
+                                    &context.runtime(),
+                                    &context.dvr_status_notifier_supervisor(),
+                                    handle,
+                                )?;
+                                if context
+                                    .cleanup_retry_disposition(handle)?
+                                    .recovery_settled()
+                                {
+                                    context.finish_cleanup_recovery_admission(handle)?;
+                                }
+                                continue;
+                            }
                             AidlObjectCleanupDisposition::Quarantined => {
                                 if !context.fail_cleanup_if_unsettled(handle)? {
                                     continue;
@@ -434,7 +547,11 @@ impl CleanupReaperQueue {
                         // 既存closeが物理cleanup中ならその実行権限を奪って再実行しない。
                         let owners = match context.related_cleanup_recovery_owners(handle) {
                             Ok(owners) => owners,
-                            Err(_) if context.cleanup_retry_disposition(handle)?.recovery_settled() => {
+                            Err(_)
+                                if context
+                                    .cleanup_retry_disposition(handle)?
+                                    .recovery_settled() =>
+                            {
                                 context.finish_cleanup_recovery_admission(handle)?;
                                 continue;
                             }
@@ -507,11 +624,10 @@ impl CleanupReaperQueue {
                     WorkerTerminalResult::Normal(()) | WorkerTerminalResult::StopRequested
                 ) {
                     log::error!("cleanup受付監督workerが失敗しました: result={terminal:?}");
-                    if let Some(context) = observer_context.upgrade() {
-                        maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::mark_shared_service_critical(
-                            &context.runtime(),
-                        );
-                    }
+                    Self::record_terminal_failure(
+                        observer_runtime.as_ref(),
+                        "admission worker terminal failure",
+                    );
                 }
             },
         )
@@ -606,7 +722,10 @@ fn run_cleanup_job(
                 attempt = 0;
                 continue;
             }
-            Ok(AidlObjectCleanupDisposition::QuarantineAwaitingReport) => {
+            Ok(
+                AidlObjectCleanupDisposition::QuarantineAwaitingReport
+                | AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation,
+            ) => {
                 context.defer_cleanup_to_monitor(origin.handle, target.handle);
                 return;
             }
@@ -672,6 +791,13 @@ fn run_cleanup_job(
             ) {
                 let owners = match context.related_cleanup_recovery_owners(target.handle) {
                     Ok(owners) => owners,
+                    Err(_)
+                        if context
+                            .cleanup_retry_disposition(target.handle)
+                            .is_ok_and(AidlObjectCleanupDisposition::recovery_settled) =>
+                    {
+                        continue;
+                    }
                     Err(error) => {
                         log::error!("関連cleanup ownerの列挙失敗: {error:?}");
                         mark_cleanup_reaper_critical(&context);
@@ -724,7 +850,11 @@ fn run_cleanup_job(
                 .cleanup_retry_disposition(target.handle)
                 .is_ok_and(|state| {
                     state.recovery_settled()
-                        || state == AidlObjectCleanupDisposition::QuarantineAwaitingReport
+                        || matches!(
+                            state,
+                            AidlObjectCleanupDisposition::QuarantineAwaitingReport
+                                | AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation
+                        )
                 })
             {
                 continue;
@@ -801,6 +931,7 @@ pub(crate) fn start_cleanup_reaper(
 
 #[cfg(test)]
 mod tests {
+    use maleicacid_tuner_hal2_service_runtime::RootOpenRequest;
 
     // 競合の検査対象は実ObjectCloseTxn。物理操作の成功は既存executor境界から注入する。
     fn recovery_requested(context: &AidlServiceContext, handle: AidlObjectHandle) -> bool {
@@ -815,6 +946,7 @@ mod tests {
 
     fn simulated_cleanup_completion(
         attempt: maleicacid_tuner_hal2_service_runtime::ObjectCloseCleanupAttempt,
+        result: Result<(), maleicacid_tuner_hal2_service_runtime::ObjectCloseCleanupFailure>,
     ) -> maleicacid_tuner_hal2_service_runtime::CloseCleanupAttemptCompletion {
         use maleicacid_tuner_hal2_service_runtime::{
             ObjectArtifactCleanupCommand, ObjectArtifactCleanupExecutor, ObjectCloseCleanupFailure,
@@ -822,16 +954,16 @@ mod tests {
             ObjectRuntimeCleanupCommand,
         };
 
-        struct SuccessfulCleanup;
-        impl ObjectCloseRuntimeExecutor for SuccessfulCleanup {
+        struct SimulatedCleanup(Result<(), ObjectCloseCleanupFailure>);
+        impl ObjectCloseRuntimeExecutor for SimulatedCleanup {
             fn execute_runtime_cleanup(
                 &mut self,
                 _: ObjectRuntimeCleanupCommand,
             ) -> Result<(), ObjectCloseCleanupFailure> {
-                Ok(())
+                std::mem::replace(&mut self.0, Ok(()))
             }
         }
-        impl ObjectDomainCleanupExecutor for SuccessfulCleanup {
+        impl ObjectDomainCleanupExecutor for SimulatedCleanup {
             fn execute_frontend_cleanup(
                 &mut self,
                 _: ObjectDomainCleanupCommand,
@@ -851,20 +983,8 @@ mod tests {
                 Ok(())
             }
         }
-        impl ObjectArtifactCleanupExecutor for SuccessfulCleanup {
-            fn execute_owner_callback_cleanup(
-                &mut self,
-                _: ObjectArtifactCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                Ok(())
-            }
-            fn execute_descendant_callback_cleanup(
-                &mut self,
-                _: ObjectArtifactCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                Ok(())
-            }
-            fn execute_lnb_owner_loss_callback_cleanup(
+        impl ObjectArtifactCleanupExecutor for SimulatedCleanup {
+            fn execute_callback_cleanup(
                 &mut self,
                 _: ObjectArtifactCleanupCommand,
             ) -> Result<(), ObjectCloseCleanupFailure> {
@@ -877,18 +997,17 @@ mod tests {
                 Ok(())
             }
         }
-        let (completion, report) = attempt.execute_cleanup_report_with_executor(
-            &mut SuccessfulCleanup,
-            &mut SuccessfulCleanup,
-            &mut SuccessfulCleanup,
+        let (completion, _) = attempt.execute_cleanup_report_with_executor(
+            &mut SimulatedCleanup(result),
+            &mut SimulatedCleanup(Ok(())),
+            &mut SimulatedCleanup(Ok(())),
         );
-        assert!(report.into_result().is_ok());
         completion
     }
 
     #[test]
     fn concurrent_close_cleanup_defers_quarantine_without_service_shutdown() {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+        use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, AidlObjectCleanupDisposition, TunerServiceRuntime,
         };
@@ -897,10 +1016,8 @@ mod tests {
         let mut runtime = TunerServiceRuntime::new();
         let demux = runtime
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .expect("Demuxを公開する");
         let close = close_object_use_case(
             &mut runtime,
@@ -947,9 +1064,7 @@ mod tests {
         AidlObjectHandle,
         AidlObjectHandle,
     ) {
-        use maleicacid_tuner_hal2_domain_request::{
-            AidlApi, AidlMethodCall, DvrOpenKind, OpenDvrRequest,
-        };
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, DvrOpenKind, OpenDvrRequest};
         use maleicacid_tuner_hal2_service_runtime::{ObjectMethodUseCase, TunerServiceRuntime};
         use std::sync::Mutex;
 
@@ -958,10 +1073,8 @@ mod tests {
             .lock()
             .unwrap()
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .expect("親Demuxを開く");
         let child = ObjectMethodUseCase::execute_after_live(
             &runtime,
@@ -1150,12 +1263,23 @@ mod tests {
             .unwrap();
             finish_object_close_use_case(
                 &mut guard,
-                simulated_cleanup_completion(attempt),
-                Err(ObjectCloseCleanupFailure::new(
-                    CleanupStep::ReleaseBackend,
-                    HalError::cleanup_failed("通常close", "回収失敗を注入"),
-                )),
+                simulated_cleanup_completion(
+                    attempt,
+                    Err(ObjectCloseCleanupFailure::new(
+                        CleanupStep::ReleaseBackend,
+                        HalError::cleanup_failed("通常close", "回収失敗を注入"),
+                    )),
+                ),
             )
+            .map_err(|error| {
+                use maleicacid_tuner_hal2_service_runtime::ObjectCleanupFinishError;
+                match error {
+                    ObjectCleanupFinishError::Failed(error) => error,
+                    ObjectCleanupFinishError::WrongOwner { .. } => {
+                        panic!("unexpected owner mismatch")
+                    }
+                }
+            })
         }
 
         let (runtime, parent, child) = open_demux_and_dvr();
@@ -1185,7 +1309,10 @@ mod tests {
         let child_key = CleanupJobKey::from_handle(child);
         queue.enqueue_reserved(job, [(parent_key, job)]).unwrap();
         queue
-            .wait_until_released([&parent_key, &child_key], Duration::from_secs(10))
+            .wait_until_released(
+                [&parent_key, &child_key],
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
             .unwrap();
         assert!(!queue.any_pending([&parent_key, &child_key]).unwrap());
         assert!(!state.snapshot().service_critical);
@@ -1273,7 +1400,6 @@ mod tests {
 
     #[test]
     fn expired_admission_busy_retries_after_the_slot_is_released() {
-        use maleicacid_tuner_hal2_domain_request::AidlApi;
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, TunerServiceRuntime, WorkerRuntime,
         };
@@ -1282,10 +1408,8 @@ mod tests {
         let mut runtime = TunerServiceRuntime::new();
         let entry = runtime
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         let handle =
             AidlObjectHandle::new(AidlObjectKind::Demux, entry.object_id(), entry.generation());
@@ -1363,41 +1487,134 @@ mod tests {
     }
 
     #[test]
-    fn failed_admission_worker_join_during_drop_marks_existing_service_critical() {
-        use maleicacid_tuner_hal2_service_runtime::{TunerServiceRuntime, WorkerRuntime};
-        use std::sync::Mutex;
+    fn admission_worker_drop_observes_terminal_without_prior_poll() {
+        use maleicacid_tuner_hal2_service_runtime::{
+            TunerServiceRuntime, WorkerRuntime, WorkerTerminalResult,
+        };
+        use std::sync::{mpsc, Mutex};
 
+        for outcome in 0..3 {
+            let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+            let failure = runtime.lock().unwrap().failure_state();
+            let mut queue =
+                CleanupReaperQueue::from_snapshot(runtime.lock().unwrap().capability_snapshot());
+            queue.bind_service_runtime(&runtime);
+            let (notice, observed) = mpsc::channel();
+            queue.drop_terminal_notice = Some(notice);
+            let (thread_path, native_thread) = mpsc::channel();
+            let worker = WorkerRuntime::spawn_observed(
+                "test-admission-drop-result".to_string(),
+                0,
+                1,
+                move |_| -> Result<(), HalError> {
+                    let path = std::fs::read_link("/proc/thread-self").unwrap();
+                    thread_path
+                        .send(std::path::Path::new("/proc").join(path))
+                        .unwrap();
+                    match outcome {
+                        0 => Ok(()),
+                        1 => Err(HalError::cleanup_failed(
+                            "admission join",
+                            "injected runtime failure",
+                        )),
+                        _ => panic!("受付監督worker panicを注入"),
+                    }
+                },
+                |_| {},
+            )
+            .unwrap();
+            // OS上でnative threadが終了するまで待つ。is_finishedには触らず、
+            // 初回のjoin照会でobserver起動だけが行われるケースを固定する。
+            let thread_path = native_thread.recv_timeout(Duration::from_secs(2)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while thread_path.exists() {
+                assert!(Instant::now() < deadline, "native thread終了を確認できない");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            queue.runtime.lock().unwrap().admission_worker = Some(worker);
+            drop(queue);
+            let terminal = observed.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                (outcome, terminal),
+                (0, Ok(WorkerTerminalResult::Normal(())))
+                    | (1, Ok(WorkerTerminalResult::RuntimeFailure(_)))
+                    | (2, Ok(WorkerTerminalResult::PanicOrJoinFailure))
+            ));
+            assert_eq!(failure.snapshot().service_critical, outcome != 0);
+        }
+    }
+
+    #[test]
+    fn admission_worker_drop_hands_off_physically_pending_result_without_waiting() {
+        use maleicacid_tuner_hal2_service_runtime::{
+            TunerServiceRuntime, WorkerRuntime, WorkerTerminalResult,
+        };
+        use std::sync::{mpsc, Mutex};
+
+        struct TlsGate {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl Drop for TlsGate {
+            fn drop(&mut self) {
+                let _ = self.entered.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(5));
+            }
+        }
+        std::thread_local! {
+            static GATE: std::cell::RefCell<Option<TlsGate>> = const { std::cell::RefCell::new(None) };
+        }
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         let failure = runtime.lock().unwrap().failure_state();
-        let queue =
+        let mut queue =
             CleanupReaperQueue::from_snapshot(runtime.lock().unwrap().capability_snapshot());
         queue.bind_service_runtime(&runtime);
-        let failed = WorkerRuntime::spawn_observed(
-            "test-admission-join-failure".to_string(),
+        let (notice, observed) = mpsc::channel();
+        queue.drop_terminal_notice = Some(notice);
+        let (entered, tls_pending) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel();
+        let worker = WorkerRuntime::spawn_observed(
+            "test-admission-pending-drop".to_string(),
             0,
             1,
-            |_| -> Result<(), HalError> {
+            move |_| {
+                GATE.with(|gate| {
+                    *gate.borrow_mut() = Some(TlsGate {
+                        entered,
+                        release: wait_release,
+                    })
+                });
                 Err(HalError::cleanup_failed(
                     "admission join",
-                    "injected runtime failure",
+                    "TLS completion pending",
                 ))
             },
             |_| {},
         )
         .unwrap();
-        for _ in 0..1000 {
-            if failed.is_finished() {
-                break;
-            }
-            std::thread::yield_now();
-        }
-        assert!(failed.is_finished());
-        queue.runtime.lock().unwrap().admission_worker = Some(failed);
-        drop(queue);
+        tls_pending.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.runtime.lock().unwrap().admission_worker = Some(worker);
+        let (dropped, drop_returned) = mpsc::channel();
+        let drop_thread = std::thread::spawn(move || {
+            drop(queue);
+            dropped.send(()).unwrap();
+        });
+        let returned_before_join = drop_returned.recv_timeout(Duration::from_millis(500));
+        let result_before_join = observed.try_recv();
+        let critical_before_join = failure.snapshot().service_critical;
+        release.send(()).unwrap();
+        drop_thread.join().unwrap();
         assert!(
-            failure.snapshot().service_critical,
-            "Drop中の異常join結果はSSOTへ伝播する"
+            result_before_join.is_err(),
+            "native join保留中の結果を先に確定しない"
         );
+        assert!(!critical_before_join);
+        returned_before_join.expect("Dropがnative joinを待たずに戻る");
+        assert!(matches!(
+            observed.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Ok(WorkerTerminalResult::RuntimeFailure(_))
+        ));
+        assert!(failure.snapshot().service_critical);
     }
 
     #[test]
@@ -1545,12 +1762,310 @@ mod tests {
             CleanupReaperQueue::from_snapshot(runtime.lock().unwrap().capability_snapshot());
         queue.bind_service_runtime(&runtime);
         drop(runtime);
-        queue.record_terminal_failure("test join failure");
+        CleanupReaperQueue::record_terminal_failure(
+            queue.service_runtime.get(),
+            "test join failure",
+        );
+    }
+
+    fn wait_for_cleanup_test(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "受付監督が進行しません");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn monitor_handoff_deduplicates_equal_handles_and_keeps_distinct_owners() {
+        use maleicacid_tuner_hal2_service_runtime::{
+            close_object_use_case, finish_object_close_use_case, TunerServiceRuntime,
+        };
+        use std::sync::Mutex;
+        let mut service = TunerServiceRuntime::new();
+        let mut handles = Vec::new();
+        let mut attempts = Vec::new();
+        for _ in 0..2 {
+            let object = service
+                .root_open_txn()
+                .open_root_object(RootOpenRequest::Demux)
+                .unwrap()
+                .0;
+            let handle = AidlObjectHandle::new(
+                AidlObjectKind::Demux,
+                object.object_id(),
+                object.generation(),
+            );
+            let attempt = close_object_use_case(
+                &mut service,
+                handle.object_id(),
+                handle.generation(),
+                handle.object_kind(),
+                AidlMethodCall::DemuxClose,
+            )
+            .unwrap()
+            .begin_cleanup_attempt(&mut service)
+            .unwrap();
+            handles.push(handle);
+            attempts.push(attempt);
+        }
+        let runtime = Arc::new(Mutex::new(service));
+        let context = AidlServiceContext::from_shared_runtime_for_test(Arc::clone(&runtime));
+        let (first, second) = (handles[0], handles[1]);
+        ADMISSION_HANDOFFS_FOR_TEST.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+        context.defer_cleanup_to_monitor(first, first);
+        assert_eq!(
+            ADMISSION_HANDOFFS_FOR_TEST.with(|slot| slot.borrow_mut().take().unwrap()),
+            vec![first]
+        );
+        ADMISSION_HANDOFFS_FOR_TEST.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+        context.defer_cleanup_to_monitor(first, second);
+        assert_eq!(
+            ADMISSION_HANDOFFS_FOR_TEST.with(|slot| slot.borrow_mut().take().unwrap()),
+            vec![first, second]
+        );
+        assert!(recovery_requested(&context, first));
+        assert!(recovery_requested(&context, second));
+        for attempt in attempts {
+            finish_object_close_use_case(
+                &mut runtime.lock().unwrap(),
+                simulated_cleanup_completion(attempt, Ok(())),
+            )
+            .unwrap();
+        }
+        // 正常完了が先行しても、古い同世代の引渡しは義務を復元しない。
+        context.defer_cleanup_to_monitor(first, second);
+        assert!(context.cleanup_recovery_requests().unwrap().is_empty());
+        assert!(
+            !runtime
+                .lock()
+                .unwrap()
+                .failure_state()
+                .snapshot()
+                .service_critical
+        );
+    }
+
+    #[test]
+    fn expired_lane_hands_unconfirmed_notifier_to_monitor_once() {
+        use crate::dvr_callback_delivery::tests::start_dvr_stop_fixture_for_test;
+        use maleicacid_tuner_hal2_domain_request::DvrOpenKind;
+        use maleicacid_tuner_hal2_service_runtime::{
+            close_object_use_case, TunerServiceRuntime, WorkerRuntime,
+        };
+        use std::sync::{mpsc, Mutex};
+
+        for kind in [DvrOpenKind::Playback, DvrOpenKind::Record] {
+            for parent in [false, true] {
+                let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                let mut snapshot = runtime.lock().unwrap().capability_snapshot();
+                snapshot.cleanup_reaper_capacity = 1;
+                snapshot.cleanup_terminal_deadline_ms = 20;
+                snapshot.cleanup_retry_schedule_ms = [0, 5, 10, 20];
+                let queue = Arc::new(CleanupReaperQueue::from_snapshot(snapshot));
+                let context = AidlServiceContext::from_shared_runtime_with_cleanup_reaper_for_test(
+                    Arc::clone(&runtime),
+                    Some(Arc::clone(&queue)),
+                );
+                let (target, _dvr, stopped, finish, held_start) =
+                    start_dvr_stop_fixture_for_test(&context, kind, parent, true);
+                let _plan = close_object_use_case(
+                    &mut runtime.lock().unwrap(),
+                    target.object_id(),
+                    target.generation(),
+                    target.object_kind(),
+                    close_method(target.object_kind()).unwrap(),
+                )
+                .unwrap();
+                let weak = Arc::downgrade(&context);
+                let policy = queue.policy;
+                let (handoff_tx, handoff_rx) = mpsc::channel();
+                let runner = Arc::new(move |job: CleanupJob, pending, worker| {
+                    ADMISSION_HANDOFFS_FOR_TEST.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+                    run_cleanup_job(weak.clone(), policy, job, pending, worker);
+                    let handoffs =
+                        ADMISSION_HANDOFFS_FOR_TEST.with(|slot| slot.borrow_mut().take().unwrap());
+                    handoff_tx.send(handoffs).unwrap();
+                });
+                let reaper =
+                    WorkerRuntime::start_reaper_queue(1, "隔離受付の重複防止", runner).unwrap();
+                queue.install(reaper.clone()).unwrap();
+                let job = CleanupJob {
+                    handle: target,
+                    registered_at: Instant::now() - Duration::from_secs(1),
+                    execution_started_at: None,
+                };
+                reaper
+                    .enqueue_reserved(job, [(CleanupJobKey::from_handle(target), job)])
+                    .unwrap();
+                // 実laneによる物理隔離と停止受付未確認の引渡しは同じ対象について一回だけ。
+                assert_eq!(
+                    handoff_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    vec![target]
+                );
+                assert!(recovery_requested(&context, target));
+                assert_eq!(
+                    context.cleanup_retry_disposition(target).unwrap(),
+                    AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation
+                );
+                wait_for_cleanup_test(|| !queue.has_pending(target).unwrap());
+                held_start.unwrap().release();
+                stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+                wait_for_cleanup_test(|| {
+                    context.cleanup_retry_disposition(target).unwrap()
+                        == AidlObjectCleanupDisposition::QuarantineSupervised
+                        && !recovery_requested(&context, target)
+                });
+                finish.send(()).unwrap();
+                wait_for_cleanup_test(|| {
+                    context.cleanup_retry_disposition(target).unwrap()
+                        == AidlObjectCleanupDisposition::Closed
+                });
+                assert!(!recovery_requested(&context, target));
+                assert!(
+                    !runtime
+                        .lock()
+                        .unwrap()
+                        .failure_state()
+                        .snapshot()
+                        .service_critical
+                );
+                assert_eq!(handoff_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+            }
+        }
+    }
+
+    #[test]
+    fn admission_monitor_confirms_unverified_dvr_stop_after_reservation_return() {
+        use crate::dvr_callback_delivery::tests::prepare_unconfirmed_stop_for_test;
+        use maleicacid_tuner_hal2_domain_request::DvrOpenKind;
+        use maleicacid_tuner_hal2_service_runtime::{TunerServiceRuntime, WorkerRuntime};
+        use std::sync::{mpsc, Mutex};
+
+        for kind in [DvrOpenKind::Playback, DvrOpenKind::Record] {
+            for parent in [false, true] {
+                // 予約なし・同世代の予約・別ownerで容量満杯・実開始中を区別する。
+                for (reservation_owner_is_target, start_pending) in [
+                    (None, false),
+                    (Some(true), false),
+                    (Some(false), false),
+                    (None, true),
+                ] {
+                    let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                    let mut snapshot = runtime.lock().unwrap().capability_snapshot();
+                    snapshot.cleanup_reaper_capacity = 1;
+                    snapshot.cleanup_terminal_deadline_ms = 20;
+                    snapshot.cleanup_retry_schedule_ms = [0, 5, 10, 20];
+                    let queue = Arc::new(CleanupReaperQueue::from_snapshot(snapshot));
+                    let context =
+                        AidlServiceContext::from_shared_runtime_with_cleanup_reaper_for_test(
+                            Arc::clone(&runtime),
+                            Some(Arc::clone(&queue)),
+                        );
+                    let (target, stopped, finish, held_start) =
+                        prepare_unconfirmed_stop_for_test(&context, kind, parent, start_pending);
+                    // 受付監督が物理cleanupを再投入した場合は実laneへの到達を記録する。
+                    let (job_started, duplicate_job) = mpsc::channel();
+                    let weak = Arc::downgrade(&context);
+                    let policy = queue.policy;
+                    let runner = Arc::new(move |job: CleanupJob, pending, worker| {
+                        let _ = job_started.send(());
+                        run_cleanup_job(weak.clone(), policy, job, pending, worker);
+                    });
+                    let reaper =
+                        WorkerRuntime::start_reaper_queue(1, "停止受付再確認", runner).unwrap();
+                    let unrelated = AidlObjectHandle::new(
+                        AidlObjectKind::Demux,
+                        AidlObjectId(99990),
+                        AidlObjectGeneration(1),
+                    );
+                    let reserved_handle = reservation_owner_is_target.map(|same_owner| {
+                        if same_owner {
+                            target
+                        } else {
+                            unrelated
+                        }
+                    });
+                    let mut reservation = reserved_handle.map(|handle| {
+                        let job = CleanupJob {
+                            handle,
+                            registered_at: Instant::now(),
+                            execution_started_at: None,
+                        };
+                        reaper
+                            .reserve_pending([(CleanupJobKey::from_handle(handle), job)])
+                            .unwrap()
+                    });
+                    queue.install(reaper.clone()).unwrap();
+                    let (notice, observed_grace) = mpsc::sync_channel(1);
+                    queue.admission_grace_notice.set(notice).unwrap();
+                    // 通常の受付入口で実監督を起動し、以後の停止照会は試験から行わない。
+                    context.enqueue_cleanup_retry(target).unwrap();
+                    if reserved_handle == Some(target) || held_start.is_some() {
+                        // 旧期限経過後の2回の走査で保留中の要求消去・早期停止を検出する。
+                        for _ in 0..2 {
+                            observed_grace.recv_timeout(Duration::from_secs(2)).unwrap();
+                        }
+                        assert_eq!(
+                            queue.has_pending(target).unwrap(),
+                            reserved_handle == Some(target)
+                        );
+                        assert!(recovery_requested(&context, target));
+                        assert_eq!(
+                            context.cleanup_retry_disposition(target).unwrap(),
+                            AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation
+                        );
+                        assert_eq!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty));
+                        if let Some(reservation) = reservation.take() {
+                            reaper.release_reservation(reservation).unwrap();
+                        }
+                        if let Some(held_start) = held_start {
+                            // 実受付監督が開始中にも停止要求を保持したことを実起動結果で確認する。
+                            held_start.release();
+                        }
+                    }
+                    // 予約返却後は追加の受付要求・明示wake・停止照会なしで停止する。
+                    stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+                    wait_for_cleanup_test(|| {
+                        context.cleanup_retry_disposition(target).unwrap()
+                            == AidlObjectCleanupDisposition::QuarantineSupervised
+                            && !recovery_requested(&context, target)
+                    });
+                    assert!(!queue.has_pending(target).unwrap());
+                    assert_eq!(duplicate_job.try_recv(), Err(mpsc::TryRecvError::Empty));
+                    // 実workerの終了票が来るまでClosedにはならない。
+                    finish.send(()).unwrap();
+                    wait_for_cleanup_test(|| {
+                        context.cleanup_retry_disposition(target).unwrap()
+                            == AidlObjectCleanupDisposition::Closed
+                    });
+                    assert!(!recovery_requested(&context, target));
+                    if let Some(reservation) = reservation {
+                        assert!(queue.has_pending(unrelated).unwrap());
+                        reaper.release_reservation(reservation).unwrap();
+                    }
+                    assert_eq!(duplicate_job.try_recv(), Err(mpsc::TryRecvError::Empty));
+                    assert!(
+                        !runtime
+                            .lock()
+                            .unwrap()
+                            .failure_state()
+                            .snapshot()
+                            .service_critical
+                    );
+                    assert!(runtime
+                        .lock()
+                        .unwrap()
+                        .root_open_txn()
+                        .open_root_object(RootOpenRequest::Demux)
+                        .is_ok());
+                }
+            }
+        }
     }
 
     #[test]
     fn pending_quarantine_report_does_not_stop_the_service() {
-        use maleicacid_tuner_hal2_domain_request::AidlApi;
         use maleicacid_tuner_hal2_service_runtime::{
             quarantine_object_drop_leak_use_case, TunerServiceRuntime, WorkerRuntime,
         };
@@ -1560,20 +2075,22 @@ mod tests {
             let mut runtime = TunerServiceRuntime::new();
             let demux = runtime
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .unwrap();
             let handle =
                 AidlObjectHandle::new(AidlObjectKind::Demux, demux.object_id(), demux.generation());
-            let _held_report = quarantine_object_drop_leak_use_case(
+            let maleicacid_tuner_hal2_service_runtime::ObjectDropLeakQuarantineStart::Prepared(
+                _held_report,
+            ) = quarantine_object_drop_leak_use_case(
                 &mut runtime,
                 handle.object_id(),
                 handle.generation(),
             )
             .unwrap()
-            .unwrap();
+            else {
+                panic!("quarantine plan was not prepared");
+            };
             let failure = runtime.failure_state();
             let mut snapshot = runtime.capability_snapshot();
             snapshot.cleanup_reaper_capacity = 1;
@@ -1645,7 +2162,7 @@ mod tests {
 
     /// reaper満杯時の未予約active ownerを、外部APIの再呼出しなしで監督する。
     fn admission_monitor_case(complete_owner: bool) {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+        use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, finish_object_close_use_case, TunerServiceRuntime, WorkerRuntime,
         };
@@ -1657,10 +2174,8 @@ mod tests {
             .lock()
             .unwrap()
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         let handle =
             AidlObjectHandle::new(AidlObjectKind::Demux, demux.object_id(), demux.generation());
@@ -1725,8 +2240,7 @@ mod tests {
         if complete_owner {
             finish_object_close_use_case(
                 &mut runtime.lock().unwrap(),
-                simulated_cleanup_completion(attempt),
-                Ok(()),
+                simulated_cleanup_completion(attempt, Ok(())),
             )
             .unwrap();
         }
@@ -1739,7 +2253,7 @@ mod tests {
                 .unwrap()
                 .admission_worker
                 .as_ref()
-                .is_some_and(|worker| worker.is_finished());
+                .is_some_and(|worker| worker.is_finished().unwrap());
             assert!(!state.snapshot().service_critical);
             if (complete_owner && !pending) || (!complete_owner && pending && !worker_finished) {
                 finished = true;
@@ -1758,10 +2272,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .unwrap();
             let second_handle = AidlObjectHandle::new(
                 AidlObjectKind::Demux,
@@ -1783,8 +2295,7 @@ mod tests {
             assert!(recovery_requested(&context, second_handle));
             finish_object_close_use_case(
                 &mut runtime.lock().unwrap(),
-                simulated_cleanup_completion(second_attempt),
-                Ok(()),
+                simulated_cleanup_completion(second_attempt, Ok(())),
             )
             .unwrap();
             let mut woken = false;
@@ -1820,7 +2331,7 @@ mod tests {
 
     #[test]
     fn full_reaper_admits_concurrent_recovery_without_blocking_callers() {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+        use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, finish_object_close_use_case, TunerServiceRuntime, WorkerRuntime,
         };
@@ -1835,10 +2346,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .unwrap();
             let handle =
                 AidlObjectHandle::new(AidlObjectKind::Demux, demux.object_id(), demux.generation());
@@ -1938,8 +2447,7 @@ mod tests {
         for attempt in attempts {
             finish_object_close_use_case(
                 &mut runtime.lock().unwrap(),
-                simulated_cleanup_completion(attempt),
-                Ok(()),
+                simulated_cleanup_completion(attempt, Ok(())),
             )
             .unwrap();
         }
@@ -1954,22 +2462,24 @@ mod tests {
             .unwrap();
         monitor.request_stop();
         for _ in 0..250 {
-            if monitor.is_finished() {
+            if monitor.is_finished().unwrap() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(monitor.is_finished(), "空き待ち監督はstopで終了する");
+        assert!(
+            monitor.is_finished().unwrap(),
+            "空き待ち監督はstopで終了する"
+        );
         assert!(matches!(
-            monitor.join(),
+            monitor.join(|failure| panic!("監督workerのjoin観測に失敗しました: {failure:?}")),
             maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::Normal(())
                 | maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::StopRequested
         ));
         assert!(recovery_requested(&context, last_handle));
         finish_object_close_use_case(
             &mut runtime.lock().unwrap(),
-            simulated_cleanup_completion(last_attempt),
-            Ok(()),
+            simulated_cleanup_completion(last_attempt, Ok(())),
         )
         .unwrap();
         release.store(true, Ordering::Release);
@@ -1985,7 +2495,6 @@ mod tests {
 
     #[test]
     fn product_reaper_with_stale_reservations_allows_active_close_to_finish() {
-        use maleicacid_tuner_hal2_domain_request::AidlApi;
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, finish_object_close_use_case, TunerServiceRuntime, WorkerRuntime,
         };
@@ -1994,10 +2503,8 @@ mod tests {
         let mut runtime = TunerServiceRuntime::new();
         let object = runtime
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         let handle = AidlObjectHandle::new(
             AidlObjectKind::Demux,
@@ -2052,8 +2559,7 @@ mod tests {
         assert!(!failure.snapshot().service_critical);
         finish_object_close_use_case(
             &mut runtime.lock().unwrap(),
-            simulated_cleanup_completion(attempt),
-            Ok(()),
+            simulated_cleanup_completion(attempt, Ok(())),
         )
         .unwrap();
         assert_eq!(
@@ -2075,24 +2581,22 @@ mod tests {
     }
 
     fn active_owner_retains_obligation_and_releases_lane(finish_owner: bool) {
-        use maleicacid_tuner_hal2_domain_request::AidlApi;
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, finish_object_close_use_case, TunerServiceRuntime,
         };
         use std::sync::{mpsc, Mutex};
 
         let mut runtime = TunerServiceRuntime::new();
-        let open = AidlMethodCall::PublicApi {
-            object: AidlObjectKind::Tuner,
-            api: AidlApi::TunerOpenDemux,
-        };
+
         let first = runtime
             .root_open_txn()
-            .open_demux_root_object(open.clone())
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         let second = runtime
             .root_open_txn()
-            .open_demux_root_object(open)
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         let handle =
             AidlObjectHandle::new(AidlObjectKind::Demux, first.object_id(), first.generation());
@@ -2166,8 +2670,7 @@ mod tests {
         if finish_owner {
             finish_object_close_use_case(
                 &mut runtime.lock().unwrap(),
-                simulated_cleanup_completion(attempt),
-                Ok(()),
+                simulated_cleanup_completion(attempt, Ok(())),
             )
             .unwrap();
             for _ in 0..500 {
@@ -2190,11 +2693,13 @@ mod tests {
             // 既存ownerが失敗を返した後も、監督要求から自律再受付できる。
             assert!(finish_object_close_use_case(
                 &mut runtime.lock().unwrap(),
-                simulated_cleanup_completion(attempt),
-                Err(
-                    maleicacid_tuner_hal2_service_runtime::ObjectCloseCleanupFailure::new(
-                        CleanupStep::ReleaseBackend,
-                        HalError::cleanup_failed("既存ownerの回収", "遅延後の失敗を注入"),
+                simulated_cleanup_completion(
+                    attempt,
+                    Err(
+                        maleicacid_tuner_hal2_service_runtime::ObjectCloseCleanupFailure::new(
+                            CleanupStep::ReleaseBackend,
+                            HalError::cleanup_failed("既存ownerの回収", "遅延後の失敗を注入"),
+                        )
                     )
                 ),
             )
@@ -2251,49 +2756,18 @@ mod tests {
 
     #[test]
     fn cleanup_pending_frontend_reaper_reaches_closed_and_allows_reopen() {
-        use maleicacid_tuner_hal2_common::{FrontendBackendKind, FrontendSystem};
-        use maleicacid_tuner_hal2_domain_request::AidlApi;
+        use crate::tests::runtime_with_frontend_7;
         use maleicacid_tuner_hal2_service_runtime::{
-            close_object_use_case, finish_object_close_use_case, FrontendCapabilitySnapshot,
-            FrontendProbeOutcome, FrontendRuntimeId, FrontendScalarCapability,
-            ObjectCloseCleanupFailure, SatellitePowerTopology, ServiceBootOutcome,
-            TunerServiceRuntime,
+            close_object_use_case, finish_object_close_use_case, ObjectCloseCleanupFailure,
         };
         use std::sync::Mutex;
 
         let frontend_id = 7;
-        let mut runtime = TunerServiceRuntime::new();
-        assert_eq!(
-            runtime.boot_from_probe_results([FrontendProbeOutcome::Available {
-                id: FrontendRuntimeId(frontend_id),
-                backend: FrontendBackendKind::Px4CharDevice,
-                system: FrontendSystem::IsdbT,
-                path: "/dev/null".into(),
-                lnb_profile: None,
-                satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                capability: FrontendCapabilitySnapshot {
-                    scalar: FrontendScalarCapability {
-                        min_frequency_hz: 473_142_857,
-                        max_frequency_hz: 473_142_857,
-                        min_symbol_rate: 0,
-                        max_symbol_rate: 0,
-                        acquire_range_hz: 0,
-                    },
-                    exclusive_group_id: 7,
-                    isdbt_segment: None,
-                },
-            }]),
-            ServiceBootOutcome::Ready
-        );
+        let mut runtime = runtime_with_frontend_7();
         let first = runtime
             .root_open_txn()
-            .open_frontend_root_object_for_id(
-                frontend_id,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenFrontendById,
-                },
-            )
+            .open_root_object(RootOpenRequest::FrontendById(frontend_id))
+            .map(|(entry, _)| entry)
             .expect("最初のfrontend openが成功する");
         let handle = AidlObjectHandle::new(
             AidlObjectKind::Frontend,
@@ -2314,14 +2788,16 @@ mod tests {
             .expect("最初のcleanup試行開始が成功する");
         finish_object_close_use_case(
             &mut runtime,
-            simulated_cleanup_completion(attempt),
-            Err(ObjectCloseCleanupFailure::new(
-                CleanupStep::ReleaseBackend,
-                HalError::cleanup_failed(
-                    "Issue #181の遅延cleanup",
-                    "worker cleanupは引き続きreaperが所有しています",
-                ),
-            )),
+            simulated_cleanup_completion(
+                attempt,
+                Err(ObjectCloseCleanupFailure::new(
+                    CleanupStep::ReleaseBackend,
+                    HalError::cleanup_failed(
+                        "Issue #181の遅延cleanup",
+                        "worker cleanupは引き続きreaperが所有しています",
+                    ),
+                )),
+            ),
         )
         .expect_err("最初のcleanupがpendingのまま残る");
 
@@ -2357,13 +2833,8 @@ mod tests {
         );
         runtime
             .root_open_txn()
-            .open_frontend_root_object_for_id(
-                frontend_id,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenFrontendById,
-                },
-            )
+            .open_root_object(RootOpenRequest::FrontendById(frontend_id))
+            .map(|(entry, _)| entry)
             .expect("cleanup reaperがClosedへ到達した後にfrontendを再openできる");
     }
 

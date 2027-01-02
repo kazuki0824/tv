@@ -111,6 +111,8 @@ LineageOS 22.1標準の`init.zygote*.rc`は`onrestart restart --only-if-running 
 
 Android上のAIDL回帰は既存の `atest maleicacid_tuner_hal2_aidl_service_test` で実施する。Soong／atest、実機の期限測定・再接続、CTS／VTSの結果は区別する。ホストの故障注入やVTS profile検査は、製品期限や実機再接続の成立を示す証拠には使わない。
 
+回収予約台帳・回収終端ロック競合の4回帰試験は通常の `atest maleicacid_tuner_hal2_service_runtime_test` に含める。競合注入の `test-reaper-state-lock` 機能はこのrust_testとcontrolの試験専用rlibにだけ設定する。controlの型を共有する推移依存（device、descrambler、demux、lnb、domain_request）も同じ試験専用rlibへ統一する。本番HALとAIDL回帰は従来の依存閉包を使用し、競合注入を含まない。ホストCIでこの4試験を実行してもSoong／atestの実行結果とは区別する。
+
 ## 4.1 CAS descrambler依存
 
 `libmaleicacid_tuner_hal2_descrambler` は `libmaleicacid_cas_key_client` を静的リンクする。共通product入口からCAS pluginと標準MediaCasServiceも製品へ組み込み、CAS側のvendor sepolicyを共通BoardConfig入口から取り込む。Tuner HALだけを単独で配置した構成ではproduction tokenの鍵解決は成立しない。

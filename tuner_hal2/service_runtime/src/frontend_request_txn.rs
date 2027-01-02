@@ -2,8 +2,9 @@ use crate::registry::{FrontendRegistryEntry, SatellitePowerTopology};
 use crate::TunerServiceRuntime;
 use maleicacid_tuner_hal2_common::{
     is_japan_isdbt_frequency_contract_hz, FrontendBackendKind,
-    FrontendIsdbtPartialReceptionRequirement, FrontendScanMode, FrontendStreamIdKind,
-    FrontendSystem, FrontendTuneRequest, HalError, HalInternalKind, HalInvalidArgumentKind,
+    FrontendIsdbtPartialReceptionRequirement, FrontendRuntimeId, FrontendScanMode,
+    FrontendStreamIdKind, FrontendSystem, FrontendTuneRequest, HalError, HalInternalKind,
+    HalInvalidArgumentKind,
 };
 use maleicacid_tuner_hal2_domain_request::FrontendRequestedSetting;
 
@@ -326,7 +327,7 @@ fn validate_frontend_lnb_candidate(
             "ISDB-S frontend does not have a verified power topology",
         ));
     }
-    let lnb = runtime.query().lnb_for_frontend_id(entry.id.0);
+    let lnb = runtime.query().lnb_for_frontend_id(entry.id);
     match (entry.lnb_profile, lnb) {
         (Some(expected_profile), Some(lnb_entry)) if lnb_entry.profile == expected_profile => {
             Ok(())
@@ -352,54 +353,43 @@ fn validate_backend_tune_preflight(
         FrontendBackendKind::LinuxDvb => {
             let normalized =
                 maleicacid_tuner_hal2_device::dvb::normalized_tune_request_from_common(request)?;
-            let pairs = maleicacid_tuner_hal2_device::dvb::tune_property_pairs(&normalized)?;
-            let _dtv_properties = pairs.to_dtv_properties();
+            maleicacid_tuner_hal2_device::dvb::tune_property_pairs(&normalized)?;
         }
     }
     Ok(())
 }
 
 impl TunerServiceRuntime {
-    pub fn validate_frontend_begin_request_for_id(
+    pub(crate) fn validate_frontend_begin_request_for_entry(
         &self,
-        frontend_id: i32,
+        entry: &FrontendRegistryEntry,
         request: &FrontendTuneRequest,
         requested_settings: &[FrontendRequestedSetting],
         scan_mode: Option<FrontendScanMode>,
-    ) -> Result<FrontendRegistryEntry, HalError> {
-        let entry = self
-            .frontend_entry(frontend_id)
-            .ok_or(HalError::Unsupported(
-                "frontend runtime entry is not available",
-            ))?;
-        validate_frontend_begin_contract(&entry, request, requested_settings, scan_mode)?;
-        validate_frontend_lnb_candidate(self, &entry, request)?;
-        Ok(entry)
+    ) -> Result<(), HalError> {
+        validate_frontend_begin_contract(entry, request, requested_settings, scan_mode)?;
+        validate_frontend_lnb_candidate(self, entry, request)
     }
 
-    pub fn validate_frontend_request_for_id(
+    pub(crate) fn validate_frontend_request_for_id(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         request: &FrontendTuneRequest,
-    ) -> Result<FrontendRegistryEntry, HalError> {
-        let entry = self
-            .frontend_entry(frontend_id)
-            .ok_or(HalError::Unsupported(
-                "frontend runtime entry is not available",
-            ))?;
-        validate_frontend_request_invalid_arguments_against_entry(&entry, request)?;
-        validate_frontend_request_availability_against_entry(&entry, request)?;
-        validate_frontend_lnb_candidate(self, &entry, request)?;
+    ) -> Result<&FrontendRegistryEntry, HalError> {
+        let entry = self.query().frontend_entry_for_public_id(frontend_id)?;
+        validate_frontend_request_invalid_arguments_against_entry(entry, request)?;
+        validate_frontend_request_availability_against_entry(entry, request)?;
+        validate_frontend_lnb_candidate(self, entry, request)?;
         Ok(entry)
     }
 
-    pub fn backend_scan_candidates_for_entry(
+    pub(crate) fn scan_candidates_for_frontend_entry(
         &self,
         entry: &FrontendRegistryEntry,
         request: &FrontendTuneRequest,
         scan_mode: FrontendScanMode,
     ) -> Result<Vec<FrontendTuneRequest>, HalError> {
-        validate_scan_mode_against_product_profile(scan_mode)?;
+        // 呼出し元のcanonical preflightでscan modeを検証済み。
         let candidates = match entry.backend {
             FrontendBackendKind::Px4CharDevice => {
                 maleicacid_tuner_hal2_device::px4::px4_scan_requests(request)?
@@ -412,15 +402,6 @@ impl TunerServiceRuntime {
             validate_backend_tune_preflight(entry, candidate)?;
         }
         Ok(candidates)
-    }
-
-    pub fn scan_candidates_for_frontend_entry(
-        &self,
-        entry: &FrontendRegistryEntry,
-        request: &FrontendTuneRequest,
-        scan_mode: FrontendScanMode,
-    ) -> Result<Vec<FrontendTuneRequest>, HalError> {
-        self.backend_scan_candidates_for_entry(entry, request, scan_mode)
     }
 }
 

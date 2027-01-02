@@ -136,6 +136,7 @@ impl WorkerFailureClassifier {
             }
             HalError::QueueEpochLockPoisoned { .. }
             | HalError::LockPoisoned(_)
+            | HalError::CleanupDiagnosticLockPoisoned { .. }
             | HalError::WorkerLockPoisoned { .. }
             | HalError::WorkerReaperUnavailable
             | HalError::ServiceRuntimeLockPoisoned { .. }

@@ -1,15 +1,10 @@
 use crate::{
-    error_mapping::object_table_error_to_hal, RuntimeObjectEntry, RuntimeObjectLifecycle,
-    TunerServiceRuntime,
+    error_mapping::object_table_error_to_hal, object_close_txn::QuarantineCleanupStatus,
+    RuntimeObjectEntry, RuntimeObjectLifecycle, TunerServiceRuntime,
 };
 use maleicacid_tuner_hal2_common::{HalError, HalInternalKind, HalInvalidStateKind};
 use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
 use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AidlObjectCloseability {
-    BeginClose,
-}
 
 fn invalid_close_lifecycle(lifecycle: RuntimeObjectLifecycle) -> HalError {
     let detail = match lifecycle {
@@ -27,26 +22,17 @@ fn invalid_close_lifecycle(lifecycle: RuntimeObjectLifecycle) -> HalError {
     HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, detail)
 }
 
-pub fn aidl_object_entry_for_kind(
-    runtime: &TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    expected_kind: AidlObjectKind,
-) -> Result<RuntimeObjectEntry, HalError> {
-    runtime
-        .object_table()
-        .entry_for_kind(object_id, generation, expected_kind)
-        .cloned()
-        .map_err(object_table_error_to_hal)
-}
-
 pub fn aidl_object_live(
     runtime: &TunerServiceRuntime,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     expected_kind: AidlObjectKind,
 ) -> Result<(), HalError> {
-    aidl_object_entry_for_kind(runtime, object_id, generation, expected_kind).map(|_| ())
+    runtime
+        .object_table()
+        .entry_for_kind(object_id, generation, expected_kind)
+        .map(|_| ())
+        .map_err(object_table_error_to_hal)
 }
 
 pub fn aidl_object_closeable(
@@ -54,7 +40,7 @@ pub fn aidl_object_closeable(
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     expected_kind: AidlObjectKind,
-) -> Result<AidlObjectCloseability, HalError> {
+) -> Result<(), HalError> {
     let entry = runtime.object_table().entry(object_id).ok_or_else(|| {
         HalError::invalid_state(
             HalInvalidStateKind::InvalidLifecycle,
@@ -76,7 +62,7 @@ pub fn aidl_object_closeable(
     match entry.lifecycle {
         RuntimeObjectLifecycle::Live
         | RuntimeObjectLifecycle::Closing { .. }
-        | RuntimeObjectLifecycle::CleanupPending { .. } => Ok(AidlObjectCloseability::BeginClose),
+        | RuntimeObjectLifecycle::CleanupPending { .. } => Ok(()),
         RuntimeObjectLifecycle::Prepared
         | RuntimeObjectLifecycle::Closed
         | RuntimeObjectLifecycle::Quarantined => Err(invalid_close_lifecycle(entry.lifecycle)),
@@ -90,6 +76,7 @@ pub enum AidlObjectCleanupDisposition {
     Closed,
     Quarantined,
     QuarantineAwaitingReport,
+    QuarantineAwaitingStopConfirmation,
     QuarantineSupervised,
     NoCleanupPending,
     RequiresIsolation,
@@ -128,10 +115,17 @@ pub fn aidl_object_cleanup_disposition(
         RuntimeObjectLifecycle::Quarantined => {
             match runtime
                 .object_table()
-                .quarantine_cleanup_is_supervised(object_id, generation)
+                .quarantine_cleanup_status(object_id, generation)
             {
-                Some(false) => AidlObjectCleanupDisposition::QuarantineAwaitingReport,
-                Some(true) => AidlObjectCleanupDisposition::QuarantineSupervised,
+                Some(QuarantineCleanupStatus::AwaitingReport) => {
+                    AidlObjectCleanupDisposition::QuarantineAwaitingReport
+                }
+                Some(QuarantineCleanupStatus::AwaitingStopConfirmation) => {
+                    AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation
+                }
+                Some(QuarantineCleanupStatus::Supervised) => {
+                    AidlObjectCleanupDisposition::QuarantineSupervised
+                }
                 None => AidlObjectCleanupDisposition::Quarantined,
             }
         }
@@ -254,62 +248,18 @@ pub fn aidl_object_cleanup_is_terminal(
     ))
 }
 
-pub fn lnb_public_id_for_live_object_result(
+// 同じ読取りborrow内で回収指示と対象entryを一度照合する。
+fn domain_cleanup_public_runtime_id(
     runtime: &TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
+    command: &crate::ObjectDomainCleanupCommand,
+    expected_kind: bool,
+    mismatch: &'static str,
 ) -> Result<i32, HalError> {
-    let entry = aidl_object_entry_for_kind(runtime, object_id, generation, AidlObjectKind::Lnb)?;
-    i32::try_from(entry.ledger_id.0).map_err(|_| {
-        HalError::internal(
-            HalInternalKind::InvariantViolation,
-            "LNB runtime id is outside i32 range",
-        )
-    })
-}
-
-fn aidl_object_entry_for_cleanup(
-    runtime: &TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    expected_kind: AidlObjectKind,
-) -> Result<&RuntimeObjectEntry, HalError> {
-    let entry = runtime.object_table().entry(object_id).ok_or_else(|| {
-        HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "AIDL object is missing",
-        )
-    })?;
-    if entry.generation != generation {
-        return Err(HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "AIDL object generation mismatch",
-        ));
-    }
-    if entry.object_kind != expected_kind {
-        return Err(HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "AIDL object kind mismatch",
-        ));
-    }
-    Ok(entry)
-}
-
-pub fn aidl_object_entry_for_close_cleanup(
-    runtime: &TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    expected_kind: AidlObjectKind,
-) -> Result<RuntimeObjectEntry, HalError> {
-    let entry = aidl_object_entry_for_cleanup(runtime, object_id, generation, expected_kind)?;
-    match entry.lifecycle {
-        RuntimeObjectLifecycle::Live
-        | RuntimeObjectLifecycle::Closing { .. }
-        | RuntimeObjectLifecycle::CleanupPending { .. } => Ok(entry.clone()),
-        RuntimeObjectLifecycle::Prepared
-        | RuntimeObjectLifecycle::Closed
-        | RuntimeObjectLifecycle::Quarantined => Err(invalid_close_lifecycle(entry.lifecycle)),
-    }
+    let entry = command
+        .current_entry(runtime.object_table())
+        .filter(|_| expected_kind)
+        .ok_or_else(|| HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, mismatch))?;
+    cleanup_public_runtime_id(entry)
 }
 
 /// 隔離commandは既存の後片付け所有者だけが発行する。
@@ -317,54 +267,36 @@ pub(crate) fn aidl_frontend_public_runtime_id_for_domain_cleanup(
     runtime: &TunerServiceRuntime,
     command: &crate::ObjectDomainCleanupCommand,
 ) -> Result<i32, HalError> {
-    use crate::ObjectDomainCleanupKind;
-    if command.object_kind() != AidlObjectKind::Frontend {
-        return Err(HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "frontend domain cleanup kind mismatch",
-        ));
-    }
-    let object_id = command.object_id();
-    let generation = command.generation();
-    match command.cleanup_kind() {
-        ObjectDomainCleanupKind::Frontend => aidl_public_runtime_id_for_close_cleanup(
-            runtime,
-            object_id,
-            generation,
-            AidlObjectKind::Frontend,
-        ),
-        ObjectDomainCleanupKind::FrontendQuarantine => {
-            let entry = aidl_object_entry_for_cleanup(
-                runtime,
-                object_id,
-                generation,
-                AidlObjectKind::Frontend,
-            )?;
-            if entry.lifecycle != RuntimeObjectLifecycle::Quarantined
-                || runtime
-                    .object_table()
-                    .quarantine_cleanup_is_supervised(object_id, generation)
-                    != Some(false)
-            {
-                return Err(invalid_close_lifecycle(entry.lifecycle));
-            }
-            cleanup_public_runtime_id(entry)
-        }
-        _ => Err(HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "frontend domain cleanup command mismatch",
-        )),
-    }
+    domain_cleanup_public_runtime_id(
+        runtime,
+        command,
+        command.object_kind() == AidlObjectKind::Frontend,
+        "frontend domain cleanup kind mismatch",
+    )
 }
 
-pub fn aidl_public_runtime_id_for_close_cleanup(
+pub(crate) fn aidl_lnb_public_runtime_id_for_close_command(
     runtime: &TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    expected_kind: AidlObjectKind,
+    command: &crate::ObjectDomainCleanupCommand,
 ) -> Result<i32, HalError> {
-    let entry = aidl_object_entry_for_close_cleanup(runtime, object_id, generation, expected_kind)?;
-    cleanup_public_runtime_id(&entry)
+    domain_cleanup_public_runtime_id(
+        runtime,
+        command,
+        command.cleanup_kind() == crate::ObjectDomainCleanupKind::Lnb,
+        "LNB close domain cleanup command mismatch",
+    )
+}
+
+pub(crate) fn aidl_lnb_public_runtime_id_for_drop_leak(
+    runtime: &TunerServiceRuntime,
+    command: &crate::ObjectDomainCleanupCommand,
+) -> Result<i32, HalError> {
+    domain_cleanup_public_runtime_id(
+        runtime,
+        command,
+        command.cleanup_kind() == crate::ObjectDomainCleanupKind::LnbDropLeakRecord,
+        "LNB drop-leak domain cleanup command mismatch",
+    )
 }
 
 fn cleanup_public_runtime_id(entry: &RuntimeObjectEntry) -> Result<i32, HalError> {
@@ -533,16 +465,13 @@ mod closeable_lifecycle_tests {
     #[test]
     fn aidl_object_closeable_accepts_live_and_cleanup_failed() {
         let mut runtime = runtime_with_filter();
-        assert_eq!(
-            aidl_object_closeable(
-                &runtime,
-                AidlObjectId(501),
-                AidlObjectGeneration(1),
-                AidlObjectKind::Filter,
-            )
-            .expect("live object is closeable"),
-            AidlObjectCloseability::BeginClose
-        );
+        aidl_object_closeable(
+            &runtime,
+            AidlObjectId(501),
+            AidlObjectGeneration(1),
+            AidlObjectKind::Filter,
+        )
+        .expect("live object is closeable");
 
         runtime
             .object_table_mut()
@@ -561,16 +490,13 @@ mod closeable_lifecycle_tests {
             )
             .expect("cleanup failed mark succeeds");
 
-        assert_eq!(
-            aidl_object_closeable(
-                &runtime,
-                AidlObjectId(501),
-                AidlObjectGeneration(1),
-                AidlObjectKind::Filter,
-            )
-            .expect("cleanup failed object is closeable for retry"),
-            AidlObjectCloseability::BeginClose
-        );
+        aidl_object_closeable(
+            &runtime,
+            AidlObjectId(501),
+            AidlObjectGeneration(1),
+            AidlObjectKind::Filter,
+        )
+        .expect("cleanup failed object is closeable for retry");
     }
 
     fn invalid_state_detail(error: HalError) -> String {
@@ -673,16 +599,13 @@ mod closeable_lifecycle_tests {
                 CleanupStep::UnregisterRuntime,
             )
             .expect("close開始が成功する");
-        assert_eq!(
-            aidl_object_closeable(
-                &closing,
-                AidlObjectId(501),
-                AidlObjectGeneration(1),
-                AidlObjectKind::Filter,
-            )
-            .expect("closing object remains closeable when cleanup authority was dropped"),
-            AidlObjectCloseability::BeginClose
-        );
+        aidl_object_closeable(
+            &closing,
+            AidlObjectId(501),
+            AidlObjectGeneration(1),
+            AidlObjectKind::Filter,
+        )
+        .expect("closing object remains closeable when cleanup authority was dropped");
 
         let mut quarantined = runtime_with_filter();
         quarantined

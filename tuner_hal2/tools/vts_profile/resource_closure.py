@@ -102,7 +102,7 @@ def _program(
     if "frontend_count" in profile["target"]:
         frontend_count = validate_frontend_count(profile["target"]["frontend_count"])
         snapshot_expression = f"""{{
-        let ids: Vec<i32> = (0..{frontend_count}).collect();
+        let ids: Vec<_> = (0..{frontend_count}).map(maleicacid_tuner_hal2_common::FrontendRuntimeId).collect();
         let (snapshot, selected) = CapabilitySnapshot::compose_for_frontends(&ids).map_err(debug_error)?;
         if selected.len() != ids.len() {{
             return Err("published frontend count exceeds product capacity".to_string());

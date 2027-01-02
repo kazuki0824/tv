@@ -8,5 +8,8 @@ publish = false
 name = "maleicacid_tuner_hal2_control_core"
 path = "../../control/src/lib.rs"
 
+[features]
+test-reaper-state-lock = []
+
 [dependencies]
 maleicacid_tuner_hal2_common = { package = "maleicacid-tuner-hal2-common-host-ci", path = "../common" }

@@ -1,12 +1,14 @@
 use maleicacid_tuner_hal2_common::WorkerCleanupFailureKind;
 use maleicacid_tuner_hal2_common::{PoisonTrackedMutex, RuntimeLockKind};
 
-const WORKER_REAPER_WAIT_POLL_MS: u64 = 10;
+pub const WORKER_REAPER_WAIT_POLL_MS: u64 = 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkerRuntimeOwnerFailure {
     ThreadPanic,
     JoinFailure,
+    JoinObserverStartFailure { errno: Option<i32> },
+    JoinObserverHandoffFailure,
     ResultLockPoison,
     CompletionLockPoison,
     MissingReport,
@@ -14,12 +16,33 @@ pub enum WorkerRuntimeOwnerFailure {
 }
 
 impl WorkerRuntimeOwnerFailure {
-    pub fn into_terminal_result<T>(self, owner: &'static str) -> WorkerTerminalResult<T> {
-        use maleicacid_tuner_hal2_common::{HalError, HalInternalKind, WorkerLockKind};
-        let error = match self {
-            Self::ThreadPanic | Self::JoinFailure => {
-                return WorkerTerminalResult::PanicOrJoinFailure;
-            }
+    pub fn is_pending_observer_failure(self) -> bool {
+        matches!(
+            self,
+            Self::JoinObserverStartFailure { .. } | Self::JoinObserverHandoffFailure
+        )
+    }
+
+    pub fn into_hal(self, owner: &'static str) -> maleicacid_tuner_hal2_common::HalError {
+        use maleicacid_tuner_hal2_common::{
+            HalError, HalErrorDetail, HalInternalKind, WorkerLockKind,
+        };
+        match self {
+            Self::ThreadPanic => HalError::internal(
+                HalInternalKind::WorkerPanicOrJoinFailure,
+                format!("{owner}: thread panicked"),
+            ),
+            Self::JoinFailure => HalError::internal(
+                HalInternalKind::WorkerPanicOrJoinFailure,
+                format!("{owner}: thread join failed"),
+            ),
+            Self::JoinObserverStartFailure { errno } => HalError::Io {
+                backend: owner,
+                operation: "物理join実行thread生成",
+                path: None,
+                errno,
+                detail: HalErrorDetail::new("join observer could not start"),
+            },
             Self::ResultLockPoison => HalError::WorkerLockPoisoned {
                 owner,
                 lock: WorkerLockKind::Result,
@@ -28,17 +51,32 @@ impl WorkerRuntimeOwnerFailure {
                 owner,
                 lock: WorkerLockKind::Completion,
             },
-            Self::MissingReport | Self::ResultAlreadyCollected => HalError::internal(
+            Self::MissingReport => HalError::internal(
                 HalInternalKind::InvariantViolation,
-                format!("{owner}: {self:?}"),
+                format!("{owner}: finished without report"),
             ),
-        };
-        WorkerTerminalResult::RuntimeFailure(error)
+            Self::ResultAlreadyCollected => HalError::internal(
+                HalInternalKind::InvariantViolation,
+                format!("{owner}: thread result already collected"),
+            ),
+            Self::JoinObserverHandoffFailure => HalError::internal(
+                HalInternalKind::InvariantViolation,
+                format!("{owner}: physical join handoff failed"),
+            ),
+        }
+    }
+
+    pub fn into_terminal_result<T>(self, owner: &'static str) -> WorkerTerminalResult<T> {
+        match self {
+            Self::ThreadPanic | Self::JoinFailure => WorkerTerminalResult::PanicOrJoinFailure,
+            _ => WorkerTerminalResult::RuntimeFailure(self.into_hal(owner)),
+        }
     }
 }
 
 pub enum WorkerRuntimePoll<T, E> {
     Running,
+    PendingFailure(WorkerRuntimeOwnerFailure),
     Completed(Result<T, E>),
     OwnerFailure(WorkerRuntimeOwnerFailure),
 }
@@ -239,13 +277,200 @@ impl<T> WorkerCleanupAuthority<T> {
     }
 }
 
+// 本体結果の通知とnative joinの完了は別の事実。TLS破棄中もJoiningを維持する。
+#[derive(Clone, Copy)]
+struct WorkerJoinCompletion {
+    result: Result<(), WorkerRuntimeOwnerFailure>,
+    finished_at: std::time::Instant,
+}
+
+enum WorkerJoinState {
+    Starting,
+    Ready(std::thread::JoinHandle<()>),
+    Joining,
+    Joined(WorkerJoinCompletion),
+}
+
+type WorkerJoinCallback = Box<
+    dyn FnOnce(Result<(), WorkerRuntimeOwnerFailure>, Option<WorkerRuntimeOwnerFailure>) + Send,
+>;
+
+struct WorkerJoin {
+    state: WorkerJoinState,
+    auto_observer_attempted: bool,
+    pending_failure: Option<WorkerRuntimeOwnerFailure>,
+    deferred: Option<WorkerJoinCallback>,
+}
+
+// 物理joinの成否・時刻はstateだけが所有する。容量1の通知は状態の再照会を促すだけ。
+struct WorkerJoinShared {
+    state: std::sync::Mutex<WorkerJoin>,
+    changed: std::sync::Condvar,
+    notification_sender: std::sync::mpsc::SyncSender<()>,
+    notification_receiver: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+type SharedWorkerJoin = std::sync::Arc<WorkerJoinShared>;
+
+impl WorkerJoinShared {
+    fn new(state: WorkerJoin) -> Self {
+        let (notification_sender, notification_receiver) = std::sync::mpsc::sync_channel(1);
+        Self {
+            state: std::sync::Mutex::new(state),
+            changed: std::sync::Condvar::new(),
+            notification_sender,
+            notification_receiver: std::sync::Mutex::new(notification_receiver),
+        }
+    }
+
+    // 受信権は期限付きの実待機だけが取得する。他の待機者やjoin状態のロックを待たない。
+    fn try_notification_receiver(
+        &self,
+    ) -> Result<
+        Option<std::sync::MutexGuard<'_, std::sync::mpsc::Receiver<()>>>,
+        WorkerRuntimeOwnerFailure,
+    > {
+        match self.notification_receiver.try_lock() {
+            Ok(receiver) => Ok(Some(receiver)),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                Err(WorkerRuntimeOwnerFailure::CompletionLockPoison)
+            }
+        }
+    }
+
+    // 通知が既に保留中なら追加不要。送受信端は同じownerにあるので切断は発生しない。
+    // 受信権の保持中でも送信側は待たず、物理join結果を通知の成否で置換しない。
+    fn notify(&self) {
+        let _ = self.notification_sender.try_send(());
+    }
+}
+
+fn native_join(handle: std::thread::JoinHandle<()>) -> Result<(), WorkerRuntimeOwnerFailure> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.join())) {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(WorkerRuntimeOwnerFailure::JoinFailure),
+    }
+}
+
+fn publish_native_join(join: &SharedWorkerJoin, result: Result<(), WorkerRuntimeOwnerFailure>) {
+    // joinの実終了観測時刻を、状態ロックの取得待ちより先に確定する。
+    let finished_at = std::time::Instant::now();
+    let callback = match join.state.lock() {
+        Ok(mut state) => {
+            state.state = WorkerJoinState::Joined(WorkerJoinCompletion {
+                result,
+                finished_at,
+            });
+            state
+                .deferred
+                .take()
+                .map(|callback| (callback, state.pending_failure.take()))
+        }
+        Err(_) => None,
+    };
+    join.changed.notify_all();
+    join.notify();
+    if let Some((callback, failure)) = callback {
+        callback(result, failure);
+    }
+}
+
+// native handleを失わないよう、起動成功後に一回だけ移管する。
+// testでは実際のspawn入口だけを置換し、同じownership移管を検証できる。
+fn start_join_observer_with(
+    join: &SharedWorkerJoin,
+    state: &mut WorkerJoin,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+) -> Result<(), WorkerRuntimeOwnerFailure> {
+    if !matches!(state.state, WorkerJoinState::Ready(_)) {
+        return Ok(());
+    }
+    let target = std::sync::Arc::clone(join);
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<std::thread::JoinHandle<()>>(1);
+    let observer = spawn(Box::new(move || {
+        let Ok(handle) = receiver.recv() else { return };
+        publish_native_join(&target, native_join(handle));
+    }))
+    .map_err(
+        |error| WorkerRuntimeOwnerFailure::JoinObserverStartFailure {
+            errno: error.raw_os_error(),
+        },
+    );
+    let observer = match observer {
+        Ok(observer) => observer,
+        Err(error) => {
+            state.pending_failure.get_or_insert(error);
+            return Err(error);
+        }
+    };
+    drop(observer);
+    let WorkerJoinState::Ready(handle) =
+        std::mem::replace(&mut state.state, WorkerJoinState::Joining)
+    else {
+        return Err(WorkerRuntimeOwnerFailure::ResultAlreadyCollected);
+    };
+    if let Err(error) = sender.send(handle) {
+        let failure = WorkerRuntimeOwnerFailure::JoinObserverHandoffFailure;
+        state.state = WorkerJoinState::Ready(error.0);
+        state.pending_failure.get_or_insert(failure);
+        return Err(failure);
+    }
+    Ok(())
+}
+
+fn start_join_observer(
+    join: &SharedWorkerJoin,
+    state: &mut WorkerJoin,
+) -> Result<(), WorkerRuntimeOwnerFailure> {
+    start_join_observer_with(join, state, |run| {
+        std::thread::Builder::new()
+            .name("worker-physical-join".into())
+            .spawn(run)
+    })
+}
+
+// 本体終了を契機として自動投入する。先頭票の待機中に後続票が終わっても
+// 期限直前の再照会までnative joinを遅らせない。
+fn start_join_observer_after_body_completion(
+    join: &SharedWorkerJoin,
+    start_observer: impl FnOnce(
+        &SharedWorkerJoin,
+        &mut WorkerJoin,
+    ) -> Result<(), WorkerRuntimeOwnerFailure>,
+) {
+    let Ok(mut state) = join.state.lock() else {
+        return;
+    };
+    while matches!(state.state, WorkerJoinState::Starting) {
+        let Ok(next) = join.changed.wait(state) else {
+            return;
+        };
+        state = next;
+    }
+    state.auto_observer_attempted = true;
+    let prior = state.pending_failure;
+    if let Err(error) = start_observer(join, &mut state) {
+        // Drop移管済みの場合は再試行の呼出元がない。原因を既存通知先へ渡す。
+        let callback = state.deferred.take();
+        if callback.is_some() {
+            state.pending_failure = None;
+        }
+        drop(state);
+        join.notify();
+        if let Some(callback) = callback {
+            callback(Err(error), prior);
+        }
+    }
+}
+
 /// `WorkerRuntime`だけが発行するopaqueな物理result/join権限。
 /// 独自generation、retry policy、reaper registry、domain stateは所有しない。
 pub struct WorkerHandle<T, E> {
     result: std::sync::Arc<std::sync::Mutex<Option<Result<T, E>>>>,
     owner_failure: std::sync::Arc<std::sync::Mutex<Option<WorkerRuntimeOwnerFailure>>>,
     completion: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-    join: Option<std::thread::JoinHandle<()>>,
+    join: SharedWorkerJoin,
     collected: bool,
     context: WorkerContext,
 }
@@ -259,13 +484,30 @@ impl<T, E> WorkerHandle<T, E> {
         T: Send + 'static,
         E: Send + 'static,
     {
-        Self::start_with_context(name, run, WorkerContext::new())
+        Self::start_with_context(name, run, WorkerContext::new(), || {})
     }
 
     fn start_with_context(
         name: String,
         run: impl FnOnce(WorkerContext) -> Result<T, E> + Send + 'static,
         context: WorkerContext,
+        body_completion_signal: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<Self>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        Self::start_with_context_and_observer(name, run, context, body_completion_signal, |join| {
+            start_join_observer_after_body_completion(join, start_join_observer)
+        })
+    }
+
+    fn start_with_context_and_observer(
+        name: String,
+        run: impl FnOnce(WorkerContext) -> Result<T, E> + Send + 'static,
+        context: WorkerContext,
+        body_completion_signal: impl FnOnce() + Send + 'static,
+        start_observer: impl FnOnce(&SharedWorkerJoin) + Send + 'static,
     ) -> std::io::Result<Self>
     where
         T: Send + 'static,
@@ -279,7 +521,14 @@ impl<T, E> WorkerHandle<T, E> {
         let result_for_thread = std::sync::Arc::clone(&result);
         let failure_for_thread = std::sync::Arc::clone(&owner_failure);
         let completion_for_thread = std::sync::Arc::clone(&completion);
-        let join = std::thread::Builder::new().name(name).spawn(move || {
+        let join = std::sync::Arc::new(WorkerJoinShared::new(WorkerJoin {
+            state: WorkerJoinState::Starting,
+            auto_observer_attempted: false,
+            pending_failure: None,
+            deferred: None,
+        }));
+        let join_for_thread = std::sync::Arc::clone(&join);
+        let native = std::thread::Builder::new().name(name).spawn(move || {
             thread_context.wake.bind_current_thread();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run(thread_context.clone())
@@ -313,38 +562,99 @@ impl<T, E> WorkerHandle<T, E> {
                     wake.notify_all();
                 }
             }
+            start_observer(&join_for_thread);
+            body_completion_signal();
         })?;
+        {
+            // native handleの発行と初期登録の間は外部公開されない。
+            let mut state = join
+                .state
+                .lock()
+                .map_err(|_| std::io::Error::other("worker join state poisoned at start"))?;
+            state.state = WorkerJoinState::Ready(native);
+            join.changed.notify_all();
+        }
         Ok(Self {
             result,
             owner_failure,
             completion,
-            join: Some(join),
+            join,
             collected: false,
             context,
         })
     }
 
+    fn poll_joined(
+        &self,
+        deadline: Option<std::time::Instant>,
+        body_completed: bool,
+    ) -> Result<Option<WorkerJoinCompletion>, WorkerRuntimeOwnerFailure> {
+        // pollは期限指定の有無によらず他票の照会を妨げない。
+        let mut state = match self.join.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(WorkerRuntimeOwnerFailure::CompletionLockPoison)
+            }
+        };
+        if !body_completed {
+            return Ok(None);
+        }
+        if let Some(failure) = state.pending_failure.take() {
+            return Err(failure);
+        }
+        if deadline.map_or(true, |deadline| std::time::Instant::now() < deadline) {
+            if let Err(error) = start_join_observer(&self.join, &mut state) {
+                state.pending_failure = None;
+                return Err(error);
+            }
+        }
+        match state.state {
+            WorkerJoinState::Joined(completion) => Ok(Some(completion)),
+            _ => Ok(None),
+        }
+    }
+
     pub fn collect_if_finished(&mut self) -> WorkerRuntimePoll<T, E> {
+        self.collect_if_finished_by(None)
+    }
+
+    pub fn collect_if_finished_by(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> WorkerRuntimePoll<T, E> {
         if self.collected {
             return WorkerRuntimePoll::OwnerFailure(
                 WorkerRuntimeOwnerFailure::ResultAlreadyCollected,
             );
         }
-        let completed = match self.completion.0.lock() {
-            Ok(completed) => *completed,
-            Err(_) => {
-                return WorkerRuntimePoll::OwnerFailure(
-                    WorkerRuntimeOwnerFailure::CompletionLockPoison,
-                );
-            }
+        let completed = match self.try_body_finished() {
+            Ok(completed) => completed,
+            Err(error) => return WorkerRuntimePoll::OwnerFailure(error),
         };
         if !completed {
             return WorkerRuntimePoll::Running;
         }
-        if let Some(handle) = self.join.take() {
-            if handle.join().is_err() {
+        match self.poll_joined(deadline, true) {
+            Ok(None) => return WorkerRuntimePoll::Running,
+            Err(
+                error @ (WorkerRuntimeOwnerFailure::JoinObserverStartFailure { .. }
+                | WorkerRuntimeOwnerFailure::JoinObserverHandoffFailure),
+            ) => {
+                return WorkerRuntimePoll::PendingFailure(error);
+            }
+            Ok(Some(completion))
+                if deadline.is_some_and(|deadline| completion.finished_at > deadline) =>
+            {
+                return WorkerRuntimePoll::Running
+            }
+            Ok(Some(WorkerJoinCompletion { result: Ok(()), .. })) => {}
+            Ok(Some(WorkerJoinCompletion {
+                result: Err(error), ..
+            }))
+            | Err(error) => {
                 self.collected = true;
-                return WorkerRuntimePoll::OwnerFailure(WorkerRuntimeOwnerFailure::JoinFailure);
+                return WorkerRuntimePoll::OwnerFailure(error);
             }
         }
         self.collected = true;
@@ -354,24 +664,169 @@ impl<T, E> WorkerHandle<T, E> {
         }
     }
 
-    pub fn join_after_stop(mut self) -> Result<Result<T, E>, WorkerRuntimeOwnerFailure> {
+    pub fn join_after_stop(
+        mut self,
+        notice: impl FnOnce(WorkerRuntimeOwnerFailure),
+    ) -> Result<Result<T, E>, WorkerRuntimeOwnerFailure> {
         if self.collected {
             return Err(WorkerRuntimeOwnerFailure::ResultAlreadyCollected);
         }
         self.collected = true;
-        if let Some(handle) = self.join.take() {
-            if handle.join().is_err() {
-                return Err(WorkerRuntimeOwnerFailure::JoinFailure);
+        let mut state = self
+            .join
+            .state
+            .lock()
+            .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
+        let mut notice = Some(notice);
+        loop {
+            if let Some(failure) = state.pending_failure.take() {
+                drop(state);
+                if let Some(notify) = notice.take() {
+                    notify(failure);
+                }
+                state = self
+                    .join
+                    .state
+                    .lock()
+                    .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
+                continue;
+            }
+            match &state.state {
+                WorkerJoinState::Joined(completion) => {
+                    let result = completion.result;
+                    drop(state);
+                    result?;
+                    return self.take_result();
+                }
+                WorkerJoinState::Ready(_) => {
+                    let WorkerJoinState::Ready(handle) =
+                        std::mem::replace(&mut state.state, WorkerJoinState::Joining)
+                    else {
+                        return Err(WorkerRuntimeOwnerFailure::ResultAlreadyCollected);
+                    };
+                    drop(state);
+                    native_join(handle)?;
+                    return self.take_result();
+                }
+                WorkerJoinState::Joining | WorkerJoinState::Starting => {
+                    state = self
+                        .join
+                        .changed
+                        .wait(state)
+                        .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
+                }
             }
         }
-        self.take_result()
     }
 
-    pub fn is_thread_finished(&self) -> bool {
-        self.join
-            .as_ref()
-            .map(|handle| handle.is_finished())
-            .unwrap_or(true)
+    fn defer_result(
+        self,
+        observer: impl FnOnce(
+                Result<Result<T, E>, WorkerRuntimeOwnerFailure>,
+                Option<WorkerRuntimeOwnerFailure>,
+            ) + Send
+            + 'static,
+    ) where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        self.defer_result_with(observer, || {}, start_join_observer);
+    }
+
+    fn defer_result_with(
+        mut self,
+        observer: impl FnOnce(
+                Result<Result<T, E>, WorkerRuntimeOwnerFailure>,
+                Option<WorkerRuntimeOwnerFailure>,
+            ) + Send
+            + 'static,
+        before_join_lock: impl FnOnce(),
+        start_observer: impl FnOnce(
+            &SharedWorkerJoin,
+            &mut WorkerJoin,
+        ) -> Result<(), WorkerRuntimeOwnerFailure>,
+    ) where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        // callbackはnative join stateを所有するWorkerHandleを捕捉せず、結果boxだけを保持する。
+        // Dropで未完workerへ停止を要求する契約も維持する。
+        let result = std::sync::Arc::clone(&self.result);
+        let owner_failure = std::sync::Arc::clone(&self.owner_failure);
+        let callback = move |joined: Result<(), WorkerRuntimeOwnerFailure>, pending| {
+            let terminal = joined.and_then(|_| take_worker_result(&result, &owner_failure));
+            observer(terminal, pending);
+        };
+        if self.collected {
+            callback(Err(WorkerRuntimeOwnerFailure::ResultAlreadyCollected), None);
+            return;
+        }
+        self.request_stop();
+        self.collected = true;
+        before_join_lock();
+        let mut state = match self.join.state.lock() {
+            Ok(state) => state,
+            Err(poison) => {
+                // PoisonErrorもguardを所有するため、通知前に明示的に解放する。
+                drop(poison);
+                callback(Err(WorkerRuntimeOwnerFailure::CompletionLockPoison), None);
+                return;
+            }
+        };
+        if let WorkerJoinState::Joined(completion) = state.state {
+            let pending = state.pending_failure.take();
+            drop(state);
+            callback(completion.result, pending);
+            return;
+        }
+        // join lock内で本体完了を観測する。本体はcompletion lockを解放してから
+        // join lockへ入り、照会側もcompletion lock保持中にjoin lockを取得しない。
+        // falseならcallback登録より後に本体の自動起動が必ずjoin lockへ入る。
+        if self.is_body_finished() {
+            let prior = state.pending_failure;
+            if let Err(error) = start_observer(&self.join, &mut state) {
+                if state.auto_observer_attempted {
+                    state.pending_failure = None;
+                    drop(state);
+                    callback(Err(error), prior);
+                    return;
+                }
+                // 本体側の自動起動がまだ予定されている間は、最初の失敗と
+                // 一回限りの通知先を保持する。自動起動側が次の結果を確定する。
+            }
+        }
+        state.deferred = Some(Box::new(callback));
+    }
+
+    pub fn is_body_finished(&self) -> bool {
+        // 汚染も正常な実行中と扱わず、回収経路の型付き失敗へ進める。
+        self.completion.0.lock().map(|value| *value).unwrap_or(true)
+    }
+
+    fn try_body_finished(&self) -> Result<bool, WorkerRuntimeOwnerFailure> {
+        match self.completion.0.try_lock() {
+            Ok(completed) => Ok(*completed),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(false),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                Err(WorkerRuntimeOwnerFailure::CompletionLockPoison)
+            }
+        }
+    }
+
+    pub fn is_thread_finished_by(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<bool, WorkerRuntimeOwnerFailure> {
+        // 汚染は従来どおり物理回収経路で実終端の型付き失敗として受理する。
+        let completed = self.try_body_finished().unwrap_or(true);
+        if !completed {
+            return Ok(false);
+        }
+        self.poll_joined(deadline, true).map(|result| {
+            result.is_some_and(|completion| {
+                deadline.map_or(true, |deadline| completion.finished_at <= deadline)
+            })
+        })
     }
 
     pub fn request_stop(&self) {
@@ -392,52 +847,99 @@ impl<T, E> WorkerHandle<T, E> {
         &self,
         deadline: Option<std::time::Instant>,
     ) -> Result<bool, WorkerRuntimeOwnerFailure> {
-        let (completed, wake) = &*self.completion;
-        let mut completed = completed
+        if let Some(deadline) = deadline {
+            // Condvarのwait_timeoutは状態ロックの再取得まで有界とは限らない。
+            // 通知受信権を状態照会前に取得し、未取得でも実結果照会を継続する。
+            let mut notification = None;
+            loop {
+                if notification.is_none() {
+                    notification = self.join.try_notification_receiver()?;
+                }
+                let completed = self.try_body_finished()?;
+                if self
+                    .poll_joined(Some(deadline), completed)?
+                    .is_some_and(|completion| completion.finished_at <= deadline)
+                {
+                    return Ok(true);
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Ok(false);
+                }
+                let poll = std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS);
+                if let Some(receiver) = &notification {
+                    // 通知は先行しても保持され、送信側は受信権の解放を待たない。
+                    match receiver.recv_timeout(remaining.min(poll)) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        // 同じownerの両端を使うため通常は到達しない。
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(WorkerRuntimeOwnerFailure::MissingReport);
+                        }
+                    }
+                } else if remaining <= poll {
+                    // 未取得のまま最終区間を寝切ると期限内joinを見逃す。
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(poll);
+                }
+            }
+        }
+        {
+            let (completed, wake) = &*self.completion;
+            let mut completed = completed
+                .lock()
+                .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
+            while !*completed {
+                completed = wake
+                    .wait(completed)
+                    .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
+            }
+        }
+        let mut state = self
+            .join
+            .state
             .lock()
             .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
+        if let Some(error) = state.pending_failure.take() {
+            return Err(error);
+        }
+        if let Err(error) = start_join_observer(&self.join, &mut state) {
+            state.pending_failure = None;
+            return Err(error);
+        }
         loop {
-            if *completed {
+            if matches!(state.state, WorkerJoinState::Joined(_)) {
                 return Ok(true);
             }
-            match deadline {
-                Some(deadline) => {
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        return Ok(false);
-                    }
-                    let (next, timeout) = wake
-                        .wait_timeout(completed, deadline.saturating_duration_since(now))
-                        .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
-                    completed = next;
-                    if timeout.timed_out() && !*completed {
-                        return Ok(false);
-                    }
-                }
-                None => {
-                    completed = wake
-                        .wait(completed)
-                        .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
-                }
-            }
+            state = self
+                .join
+                .changed
+                .wait(state)
+                .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
         }
     }
 
     fn take_result(&mut self) -> Result<Result<T, E>, WorkerRuntimeOwnerFailure> {
-        if let Some(failure) = self
-            .owner_failure
-            .lock()
-            .map_err(|_| WorkerRuntimeOwnerFailure::ResultLockPoison)?
-            .take()
-        {
-            return Err(failure);
-        }
-        self.result
-            .lock()
-            .map_err(|_| WorkerRuntimeOwnerFailure::ResultLockPoison)?
-            .take()
-            .ok_or(WorkerRuntimeOwnerFailure::MissingReport)
+        take_worker_result(&self.result, &self.owner_failure)
     }
+}
+
+fn take_worker_result<T, E>(
+    result: &std::sync::Mutex<Option<Result<T, E>>>,
+    owner_failure: &std::sync::Mutex<Option<WorkerRuntimeOwnerFailure>>,
+) -> Result<Result<T, E>, WorkerRuntimeOwnerFailure> {
+    if let Some(failure) = owner_failure
+        .lock()
+        .map_err(|_| WorkerRuntimeOwnerFailure::ResultLockPoison)?
+        .take()
+    {
+        return Err(failure);
+    }
+    result
+        .lock()
+        .map_err(|_| WorkerRuntimeOwnerFailure::ResultLockPoison)?
+        .take()
+        .ok_or(WorkerRuntimeOwnerFailure::MissingReport)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -450,11 +952,7 @@ pub enum WorkerTerminalResult<T> {
 
 impl<T, E> Drop for WorkerHandle<T, E> {
     fn drop(&mut self) {
-        if self
-            .join
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
-        {
+        if !self.completion.0.lock().is_ok_and(|completed| *completed) {
             self.request_stop();
         }
     }
@@ -605,11 +1103,43 @@ impl<T> WorkerRuntime<T> {
     pub const fn generation(&self) -> u64 {
         self.generation
     }
-    pub fn is_finished(&self) -> bool {
+    pub fn is_body_finished(&self) -> bool {
         self.handle
             .as_ref()
-            .map(|handle| handle.is_thread_finished())
+            .map(|handle| handle.is_body_finished())
             .unwrap_or(true)
+    }
+
+    pub fn observe_body_completion(&self) -> WorkerBodyCompletionObservation {
+        match self.handle.as_ref() {
+            None => WorkerBodyCompletionObservation::Finished,
+            Some(handle) => match handle.completion.0.try_lock() {
+                Ok(completed) if *completed => WorkerBodyCompletionObservation::Finished,
+                Ok(_) => WorkerBodyCompletionObservation::Running,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    WorkerBodyCompletionObservation::Contended(WorkerBodyCompletionWait {
+                        completion: std::sync::Arc::clone(&handle.completion),
+                    })
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    WorkerBodyCompletionObservation::Poisoned
+                }
+            },
+        }
+    }
+
+    pub fn is_finished(&self) -> Result<bool, WorkerRuntimeOwnerFailure> {
+        self.is_finished_by(None)
+    }
+
+    pub fn is_finished_by(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<bool, WorkerRuntimeOwnerFailure> {
+        self.handle
+            .as_ref()
+            .map(|handle| handle.is_thread_finished_by(deadline))
+            .unwrap_or(Ok(true))
     }
     pub fn request_stop(&self) {
         if let Some(handle) = self.handle.as_ref() {
@@ -617,8 +1147,8 @@ impl<T> WorkerRuntime<T> {
         }
     }
 
-    pub fn join(self) -> WorkerTerminalResult<T> {
-        match self.join_with_result() {
+    pub fn join(self, notice: impl FnOnce(WorkerRuntimeOwnerFailure)) -> WorkerTerminalResult<T> {
+        match self.join_with_result(notice) {
             Ok(terminal) => terminal,
             Err(failure) => failure.into_terminal_result("WorkerRuntime"),
         }
@@ -626,15 +1156,37 @@ impl<T> WorkerRuntime<T> {
 
     pub fn join_with_result(
         mut self,
+        notice: impl FnOnce(WorkerRuntimeOwnerFailure),
     ) -> Result<WorkerTerminalResult<T>, WorkerRuntimeOwnerFailure> {
         let Some(handle) = self.handle.take() else {
             return Err(WorkerRuntimeOwnerFailure::ResultAlreadyCollected);
         };
-        match handle.join_after_stop() {
+        match handle.join_after_stop(notice) {
             Ok(Ok(result)) => Ok(result),
             Err(failure) => Err(failure),
             Ok(Err(())) => Err(WorkerRuntimeOwnerFailure::MissingReport),
         }
+    }
+
+    pub fn defer_terminal_result(
+        mut self,
+        observer: impl FnOnce(
+                Result<WorkerTerminalResult<T>, WorkerRuntimeOwnerFailure>,
+                Option<WorkerRuntimeOwnerFailure>,
+            ) + Send
+            + 'static,
+    ) where
+        T: Send + 'static,
+    {
+        let Some(handle) = self.handle.take() else {
+            observer(Err(WorkerRuntimeOwnerFailure::ResultAlreadyCollected), None);
+            return;
+        };
+        handle.defer_result(move |result, pending| {
+            let terminal = result
+                .and_then(|result| result.map_err(|()| WorkerRuntimeOwnerFailure::MissingReport));
+            observer(terminal, pending);
+        });
     }
 }
 
@@ -646,8 +1198,16 @@ struct WorkerRuntimeReaperGroup<K> {
 struct WorkerRuntimeReaperPendingState<K, V> {
     entries: std::collections::BTreeMap<K, V>,
     groups: std::collections::BTreeMap<u64, WorkerRuntimeReaperGroup<K>>,
+    release_observers: Vec<WorkerReaperReleaseObserver<K>>,
     next_group_id: u64,
     capacity: usize,
+}
+
+// 解放の観測は呼出し中だけ登録する。予約・実行権限を保持せず、履歴は作らない。
+struct WorkerReaperReleaseObserver<K> {
+    keys: Vec<K>,
+    active: std::sync::Weak<()>,
+    released_at: Option<std::time::Instant>,
 }
 
 pub struct WorkerRuntimeReaperPending<K, V> {
@@ -664,22 +1224,33 @@ struct WorkerReaperFailureState {
 }
 
 impl WorkerReaperFailureState {
-    fn check_receiver(&self) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
+    fn check_receiver(
+        &self,
+        try_only: bool,
+    ) -> Result<bool, maleicacid_tuner_hal2_common::HalError> {
+        use maleicacid_tuner_hal2_common::{HalError, WorkerLockKind};
         if self
             .receiver_unavailable
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return Err(maleicacid_tuner_hal2_common::HalError::WorkerReaperUnavailable);
+            return Err(HalError::WorkerReaperUnavailable);
         }
-        let failure = self.terminal_failure.lock().map_err(|_| {
-            maleicacid_tuner_hal2_common::HalError::WorkerLockPoisoned {
-                owner: "ワーカー回収終端",
-                lock: maleicacid_tuner_hal2_common::WorkerLockKind::Result,
+        let poison = || HalError::WorkerLockPoisoned {
+            owner: "ワーカー回収終端",
+            lock: WorkerLockKind::Result,
+        };
+        let failure = if try_only {
+            match self.terminal_failure.try_lock() {
+                Ok(failure) => failure,
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err(poison()),
             }
-        })?;
+        } else {
+            self.terminal_failure.lock().map_err(|_| poison())?
+        };
         match failure.as_ref() {
             Some(error) => Err(error.clone()),
-            None => Ok(()),
+            None => Ok(true),
         }
     }
 
@@ -742,6 +1313,7 @@ impl<K, V> WorkerRuntimeReaperPending<K, V> {
                 WorkerRuntimeReaperPendingState {
                     entries: std::collections::BTreeMap::new(),
                     groups: std::collections::BTreeMap::new(),
+                    release_observers: Vec::new(),
                     next_group_id: 1,
                     capacity,
                 },
@@ -764,9 +1336,23 @@ impl<K, V> WorkerRuntimeReaperPending<K, V> {
         std::sync::MutexGuard<'_, WorkerRuntimeReaperPendingState<K, V>>,
         maleicacid_tuner_hal2_common::HalError,
     > {
-        self.failure.check_receiver()?;
+        self.failure.check_receiver(false)?;
         self.state
             .lock()
+            .map_err(maleicacid_tuner_hal2_common::HalError::LockPoisoned)
+    }
+
+    fn try_lock_state(
+        &self,
+    ) -> Result<
+        Option<std::sync::MutexGuard<'_, WorkerRuntimeReaperPendingState<K, V>>>,
+        maleicacid_tuner_hal2_common::HalError,
+    > {
+        if !self.failure.check_receiver(true)? {
+            return Ok(None);
+        }
+        self.state
+            .try_lock()
             .map_err(maleicacid_tuner_hal2_common::HalError::LockPoisoned)
     }
 }
@@ -893,9 +1479,20 @@ where
                 "ワーカー回収予約グループは保留中ではありません",
             )
         })?;
-        for key in group.keys {
-            state.entries.remove(&key);
+        for key in &group.keys {
+            state.entries.remove(key);
         }
+        // 解放を確定した時刻を、現在待っている照会だけに伝える。
+        let released_at = std::time::Instant::now();
+        state.release_observers.retain_mut(|observer| {
+            if observer.active.strong_count() == 0 {
+                return false;
+            }
+            if observer.keys.iter().any(|key| group.keys.contains(key)) {
+                observer.released_at = Some(released_at);
+            }
+            true
+        });
         Ok(())
     }
 
@@ -919,24 +1516,39 @@ where
         Ok(keys.into_iter().any(|key| state.entries.contains_key(key)))
     }
 
+    pub fn try_any_pending<const N: usize>(
+        &self,
+        keys: [&K; N],
+    ) -> Result<Option<bool>, maleicacid_tuner_hal2_common::HalError> {
+        Ok(self
+            .try_lock_state()?
+            .map(|state| keys.into_iter().any(|key| state.entries.contains_key(key))))
+    }
+
+    pub fn begin_release_wait<const N: usize>(
+        &self,
+        keys: [&K; N],
+    ) -> Result<WorkerReaperReleaseWait<K, V, N>, maleicacid_tuner_hal2_common::HalError> {
+        let mut wait = WorkerReaperReleaseWait {
+            pending: Self {
+                group_id: None,
+                ..self.clone()
+            },
+            keys: keys.map(Clone::clone),
+            active: std::sync::Arc::new(()),
+            registered: false,
+            initial: WorkerReaperRelease::Contended,
+        };
+        wait.initial = wait.observe()?;
+        Ok(wait)
+    }
+
     pub fn wait_until_released<const N: usize>(
         &self,
         keys: [&K; N],
-        budget: std::time::Duration,
+        deadline: std::time::Instant,
     ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
-        let started = std::time::Instant::now();
-        while self.any_pending(keys)? {
-            let Some(remaining) = budget.checked_sub(started.elapsed()) else {
-                return Err(maleicacid_tuner_hal2_common::HalError::cleanup_failed(
-                    "ワーカー回収の受付待機",
-                    "既存の回収期限内に保留所有権が解放されませんでした",
-                ));
-            };
-            std::thread::sleep(
-                remaining.min(std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS)),
-            );
-        }
-        Ok(())
+        self.begin_release_wait(keys)?.wait(deadline)
     }
 
     fn owned_group_mut<'a>(
@@ -1000,6 +1612,121 @@ where
     }
 }
 
+#[cfg(feature = "test-reaper-state-lock")]
+std::thread_local! {
+    static REGISTERED_REAPER_WAIT_CONTENDED_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static REAPER_WAIT_CONTENDED_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "test-reaper-state-lock")]
+pub fn on_registered_reaper_wait_contended_for_test(action: impl FnOnce() + 'static) {
+    REGISTERED_REAPER_WAIT_CONTENDED_FOR_TEST.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(action));
+    });
+}
+
+// 実際に競合を観測してからロックを解放する試験用の一回限りの同期入口。
+#[cfg(feature = "test-reaper-state-lock")]
+pub fn on_reaper_wait_contended_for_test(action: impl FnOnce() + 'static) {
+    REAPER_WAIT_CONTENDED_FOR_TEST.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(action));
+    });
+}
+
+/// 最初に保留を確認した呼出しの解放観測票。予約変更権限は持たない。
+#[must_use]
+pub struct WorkerReaperReleaseWait<K, V, const N: usize> {
+    pending: WorkerRuntimeReaperPending<K, V>,
+    keys: [K; N],
+    active: std::sync::Arc<()>,
+    registered: bool,
+    initial: WorkerReaperRelease,
+}
+
+impl<K: Ord + Clone, V: Clone, const N: usize> WorkerReaperReleaseWait<K, V, N> {
+    fn observe(&mut self) -> Result<WorkerReaperRelease, maleicacid_tuner_hal2_common::HalError> {
+        let Some(mut state) = self.pending.try_lock_state()? else {
+            #[cfg(feature = "test-reaper-state-lock")]
+            if self.registered {
+                if let Some(action) =
+                    REGISTERED_REAPER_WAIT_CONTENDED_FOR_TEST.with(|slot| slot.borrow_mut().take())
+                {
+                    action();
+                }
+            }
+            return Ok(WorkerReaperRelease::Contended);
+        };
+        let identity = std::sync::Arc::downgrade(&self.active);
+        let pending = self.keys.iter().any(|key| state.entries.contains_key(key));
+        // 保留の確認と証跡登録は同じ予約台帳ロック内で行う。
+        // 未完の間だけ登録し、初回解放済みには履歴を生成しない。
+        if !self.registered {
+            if !pending {
+                return Ok(WorkerReaperRelease::Released(None));
+            }
+            state
+                .release_observers
+                .retain(|observer| observer.active.strong_count() != 0);
+            state.release_observers.push(WorkerReaperReleaseObserver {
+                keys: self.keys.to_vec(),
+                active: identity,
+                released_at: None,
+            });
+            self.registered = true;
+            return Ok(WorkerReaperRelease::Pending);
+        }
+        let index = state
+            .release_observers
+            .iter()
+            .position(|observer| observer.active.ptr_eq(&identity))
+            .ok_or_else(|| {
+                maleicacid_tuner_hal2_common::HalError::internal(
+                    maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                    "回収解放の照会が登録されていません",
+                )
+            })?;
+        if pending {
+            state.release_observers[index].released_at = None;
+            Ok(WorkerReaperRelease::Pending)
+        } else {
+            Ok(WorkerReaperRelease::Released(
+                state.release_observers.swap_remove(index).released_at,
+            ))
+        }
+    }
+
+    pub fn is_released(&self) -> bool {
+        matches!(self.initial, WorkerReaperRelease::Released(_))
+    }
+
+    pub fn wait(
+        mut self,
+        deadline: std::time::Instant,
+    ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
+        if self.is_released()
+            || WorkerRuntime::wait_for_reaper_release(deadline, || {
+                let release = self.observe()?;
+                // 初回競合のため確定時刻を取得できなかった場合、期限後の空きは成功証跡ではない。
+                if release == WorkerReaperRelease::Released(None)
+                    && std::time::Instant::now() >= deadline
+                {
+                    return Ok(WorkerReaperRelease::Contended);
+                }
+                Ok(release)
+            })?
+        {
+            Ok(())
+        } else {
+            Err(maleicacid_tuner_hal2_common::HalError::cleanup_failed(
+                "ワーカー回収の受付待機",
+                "既存の回収期限内に保留所有権が解放されませんでした",
+            ))
+        }
+    }
+}
+
 type WorkerReaperRunner<K, V, J> =
     dyn Fn(J, WorkerRuntimeReaperPending<K, V>, WorkerContext) + Send + Sync + 'static;
 type WorkerReaperReservationRunner<K, V, J> = dyn Fn(
@@ -1026,7 +1753,62 @@ type WorkerReaperOwnedRunner<K, V, J> = dyn Fn(
     + Sync
     + 'static;
 
+/// 回収の正本が持つ確定時刻。未登録の初回照会など時刻証跡がない場合は観測時刻を使う。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerReaperRelease {
+    // 未完を確認できた場合と、状態ロックを取得できない場合を区別する。
+    Contended,
+    Pending,
+    Released(Option<std::time::Instant>),
+}
+
 impl WorkerRuntime<()> {
+    /// 既存の回収所有者が完了するまで、状態ロックを保持せずに待機する。
+    /// falseは期限超過であり、確認関数の失敗とは区別する。
+    pub fn wait_for_reaper_release(
+        deadline: std::time::Instant,
+        mut observe: impl FnMut() -> Result<WorkerReaperRelease, maleicacid_tuner_hal2_common::HalError>,
+    ) -> Result<bool, maleicacid_tuner_hal2_common::HalError> {
+        let started = std::time::Instant::now();
+        let mut pending_observed = false;
+        loop {
+            match observe()? {
+                WorkerReaperRelease::Released(at) => {
+                    // ゼロ予算の初回照会は既に完了しているかだけを検査する。
+                    if deadline <= started && !pending_observed && at.is_none() {
+                        return Ok(true);
+                    }
+                    // 既に未完を確認した場合、待機開始前の旧回収時刻を使わない。
+                    let released = at
+                        .filter(|at| !pending_observed || *at >= started)
+                        .unwrap_or_else(std::time::Instant::now);
+                    return Ok(released <= deadline);
+                }
+                WorkerReaperRelease::Pending => pending_observed = true,
+                WorkerReaperRelease::Contended => {
+                    #[cfg(feature = "test-reaper-state-lock")]
+                    if let Some(action) =
+                        REAPER_WAIT_CONTENDED_FOR_TEST.with(|slot| slot.borrow_mut().take())
+                    {
+                        action();
+                    }
+                }
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            let poll = std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS);
+            if remaining <= poll {
+                // 最終区間だけは実行権を譲りながら再照会し、時刻証跡のない
+                // ロック取得も期限内に観測する。通常の待機周期を増やさない。
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(poll);
+            }
+        }
+    }
+
     pub fn retain_cleanup<T>(value: T) -> WorkerRuntimeCleanup<T> {
         WorkerRuntimeCleanup {
             state: std::sync::Arc::new(std::sync::Mutex::new(WorkerCleanupState {
@@ -1056,7 +1838,8 @@ impl WorkerRuntime<()> {
             generation,
             WorkerContext::new(),
             worker,
-            move |_| completion_signal(),
+            |_| {},
+            completion_signal,
         )
     }
 
@@ -1081,6 +1864,7 @@ impl WorkerRuntime<()> {
             WorkerContext::new(),
             worker,
             terminal_observer,
+            || {},
         )
     }
 
@@ -1091,6 +1875,7 @@ impl WorkerRuntime<()> {
         context: WorkerContext,
         worker: F,
         terminal_observer: C,
+        body_completion_signal: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<WorkerRuntime<T>>
     where
         T: Send + 'static,
@@ -1117,6 +1902,7 @@ impl WorkerRuntime<()> {
                 Ok::<_, ()>(terminal)
             },
             context,
+            body_completion_signal,
         )?;
         Ok(WorkerRuntime {
             owner_id,
@@ -1203,6 +1989,14 @@ impl WorkerRuntime<()> {
 }
 
 /// `WorkerRuntime`が発行するopaqueなbounded reaper handle。
+///
+/// 保留状態の照会から既存予約の変更権限は取得できない。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_control_core::WorkerRuntimeReaperQueue;
+/// fn change_observed_group(queue: &WorkerRuntimeReaperQueue<u32, u32, ()>) {
+///     queue.observe_group(&7).unwrap().unwrap().compare_and_update(99).unwrap();
+/// }
+/// ```
 pub struct WorkerRuntimeReaperQueue<K, V, J> {
     lanes: std::sync::Arc<Vec<WorkerRuntime<()>>>,
     sender: std::sync::Arc<std::sync::mpsc::Sender<WorkerRuntimeReaperQueuedJob<J>>>,
@@ -1361,7 +2155,7 @@ where
                 0,
                 1,
                 move |context| loop {
-                    pending.failure.check_receiver()?;
+                    pending.failure.check_receiver(false)?;
                     let queued = lock_reaper_receiver(&receiver, &pending.failure)?.recv();
                     let WorkerRuntimeReaperQueuedJob { job, group_id } = match queued {
                         Ok(queued) => queued,
@@ -1566,12 +2360,46 @@ where
         self.pending.any_pending(keys)
     }
 
+    pub fn try_any_pending<const N: usize>(
+        &self,
+        keys: [&K; N],
+    ) -> Result<Option<bool>, maleicacid_tuner_hal2_common::HalError> {
+        self.pending.try_any_pending(keys)
+    }
+
+    #[cfg(feature = "test-reaper-state-lock")]
+    pub fn with_reaper_state_lock_for_test<T>(
+        &self,
+        terminal: bool,
+        action: impl FnOnce() -> T,
+    ) -> Result<T, maleicacid_tuner_hal2_common::HalError> {
+        if terminal {
+            let _guard = self.pending.failure.terminal_failure.lock().map_err(|_| {
+                maleicacid_tuner_hal2_common::HalError::WorkerLockPoisoned {
+                    owner: "ワーカー回収終端",
+                    lock: maleicacid_tuner_hal2_common::WorkerLockKind::Result,
+                }
+            })?;
+            Ok(action())
+        } else {
+            let _guard = self.pending.lock_state()?;
+            Ok(action())
+        }
+    }
+
+    pub fn begin_release_wait<const N: usize>(
+        &self,
+        keys: [&K; N],
+    ) -> Result<WorkerReaperReleaseWait<K, V, N>, maleicacid_tuner_hal2_common::HalError> {
+        self.pending.begin_release_wait(keys)
+    }
+
     pub fn wait_until_released<const N: usize>(
         &self,
         keys: [&K; N],
-        budget: std::time::Duration,
+        deadline: std::time::Instant,
     ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
-        self.pending.wait_until_released(keys, budget)
+        self.pending.wait_until_released(keys, deadline)
     }
 }
 
@@ -1593,6 +2421,7 @@ enum SupervisorWorkerState {
 struct WorkerRuntimeSupervisorMaps<K, A, R> {
     active: std::collections::BTreeMap<K, A>,
     reaping: std::collections::BTreeMap<K, R>,
+    last_reaped_key: Option<K>,
     starting: std::collections::BTreeMap<K, WorkerRuntimeSupervisorStarting>,
 }
 
@@ -1601,6 +2430,7 @@ impl<K, A, R> Default for WorkerRuntimeSupervisorMaps<K, A, R> {
         Self {
             active: std::collections::BTreeMap::new(),
             reaping: std::collections::BTreeMap::new(),
+            last_reaped_key: None,
             starting: std::collections::BTreeMap::new(),
         }
     }
@@ -1618,6 +2448,16 @@ struct WorkerRuntimeSupervisorStarting {
     restart_requested: bool,
 }
 
+impl WorkerRuntimeSupervisorStarting {
+    // 停止・リセットの取消種別と再開始要求を同じ状態で更新し、変更時だけ起床させる。
+    fn cancel(&mut self, cancellation: WorkerRuntimeSupervisorStartCancellation) -> bool {
+        let changed = self.cancellation != Some(cancellation) || self.restart_requested;
+        self.cancellation = Some(cancellation);
+        self.restart_requested = false;
+        changed
+    }
+}
+
 impl<K: Ord, A, R> WorkerRuntimeSupervisorMaps<K, A, R> {
     fn total_len(&self) -> usize {
         self.active
@@ -1627,8 +2467,31 @@ impl<K: Ord, A, R> WorkerRuntimeSupervisorMaps<K, A, R> {
     }
 }
 
+/// 監督の本体完了照会。競合中は既存完了ロックの読取り待機だけを許す。
+pub enum WorkerBodyCompletionObservation {
+    Running,
+    Finished,
+    Poisoned,
+    Contended(WorkerBodyCompletionWait),
+}
+
+/// 監督状態のロック外でのみ使用する既存本体完了ロックの読取り待機。
+pub struct WorkerBodyCompletionWait {
+    completion: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl WorkerBodyCompletionWait {
+    fn wait_for_unlock(self) {
+        // 値も汚染もここでは確定しない。待機後に現行の所有状態と同じロックを再照会する。
+        match self.completion.0.lock() {
+            Ok(guard) => drop(guard),
+            Err(poisoned) => drop(poisoned),
+        }
+    }
+}
+
 pub trait WorkerRuntimeSupervisorActiveEntry {
-    fn supervisor_is_finished(&self) -> bool;
+    fn supervisor_body_completion(&self) -> WorkerBodyCompletionObservation;
     fn supervisor_request_stop(&self);
 }
 
@@ -1638,12 +2501,36 @@ pub trait WorkerRuntimeSupervisorReapingEntry<K, A>: Sized {
     fn from_terminal(key: K, active: A) -> Self;
     fn from_stop(key: K, active: A) -> Self;
     fn from_reset(key: K, active: A) -> Self;
-    fn supervisor_is_finished(&self) -> bool;
-    fn supervisor_set_restart_requested(&mut self, requested: bool);
+    fn supervisor_is_finished(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<bool, WorkerRuntimeOwnerFailure>;
+    /// 再開始要求が実際に変更された場合だけtrueを返す。
+    fn supervisor_set_restart_requested(&mut self, requested: bool) -> bool;
     fn supervisor_deadline_reported(&self) -> bool;
     fn supervisor_mark_deadline_reported(&mut self);
     fn supervisor_transferred_at(&self) -> std::time::Instant;
     fn supervisor_deadline_target(&self) -> Self::DeadlineTarget;
+}
+
+/// 回収中の実entryからだけ取得できる、ドメイン固有の読取り証跡。
+pub trait WorkerRuntimeSupervisorReapingEvidence {
+    type Evidence;
+    fn supervisor_reaping_evidence(&self) -> Self::Evidence;
+}
+
+/// 停止移管済みの実entryを監督が照会した結果。列挙値から生成できない。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_control_core::WorkerRuntimeSupervisorStopReceipt;
+/// let _ = WorkerRuntimeSupervisorStopReceipt(());
+/// ```
+#[must_use]
+pub struct WorkerRuntimeSupervisorStopReceipt<E>(E);
+
+impl<E> WorkerRuntimeSupervisorStopReceipt<E> {
+    pub fn into_evidence(self) -> E {
+        self.0
+    }
 }
 
 pub trait WorkerRuntimeSupervisorStartOperation<A> {
@@ -1668,6 +2555,11 @@ pub enum WorkerRuntimeSupervisorStopDisposition {
 pub enum WorkerRuntimeSupervisorAction<R, T> {
     Completed(R),
     Deadline(T),
+    PendingFailure {
+        target: T,
+        error: WorkerRuntimeOwnerFailure,
+        deadline_reached: bool,
+    },
 }
 
 pub type WorkerRuntimeSupervisorActionPoll<R, T> = (
@@ -1719,33 +2611,67 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
         O: WorkerRuntimeSupervisorStartOperation<A>,
     {
         use maleicacid_tuner_hal2_common::{HalError, HalInternalKind};
-        {
-            let mut state = self.lock_supervisor_state()?;
-            if state
-                .active
-                .get(&key)
-                .is_some_and(WorkerRuntimeSupervisorActiveEntry::supervisor_is_finished)
+        loop {
             {
-                let active = state.active.remove(&key).ok_or_else(|| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "完了済み監督ワーカーが回収移管前に消失しました",
-                    )
-                })?;
-                let mut reaping = R::from_terminal(key, active);
-                reaping.supervisor_set_restart_requested(true);
-                state.reaping.insert(key, reaping);
-                drop(state);
-                self.worker_context.wake.notify();
-                return Ok(WorkerRuntimeSupervisorStartDisposition::ReapingPending);
+                let worker_slot = self.worker.lock().map_err(HalError::LockPoisoned)?;
+                let observation = match &*worker_slot {
+                    SupervisorWorkerState::Running(worker) => worker.observe_body_completion(),
+                    SupervisorWorkerState::Finished(_) => WorkerBodyCompletionObservation::Finished,
+                    SupervisorWorkerState::NotStarted => WorkerBodyCompletionObservation::Running,
+                };
+                match observation {
+                    WorkerBodyCompletionObservation::Running => {}
+                    WorkerBodyCompletionObservation::Contended(wait) => {
+                        drop(worker_slot);
+                        wait.wait_for_unlock();
+                        continue;
+                    }
+                    WorkerBodyCompletionObservation::Poisoned => {
+                        return Err(WorkerRuntimeOwnerFailure::CompletionLockPoison
+                            .into_hal("監督ワーカー"));
+                    }
+                    WorkerBodyCompletionObservation::Finished => {
+                        return Err(HalError::cleanup_failed(
+                            "監督ワーカー",
+                            "監督ワーカーは処理を終了しています",
+                        ));
+                    }
+                }
             }
-            if state.active.contains_key(&key) {
-                return Ok(WorkerRuntimeSupervisorStartDisposition::Active);
+            let mut state = self.lock_supervisor_state()?;
+            if let Some(active) = state.active.get(&key) {
+                match active.supervisor_body_completion() {
+                    WorkerBodyCompletionObservation::Running => {
+                        return Ok(WorkerRuntimeSupervisorStartDisposition::Active);
+                    }
+                    WorkerBodyCompletionObservation::Contended(wait) => {
+                        drop(state);
+                        wait.wait_for_unlock();
+                        continue;
+                    }
+                    WorkerBodyCompletionObservation::Finished
+                    | WorkerBodyCompletionObservation::Poisoned => {
+                        let active = state.active.remove(&key).ok_or_else(|| {
+                            HalError::internal(
+                                HalInternalKind::InvariantViolation,
+                                "完了済み監督ワーカーが回収移管前に消失しました",
+                            )
+                        })?;
+                        let mut reaping = R::from_terminal(key, active);
+                        reaping.supervisor_set_restart_requested(true);
+                        state.reaping.insert(key, reaping);
+                        drop(state);
+                        self.worker_context.wake.notify();
+                        return Ok(WorkerRuntimeSupervisorStartDisposition::ReapingPending);
+                    }
+                }
             }
             if let Some(reaping) = state.reaping.get_mut(&key) {
-                reaping.supervisor_set_restart_requested(true);
+                let changed = reaping.supervisor_set_restart_requested(true);
                 drop(state);
-                self.worker_context.wake.notify();
+                if changed {
+                    self.worker_context.wake.notify();
+                }
                 return Ok(WorkerRuntimeSupervisorStartDisposition::ReapingPending);
             }
             if let Some(starting) = state.starting.get_mut(&key) {
@@ -1768,6 +2694,7 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
                     restart_requested: false,
                 },
             );
+            break;
         }
 
         let active = match operation.start() {
@@ -1842,28 +2769,115 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
         A: WorkerRuntimeSupervisorActiveEntry,
         R: WorkerRuntimeSupervisorReapingEntry<K, A>,
     {
-        let mut state = self.lock_supervisor_state()?;
-        if let Some(starting) = state.starting.get_mut(&key) {
-            starting.cancellation = Some(WorkerRuntimeSupervisorStartCancellation::Stop);
-            starting.restart_requested = false;
-            drop(state);
-            self.worker_context.wake.notify();
-            return Ok(WorkerRuntimeSupervisorStopDisposition::StartPending);
-        }
-        if let Some(reaping) = state.reaping.get_mut(&key) {
-            reaping.supervisor_set_restart_requested(false);
-            drop(state);
-            self.worker_context.wake.notify();
-            return Ok(WorkerRuntimeSupervisorStopDisposition::ReapingPending);
-        }
-        let Some(active) = state.active.remove(&key) else {
-            return Ok(WorkerRuntimeSupervisorStopDisposition::Complete);
+        Ok(self
+            .request_supervised_stop_locked(key, self.lock_supervisor_state()?, |_| ())
+            .0)
+    }
+
+    /// 回収待機の照会から、状態ロックを待たずに既存の停止遷移を行う。
+    pub fn try_request_supervised_stop(
+        &self,
+        key: K,
+    ) -> Result<
+        Option<WorkerRuntimeSupervisorStopDisposition>,
+        maleicacid_tuner_hal2_common::HalError,
+    >
+    where
+        K: Ord + Copy,
+        A: WorkerRuntimeSupervisorActiveEntry,
+        R: WorkerRuntimeSupervisorReapingEntry<K, A>,
+    {
+        self.try_request_supervised_stop_observed(key, |_| ())
+            .map(|result| result.map(|(disposition, ())| disposition))
+    }
+
+    /// 停止移管と同じ監督状態ロック区間で、実回収中entryの証跡を取得する。
+    /// 開始中・ロック競合・既にentryが取り出された場合には移管証跡を発行しない。
+    pub fn try_request_supervised_stop_receipt(
+        &self,
+        key: K,
+    ) -> Result<
+        Option<WorkerRuntimeSupervisorStopReceipt<R::Evidence>>,
+        maleicacid_tuner_hal2_common::HalError,
+    >
+    where
+        K: Ord + Copy,
+        A: WorkerRuntimeSupervisorActiveEntry,
+        R: WorkerRuntimeSupervisorReapingEntry<K, A> + WorkerRuntimeSupervisorReapingEvidence,
+    {
+        self.try_request_supervised_stop_observed(key, |entry| {
+            entry.map(|entry| {
+                WorkerRuntimeSupervisorStopReceipt(entry.supervisor_reaping_evidence())
+            })
+        })
+        .map(|result| result.and_then(|(_, receipt)| receipt))
+    }
+
+    fn try_request_supervised_stop_observed<T>(
+        &self,
+        key: K,
+        observe: impl FnOnce(Option<&R>) -> T,
+    ) -> Result<
+        Option<(WorkerRuntimeSupervisorStopDisposition, T)>,
+        maleicacid_tuner_hal2_common::HalError,
+    >
+    where
+        K: Ord + Copy,
+        A: WorkerRuntimeSupervisorActiveEntry,
+        R: WorkerRuntimeSupervisorReapingEntry<K, A>,
+    {
+        let Some(state) = self
+            .state
+            .try_lock()
+            .map_err(maleicacid_tuner_hal2_common::HalError::LockPoisoned)?
+        else {
+            return Ok(None);
         };
-        active.supervisor_request_stop();
-        state.reaping.insert(key, R::from_stop(key, active));
+        Ok(Some(
+            self.request_supervised_stop_locked(key, state, observe),
+        ))
+    }
+
+    fn request_supervised_stop_locked<T>(
+        &self,
+        key: K,
+        mut state: std::sync::MutexGuard<'_, WorkerRuntimeSupervisorMaps<K, A, R>>,
+        observe: impl FnOnce(Option<&R>) -> T,
+    ) -> (WorkerRuntimeSupervisorStopDisposition, T)
+    where
+        K: Ord + Copy,
+        A: WorkerRuntimeSupervisorActiveEntry,
+        R: WorkerRuntimeSupervisorReapingEntry<K, A>,
+    {
+        let (disposition, changed) = if let Some(starting) = state.starting.get_mut(&key) {
+            (
+                WorkerRuntimeSupervisorStopDisposition::StartPending,
+                starting.cancel(WorkerRuntimeSupervisorStartCancellation::Stop),
+            )
+        } else if let Some(reaping) = state.reaping.get_mut(&key) {
+            (
+                WorkerRuntimeSupervisorStopDisposition::ReapingPending,
+                reaping.supervisor_set_restart_requested(false),
+            )
+        } else if let Some(active) = state.active.remove(&key) {
+            active.supervisor_request_stop();
+            state.reaping.insert(key, R::from_stop(key, active));
+            (WorkerRuntimeSupervisorStopDisposition::ReapingPending, true)
+        } else {
+            (WorkerRuntimeSupervisorStopDisposition::Complete, false)
+        };
+        let evidence = observe(
+            if disposition == WorkerRuntimeSupervisorStopDisposition::ReapingPending {
+                state.reaping.get(&key)
+            } else {
+                None
+            },
+        );
         drop(state);
-        self.worker_context.wake.notify();
-        Ok(WorkerRuntimeSupervisorStopDisposition::ReapingPending)
+        if changed {
+            self.worker_context.wake.notify();
+        }
+        (disposition, evidence)
     }
 
     pub fn request_supervised_reset(&self) -> Result<(), maleicacid_tuner_hal2_common::HalError>
@@ -1873,20 +2887,23 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
         R: WorkerRuntimeSupervisorReapingEntry<K, A>,
     {
         let mut state = self.lock_supervisor_state()?;
+        let mut changed = false;
         for starting in state.starting.values_mut() {
-            starting.cancellation = Some(WorkerRuntimeSupervisorStartCancellation::Reset);
-            starting.restart_requested = false;
+            changed |= starting.cancel(WorkerRuntimeSupervisorStartCancellation::Reset);
         }
         for reaping in state.reaping.values_mut() {
-            reaping.supervisor_set_restart_requested(false);
+            changed |= reaping.supervisor_set_restart_requested(false);
         }
         let active = core::mem::take(&mut state.active);
+        changed |= !active.is_empty();
         for (key, worker) in active {
             worker.supervisor_request_stop();
             state.reaping.insert(key, R::from_reset(key, worker));
         }
         drop(state);
-        self.worker_context.wake.notify();
+        if changed {
+            self.worker_context.wake.notify();
+        }
         Ok(())
     }
 
@@ -1903,41 +2920,101 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
     {
         let mut state = self.lock_supervisor_state()?;
         loop {
-            if let Some(key) = state
-                .active
-                .iter()
-                .find_map(|(key, active)| active.supervisor_is_finished().then_some(*key))
-            {
+            if let Some(key) = state.active.iter().find_map(|(key, active)| {
+                matches!(
+                    active.supervisor_body_completion(),
+                    WorkerBodyCompletionObservation::Finished
+                        | WorkerBodyCompletionObservation::Poisoned
+                )
+                .then_some(*key)
+            }) {
                 let Some(active) = state.active.remove(&key) else {
                     continue;
                 };
                 state.reaping.insert(key, R::from_terminal(key, active));
                 continue;
             }
-            if let Some(key) = state
+            use std::ops::Bound::{Excluded, Unbounded};
+            let deadline_due = |reaping: &R| {
+                !reaping.supervisor_deadline_reported()
+                    && reaping.supervisor_transferred_at().elapsed() >= self.deadline
+            };
+            let poll = |(key, reaping): (&K, &R)| match reaping.supervisor_is_finished(
+                if reaping.supervisor_deadline_reported() {
+                    None
+                } else {
+                    reaping
+                        .supervisor_transferred_at()
+                        .checked_add(self.deadline)
+                },
+            ) {
+                Ok(false) if !deadline_due(reaping) => None,
+                result => Some((*key, result)),
+            };
+            // 期限到来を優先し、それ以外は直前に処理したkeyの次から巡回する。
+            // 観測失敗を消費した票は必ず通知し、同じ票の再試行で他票を飢餓させない。
+            let reaped = state
                 .reaping
                 .iter()
-                .find_map(|(key, reaping)| reaping.supervisor_is_finished().then_some(*key))
-            {
-                let Some(reaping) = state.reaping.remove(&key) else {
+                .filter(|(_, entry)| deadline_due(entry))
+                .find_map(poll)
+                .or_else(|| match state.last_reaped_key {
+                    Some(key) => state
+                        .reaping
+                        .range((Excluded(key), Unbounded))
+                        .chain(state.reaping.range(..=key))
+                        .find_map(poll),
+                    None => state.reaping.iter().find_map(poll),
+                });
+            if let Some((key, result)) = reaped {
+                state.last_reaped_key = Some(key);
+                if result == Ok(true) {
+                    let Some(reaping) = state.reaping.remove(&key) else {
+                        continue;
+                    };
+                    if state.reaping.is_empty() {
+                        state.last_reaped_key = None;
+                    }
+                    return Ok((
+                        Some(WorkerRuntimeSupervisorAction::Completed(reaping)),
+                        None,
+                    ));
+                }
+                let Some(reaping) = state.reaping.get_mut(&key) else {
                     continue;
                 };
-                return Ok((
-                    Some(WorkerRuntimeSupervisorAction::Completed(reaping)),
-                    None,
-                ));
-            }
-            if let Some(target) = state.reaping.values_mut().find_map(|reaping| {
-                if !reaping.supervisor_deadline_reported()
-                    && reaping.supervisor_transferred_at().elapsed() >= self.deadline
-                {
+                let deadline_reached = deadline_due(reaping);
+                if deadline_reached {
                     reaping.supervisor_mark_deadline_reported();
-                    Some(reaping.supervisor_deadline_target())
-                } else {
-                    None
                 }
-            }) {
-                return Ok((Some(WorkerRuntimeSupervisorAction::Deadline(target)), None));
+                let target = reaping.supervisor_deadline_target();
+                match result {
+                    Err(error) => {
+                        let poll = std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS);
+                        let wait = state
+                            .reaping
+                            .values()
+                            .filter(|entry| !entry.supervisor_deadline_reported())
+                            .map(|entry| {
+                                self.deadline
+                                    .saturating_sub(entry.supervisor_transferred_at().elapsed())
+                            })
+                            .fold(poll, std::time::Duration::min);
+                        return Ok((
+                            Some(WorkerRuntimeSupervisorAction::PendingFailure {
+                                target,
+                                error,
+                                deadline_reached,
+                            }),
+                            std::time::Instant::now().checked_add(wait),
+                        ));
+                    }
+                    Ok(false) => {
+                        return Ok((Some(WorkerRuntimeSupervisorAction::Deadline(target)), None))
+                    }
+                    // Ok(true)は直前の分岐で回収票を除去し、必ずreturnまたはcontinueする。
+                    Ok(true) => unreachable!(),
+                }
             }
             let next_wait = state
                 .reaping
@@ -1948,6 +3025,14 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
                         .saturating_sub(reaping.supervisor_transferred_at().elapsed())
                 })
                 .min();
+            // 本体完了通知はnative joinより前に届く。回収義務が残る間だけ
+            // 既存の有界監視周期で物理join完了を再観測する。
+            let next_wait = if state.reaping.is_empty() {
+                next_wait
+            } else {
+                let poll = std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS);
+                Some(next_wait.map_or(poll, |wait| wait.min(poll)))
+            };
             return Ok((
                 None,
                 next_wait.and_then(|wait| std::time::Instant::now().checked_add(wait)),
@@ -1978,6 +3063,7 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
             self.worker_context.clone(),
             run,
             terminal_observer,
+            || {},
         )
         .map_err(|error| HalError::Io {
             backend: name,
@@ -1995,11 +3081,21 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
     ) -> Result<Option<WorkerTerminalResult<()>>, maleicacid_tuner_hal2_common::HalError> {
         use maleicacid_tuner_hal2_common::HalError;
         let mut slot = self.worker.lock().map_err(HalError::LockPoisoned)?;
-        if matches!(&*slot, SupervisorWorkerState::Running(worker) if worker.is_finished()) {
+        let finished = match &*slot {
+            SupervisorWorkerState::Running(worker) => worker
+                .is_finished()
+                .map_err(|error| error.into_hal("supervisor worker"))?,
+            _ => false,
+        };
+        if finished {
             if let SupervisorWorkerState::Running(worker) =
                 std::mem::replace(&mut *slot, SupervisorWorkerState::NotStarted)
             {
-                *slot = SupervisorWorkerState::Finished(worker.join());
+                let mut pending = None;
+                *slot = SupervisorWorkerState::Finished(worker.join(|error| pending = Some(error)));
+                if let Some(error) = pending {
+                    return Err(error.into_hal("supervisor worker"));
+                }
             }
         }
         match &*slot {
@@ -2162,8 +3258,8 @@ impl FmqDeliveryTxn {
 #[cfg(test)]
 mod tests {
     impl super::WorkerRuntimeSupervisorActiveEntry for () {
-        fn supervisor_is_finished(&self) -> bool {
-            true
+        fn supervisor_body_completion(&self) -> super::WorkerBodyCompletionObservation {
+            super::WorkerBodyCompletionObservation::Finished
         }
 
         fn supervisor_request_stop(&self) {}
@@ -2178,11 +3274,16 @@ mod tests {
 
         fn from_reset(_key: u32, _active: ()) -> Self {}
 
-        fn supervisor_is_finished(&self) -> bool {
-            true
+        fn supervisor_is_finished(
+            &self,
+            _deadline: Option<std::time::Instant>,
+        ) -> Result<bool, super::WorkerRuntimeOwnerFailure> {
+            Ok(true)
         }
 
-        fn supervisor_set_restart_requested(&mut self, _requested: bool) {}
+        fn supervisor_set_restart_requested(&mut self, _requested: bool) -> bool {
+            false
+        }
 
         fn supervisor_deadline_reported(&self) -> bool {
             false
@@ -2244,12 +3345,15 @@ mod tests {
             Self::default()
         }
 
-        fn supervisor_is_finished(&self) -> bool {
-            true
+        fn supervisor_is_finished(
+            &self,
+            _deadline: Option<std::time::Instant>,
+        ) -> Result<bool, super::WorkerRuntimeOwnerFailure> {
+            Ok(true)
         }
 
-        fn supervisor_set_restart_requested(&mut self, requested: bool) {
-            self.restart_requested = requested;
+        fn supervisor_set_restart_requested(&mut self, requested: bool) -> bool {
+            std::mem::replace(&mut self.restart_requested, requested) != requested
         }
 
         fn supervisor_deadline_reported(&self) -> bool {
@@ -2263,6 +3367,30 @@ mod tests {
         }
 
         fn supervisor_deadline_target(&self) -> Self::DeadlineTarget {}
+    }
+
+    #[test]
+    fn reaper_observer_is_read_only_and_reservation_owner_updates_group() {
+        use std::sync::Arc;
+        let queue = WorkerRuntime::start_reaper_queue(
+            1,
+            "test-reaper-observer",
+            Arc::new(|_: (), _, _| ()),
+        )
+        .unwrap();
+        let observer = queue.clone();
+        let old = queue.reserve_pending([(7u32, 11u32), (8, 11)]).unwrap();
+        assert_eq!(observer.pending_value(&7).unwrap(), Some(11));
+        queue.release_reservation(old).unwrap();
+
+        let mut current = queue.reserve_pending([(7, 11), (8, 11)]).unwrap();
+        // 以前と同一のキー・値を観測しても、変更は現groupの予約所有者だけが行う。
+        assert_eq!(observer.pending_value(&7).unwrap(), Some(11));
+        current.update_group_value(22).unwrap();
+        assert_eq!(observer.pending_value(&7).unwrap(), Some(22));
+        assert_eq!(observer.pending_value(&8).unwrap(), Some(22));
+        queue.release_reservation(current).unwrap();
+        assert_eq!(observer.pending_value(&7).unwrap(), None);
     }
 
     #[test]
@@ -2305,6 +3433,275 @@ mod tests {
                 }
             ))
         ));
+    }
+
+    #[test]
+    fn repeated_start_pending_stop_does_not_wake_supervisor() {
+        use super::{
+            WorkerRuntimeSupervisorAction,
+            WorkerRuntimeSupervisorStartCancellation as Cancellation,
+            WorkerRuntimeSupervisorStartDisposition as Start,
+            WorkerRuntimeSupervisorStopDisposition as Stop,
+        };
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let supervisor = Arc::new(WorkerRuntime::supervisor::<u32, (), SupervisorTestReaping>(
+            2,
+            Duration::from_secs(2),
+        ));
+        let (scan_tx, scan_rx) = mpsc::channel();
+        let observed = Arc::downgrade(&supervisor);
+        supervisor
+            .start_worker(
+                "監督の重複起床試験",
+                move |ctx| {
+                    while !ctx.stop_requested() {
+                        let Some(supervisor) = observed.upgrade() else {
+                            break;
+                        };
+                        let (action, deadline) = supervisor.take_supervisor_action()?;
+                        drop(supervisor);
+                        scan_tx.send(action).unwrap();
+                        ctx.wait_until(deadline);
+                    }
+                    Ok(())
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert!(scan_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let starter = supervisor.clone();
+        let start = std::thread::spawn(move || {
+            starter.start_supervised(
+                1,
+                BlockingSupervisorStart {
+                    started: started_tx,
+                    release: release_rx,
+                },
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::StartPending
+        );
+        assert!(scan_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+
+        // 開始を100ms保留したまま実停止照会を繰り返す。監督の実走査は増えない。
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut polls = 0;
+        while Instant::now() < deadline {
+            if let Some(disposition) = supervisor.try_request_supervised_stop(1).unwrap() {
+                assert_eq!(disposition, Stop::StartPending);
+                polls += 1;
+            }
+            std::thread::yield_now();
+        }
+        let mut duplicate_scans = 0;
+        while scan_rx.recv_timeout(Duration::from_millis(20)).is_ok() {
+            duplicate_scans += 1;
+        }
+
+        // 同じ開始票で新たに要求された再開始の解除、Reset→Stopの変更は起床を失わない。
+        assert_eq!(
+            supervisor
+                .start_supervised(1, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::StartPending
+        );
+        assert!(supervisor.lock_supervisor_state().unwrap().starting[&1].restart_requested);
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::StartPending
+        );
+        assert!(scan_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+        assert!(!supervisor.lock_supervisor_state().unwrap().starting[&1].restart_requested);
+
+        supervisor.request_supervised_reset().unwrap();
+        assert!(scan_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            supervisor.lock_supervisor_state().unwrap().starting[&1].cancellation,
+            Some(Cancellation::Reset)
+        );
+        supervisor.request_supervised_reset().unwrap();
+        let duplicate_reset = scan_rx.recv_timeout(Duration::from_millis(20)).is_ok();
+        // Reset後の再開始要求も、再度のResetで解除して起床させる。
+        assert_eq!(
+            supervisor
+                .start_supervised(1, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::StartPending
+        );
+        supervisor.request_supervised_reset().unwrap();
+        assert!(scan_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+        assert!(!supervisor.lock_supervisor_state().unwrap().starting[&1].restart_requested);
+
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::StartPending
+        );
+        assert!(scan_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            supervisor.lock_supervisor_state().unwrap().starting[&1].cancellation,
+            Some(Cancellation::Stop)
+        );
+        release_tx.send(true).unwrap();
+        assert_eq!(start.join().unwrap().unwrap(), Start::ReapingPending);
+        assert!(matches!(
+            scan_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Some(WorkerRuntimeSupervisorAction::Completed(
+                SupervisorTestReaping {
+                    restart_requested: false
+                }
+            ))
+        ));
+
+        // 通常の開始完了による通知は従来どおり走査へ渡る。
+        assert_eq!(
+            supervisor
+                .start_supervised(2, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::Started
+        );
+        assert!(matches!(
+            scan_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Some(WorkerRuntimeSupervisorAction::Completed(_))
+        ));
+        if let super::SupervisorWorkerState::Running(worker) = &*supervisor.worker.lock().unwrap() {
+            worker.request_stop();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while supervisor.worker_terminal_result().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        eprintln!("開始中の停止照会={polls}, 重複走査={duplicate_scans}");
+        assert!(polls > 0);
+        assert_eq!(
+            duplicate_scans, 0,
+            "確定した取消しの再照会で監督が起床しました"
+        );
+        assert!(!duplicate_reset, "変更のないリセットで監督が起床しました");
+    }
+
+    #[test]
+    fn reaping_restart_stop_and_reset_wake_only_on_change() {
+        use super::{
+            WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorStartDisposition as Start,
+            WorkerRuntimeSupervisorStopDisposition as Stop, WorkerWake,
+        };
+        use std::sync::atomic::Ordering;
+        let supervisor = WorkerRuntime::supervisor::<u32, (), SupervisorTestReaping>(
+            2,
+            std::time::Duration::from_secs(2),
+        );
+        // 監督をまだ開始していない状態で正規wakeそのものを観測・消費する。
+        let consume_wake = || {
+            supervisor
+                .worker_context
+                .wake
+                .state
+                .fetch_and(!WorkerWake::PENDING, Ordering::AcqRel)
+                & WorkerWake::PENDING
+                != 0
+        };
+        assert_eq!(
+            supervisor
+                .start_supervised(1, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::Started
+        );
+        assert!(consume_wake());
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::ReapingPending
+        );
+        assert!(consume_wake());
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::ReapingPending
+        );
+        assert!(!consume_wake());
+
+        assert_eq!(
+            supervisor
+                .start_supervised(1, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::ReapingPending
+        );
+        assert!(consume_wake());
+        assert_eq!(
+            supervisor
+                .start_supervised(1, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::ReapingPending
+        );
+        assert!(!consume_wake());
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::ReapingPending
+        );
+        assert!(consume_wake());
+        assert_eq!(
+            supervisor.request_supervised_stop(1).unwrap(),
+            Stop::ReapingPending
+        );
+        assert!(!consume_wake());
+
+        assert_eq!(
+            supervisor
+                .start_supervised(1, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::ReapingPending
+        );
+        assert!(consume_wake());
+        supervisor.request_supervised_reset().unwrap();
+        assert!(consume_wake());
+        supervisor.request_supervised_reset().unwrap();
+        assert!(!consume_wake());
+        assert!(matches!(
+            supervisor.take_supervisor_action().unwrap().0,
+            Some(WorkerRuntimeSupervisorAction::Completed(
+                SupervisorTestReaping {
+                    restart_requested: false
+                }
+            ))
+        ));
+        supervisor.request_supervised_reset().unwrap();
+        assert!(!consume_wake());
+        assert_eq!(
+            supervisor
+                .start_supervised(2, ImmediateSupervisorStart)
+                .unwrap(),
+            Start::Started
+        );
+        assert!(consume_wake());
+        supervisor.request_supervised_reset().unwrap();
+        assert!(consume_wake());
+        supervisor.request_supervised_reset().unwrap();
+        assert!(!consume_wake());
     }
 
     #[test]
@@ -2392,6 +3789,58 @@ mod tests {
     }
 
     #[test]
+    fn supervisor_stop_observation_is_nonblocking_and_retains_stop_transition() {
+        use std::time::{Duration, Instant};
+        let supervisor =
+            WorkerRuntime::supervisor::<u32, (), SupervisorTestReaping>(1, Duration::from_secs(1));
+        supervisor
+            .start_supervised(1, ImmediateSupervisorStart)
+            .unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let supervisor = &supervisor;
+            let holder = scope.spawn(move || {
+                let _guard = supervisor.lock_supervisor_state().unwrap();
+                locked_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_millis(200)).is_ok()
+            });
+            locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(supervisor.try_request_supervised_stop(1).unwrap(), None);
+            assert!(!WorkerRuntime::wait_for_reaper_release(
+                Instant::now() + Duration::from_millis(20),
+                || {
+                    Ok(supervisor.try_request_supervised_stop(1)?.map_or(
+                        WorkerReaperRelease::Contended,
+                        |disposition| {
+                            if disposition == WorkerRuntimeSupervisorStopDisposition::Complete {
+                                WorkerReaperRelease::Released(None)
+                            } else {
+                                WorkerReaperRelease::Pending
+                            }
+                        },
+                    ))
+                }
+            )
+            .unwrap());
+            release_tx.send(()).ok();
+            assert!(holder.join().unwrap());
+        });
+        assert_eq!(
+            supervisor.try_request_supervised_stop(1).unwrap(),
+            Some(WorkerRuntimeSupervisorStopDisposition::ReapingPending)
+        );
+        assert!(matches!(
+            supervisor.take_supervisor_action().unwrap().0,
+            Some(WorkerRuntimeSupervisorAction::Completed(_))
+        ));
+        assert_eq!(
+            supervisor.try_request_supervised_stop(1).unwrap(),
+            Some(WorkerRuntimeSupervisorStopDisposition::Complete)
+        );
+    }
+
+    #[test]
     fn supervisor_state_poison_is_not_worker_slot_poison() {
         let supervisor =
             super::WorkerRuntime::supervisor::<u8, (), ()>(4, std::time::Duration::from_secs(1));
@@ -2409,73 +3858,1506 @@ mod tests {
 
     #[test]
     fn published_completion_is_joined_before_collection_reports_completed() {
-        use super::{WorkerContext, WorkerHandle, WorkerRuntimePoll};
-        use std::sync::{mpsc, Arc, Condvar, Mutex};
-        use std::time::Duration;
+        use super::{WorkerRuntime, WorkerRuntimePoll};
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
 
-        let result = Arc::new(Mutex::new(Some(Ok::<u32, ()>(7))));
-        let owner_failure = Arc::new(Mutex::new(None));
-        let completion = Arc::new((Mutex::new(true), Condvar::new()));
-        let (release_tx, release_rx) = mpsc::channel();
-        let join = std::thread::spawn(move || {
-            release_rx.recv().unwrap();
-        });
-        let handle = WorkerHandle {
-            result,
-            owner_failure,
-            completion,
-            join: Some(join),
-            collected: false,
-            context: WorkerContext::new(),
-        };
-
-        let (poll_tx, poll_rx) = mpsc::channel();
-        let collector = std::thread::spawn(move || {
-            let mut handle = handle;
-            let observed = match handle.collect_if_finished() {
-                WorkerRuntimePoll::Running => 0,
-                WorkerRuntimePoll::Completed(Ok(7)) => 1,
-                WorkerRuntimePoll::Completed(Ok(_))
-                | WorkerRuntimePoll::Completed(Err(_))
-                | WorkerRuntimePoll::OwnerFailure(_) => 2,
-            };
-            poll_tx.send(observed).unwrap();
-        });
-
-        match poll_rx.recv_timeout(Duration::from_millis(50)) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Ok(0) => panic!("完了公開後の回収が物理スレッド終了前にRunningへ戻りました"),
-            Ok(_) => panic!("物理スレッド終了前に回収結果が確定しました"),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                panic!("回収スレッドが結果を返さず終了しました")
+        struct TlsBlocker(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for TlsBlocker {
+            fn drop(&mut self) {
+                if self.0.send(()).is_ok() {
+                    let _ = self.1.recv();
+                }
             }
         }
-
-        release_tx.send(()).unwrap();
-        assert_eq!(poll_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
-        collector.join().unwrap();
+        thread_local! {
+            static TLS_BLOCKER: RefCell<Option<TlsBlocker>> = const { RefCell::new(None) };
+        }
+        for wait_first in [false, true] {
+            for fail in [false, true] {
+                let (started_tx, started_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let mut owner =
+                    WorkerRuntime::spawn_handle("tls-physical-join".into(), move || {
+                        TLS_BLOCKER.with(|slot| {
+                            *slot.borrow_mut() = Some(TlsBlocker(started_tx, release_rx))
+                        });
+                        if fail {
+                            Err(23u32)
+                        } else {
+                            Ok(7u32)
+                        }
+                    })
+                    .unwrap();
+                started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert!(owner.is_body_finished());
+                // 本体終了と同時に自動観測を開始するがTLS中は物理完了ではない。
+                assert!(matches!(
+                    owner.join.state.lock().unwrap().state,
+                    super::WorkerJoinState::Joining
+                ));
+                // 旧コードのjoinを試す負試験でもTLS破棄が永久に止まらないよう、
+                // 独立threadへownerを移し、こちらがreleaseの権限を保つ。
+                let (pending_tx, pending_rx) = mpsc::channel();
+                let collector = std::thread::spawn(move || {
+                    let deadline = Some(Instant::now() + Duration::from_millis(20));
+                    let pending = if wait_first {
+                        !owner.wait_until_finished(deadline).unwrap()
+                            && matches!(owner.collect_if_finished(), WorkerRuntimePoll::Running)
+                    } else {
+                        matches!(owner.collect_if_finished(), WorkerRuntimePoll::Running)
+                            && !owner.wait_until_finished(deadline).unwrap()
+                    };
+                    pending_tx
+                        .send(pending && !owner.is_thread_finished_by(None).unwrap())
+                        .unwrap();
+                    assert!(owner
+                        .wait_until_finished(Some(Instant::now() + Duration::from_secs(2)))
+                        .unwrap());
+                    let outcome = if fail { Err(23) } else { Ok(7) };
+                    assert!(
+                        matches!(owner.collect_if_finished(), WorkerRuntimePoll::Completed(actual) if actual == outcome)
+                    );
+                    assert!(matches!(
+                        owner.collect_if_finished(),
+                        WorkerRuntimePoll::OwnerFailure(
+                            super::WorkerRuntimeOwnerFailure::ResultAlreadyCollected
+                        )
+                    ));
+                });
+                let pending = pending_rx.recv_timeout(Duration::from_millis(500));
+                release_tx.send(()).unwrap();
+                assert_eq!(pending, Ok(true));
+                collector.join().unwrap();
+            }
+        }
     }
 
     #[test]
-    fn owner_failure_keeps_missing_results_distinct_from_panic_and_join() {
-        use super::{WorkerRuntimeOwnerFailure, WorkerTerminalResult};
-        for failure in [
-            WorkerRuntimeOwnerFailure::MissingReport,
-            WorkerRuntimeOwnerFailure::ResultAlreadyCollected,
-        ] {
+    fn native_join_publication_signals_registered_waiter() {
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct TlsBlocker(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for TlsBlocker {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                self.1.recv().unwrap();
+            }
+        }
+        thread_local! {
+            static TLS_BLOCKER: RefCell<Option<TlsBlocker>> = const { RefCell::new(None) };
+        }
+        for notify_first in [false, true] {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let mut owner = WorkerRuntime::spawn_handle("join通知".into(), move || {
+                TLS_BLOCKER
+                    .with(|slot| *slot.borrow_mut() = Some(TlsBlocker(entered_tx, release_rx)));
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            if notify_first {
+                release_tx.send(()).unwrap();
+                // 実join結果が受信権取得より先行しても、通知は保留する。
+                while !owner.is_thread_finished_by(None).unwrap() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                let receiver = owner.join.try_notification_receiver().unwrap().unwrap();
+                assert_eq!(
+                    receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    Ok(())
+                );
+            } else {
+                let receiver = owner.join.try_notification_receiver().unwrap().unwrap();
+                assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+                release_tx.send(()).unwrap();
+                // 受信権を保持しても実join発行側は通知を送れる。
+                assert_eq!(
+                    receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    Ok(())
+                );
+            }
             assert!(matches!(
-                failure.into_terminal_result::<()>("test"),
-                WorkerTerminalResult::RuntimeFailure(_)
+                owner.collect_if_finished(),
+                WorkerRuntimePoll::Completed(Ok(()))
             ));
         }
-        for failure in [
-            WorkerRuntimeOwnerFailure::ThreadPanic,
-            WorkerRuntimeOwnerFailure::JoinFailure,
+    }
+
+    #[test]
+    fn finite_join_wait_registers_before_poll_even_when_join_state_is_owned() {
+        use super::WorkerRuntimeOwnerFailure;
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct TlsBlocker(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for TlsBlocker {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.recv();
+            }
+        }
+        thread_local! {
+            static TLS_BLOCKER: RefCell<Option<TlsBlocker>> = const { RefCell::new(None) };
+        }
+        for (contended, notification_contended, late, poison) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, false, true, false),
+            (false, true, false, false),
+            (false, true, true, false),
+            (false, false, false, true),
         ] {
-            assert_eq!(
-                failure.into_terminal_result::<()>("test"),
-                WorkerTerminalResult::PanicOrJoinFailure
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let mut owner =
+                WorkerRuntime::spawn_handle("期限付き実join通知".into(), move || {
+                    TLS_BLOCKER
+                        .with(|slot| *slot.borrow_mut() = Some(TlsBlocker(entered_tx, release_rx)));
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            if poison {
+                let _ = std::panic::catch_unwind(|| {
+                    let _guard = owner.join.notification_receiver.lock().unwrap();
+                    panic!("通知先ロックを汚染");
+                });
+                assert_eq!(
+                    owner.wait_until_finished(Some(Instant::now() + Duration::from_secs(1))),
+                    Err(WorkerRuntimeOwnerFailure::CompletionLockPoison)
+                );
+                release_tx.send(()).unwrap();
+            } else if notification_contended {
+                // 通知先ロックの保持中もjoin結果を照会できる。発行側はjoin状態を先に解放する。
+                let notification_guard = owner.join.notification_receiver.lock().unwrap();
+                std::thread::scope(|scope| {
+                    let (started_tx, started_rx) = mpsc::channel();
+                    let (result_tx, result_rx) = mpsc::channel();
+                    let handle = &owner;
+                    let caller = scope.spawn(move || {
+                        let deadline = Instant::now() + Duration::from_millis(100);
+                        started_tx.send(()).unwrap();
+                        result_tx
+                            .send(handle.wait_until_finished(Some(deadline)))
+                            .unwrap();
+                    });
+                    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    if !late {
+                        release_tx.send(()).unwrap();
+                    }
+                    let result = result_rx.recv_timeout(Duration::from_millis(200));
+                    drop(notification_guard);
+                    if late {
+                        release_tx.send(()).unwrap();
+                    }
+                    caller.join().unwrap();
+                    assert_eq!(result.unwrap(), Ok(!late));
+                });
+            } else {
+                // 実waitを開始し、join状態の取得が不可能でも事前登録が成立することを確認する。
+                let join_guard = contended.then(|| owner.join.state.lock().unwrap());
+                std::thread::scope(|scope| {
+                    let (started_tx, started_rx) = mpsc::channel();
+                    let (result_tx, result_rx) = mpsc::channel();
+                    let handle = &owner;
+                    let caller = scope.spawn(move || {
+                        let deadline = Instant::now() + Duration::from_millis(500);
+                        started_tx.send(deadline).unwrap();
+                        result_tx
+                            .send(handle.wait_until_finished(Some(deadline)))
+                            .unwrap();
+                    });
+                    let deadline = started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let observed = loop {
+                        if matches!(
+                            owner.join.notification_receiver.try_lock(),
+                            Err(std::sync::TryLockError::WouldBlock)
+                        ) {
+                            break true;
+                        }
+                        if Instant::now() >= deadline {
+                            break false;
+                        }
+                        std::thread::yield_now();
+                    };
+                    // 実待機が通知を消費していることを、物理join未完のまま確認する。
+                    // 受信権を取得するだけで待機通知を無視する対照は容量1の通知を消費できない。
+                    let consumed = if observed && !late {
+                        owner.join.notify();
+                        loop {
+                            match owner.join.notification_sender.try_send(()) {
+                                Ok(()) => break true,
+                                Err(mpsc::TrySendError::Full(())) => {
+                                    if Instant::now() >= deadline {
+                                        break false;
+                                    }
+                                    std::thread::yield_now();
+                                }
+                                Err(mpsc::TrySendError::Disconnected(())) => break false,
+                            }
+                        }
+                    } else {
+                        observed
+                    };
+                    drop(join_guard);
+                    if late {
+                        assert_eq!(
+                            result_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                            Ok(false)
+                        );
+                        release_tx.send(()).unwrap();
+                    } else {
+                        release_tx.send(()).unwrap();
+                        assert_eq!(
+                            result_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                            Ok(true)
+                        );
+                    }
+                    caller.join().unwrap();
+                    assert!(
+                        observed && consumed,
+                        "実期限付き待機がjoin照会より先に通知を受信していません"
+                    );
+                });
+            }
+            // 期限超過・通知先汚染も同じ実物理回収値を後発受理できる。
+            assert!(owner.wait_until_finished(None).unwrap());
+            assert!(matches!(
+                owner.collect_if_finished(),
+                WorkerRuntimePoll::Completed(Ok(()))
+            ));
+        }
+    }
+
+    #[test]
+    fn native_join_deadline_uses_completion_time_even_when_caller_resumes_late() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        for late in [false, true] {
+            for fail in [false, true] {
+                let (release_tx, release_rx) = mpsc::channel();
+                let mut owner =
+                    WorkerRuntime::spawn_handle("late-join-deadline".into(), move || {
+                        release_rx.recv().unwrap();
+                        if fail {
+                            Err(23u32)
+                        } else {
+                            Ok(7u32)
+                        }
+                    })
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_millis(100);
+                assert!(!owner.is_thread_finished_by(Some(deadline)).unwrap());
+                if late {
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
+                release_tx.send(()).unwrap();
+                assert!(owner
+                    .wait_until_finished(Some(Instant::now() + Duration::from_secs(2)))
+                    .unwrap());
+                std::thread::sleep(
+                    deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+                );
+                assert_eq!(owner.wait_until_finished(Some(deadline)), Ok(!late));
+                assert_eq!(owner.is_thread_finished_by(Some(deadline)), Ok(!late));
+                let expected = if fail { Err(23u32) } else { Ok(7u32) };
+                if late {
+                    assert!(matches!(
+                        owner.collect_if_finished_by(Some(deadline)),
+                        WorkerRuntimePoll::Running
+                    ));
+                    assert!(
+                        matches!(owner.collect_if_finished(), WorkerRuntimePoll::Completed(result) if result == expected)
+                    );
+                } else {
+                    assert!(
+                        matches!(owner.collect_if_finished_by(Some(deadline)), WorkerRuntimePoll::Completed(result) if result == expected)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_join_pending_supervisor_reports_deadline_and_continues_reaping() {
+        use super::{
+            WorkerRuntime, WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry,
+            WorkerRuntimeSupervisorReapingEntry, WorkerRuntimeSupervisorStartOperation,
+        };
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct TlsBlocker(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for TlsBlocker {
+            fn drop(&mut self) {
+                if self.0.send(()).is_ok() {
+                    let _ = self.1.recv();
+                }
+            }
+        }
+        thread_local! {
+            static TLS_BLOCKER: RefCell<Option<TlsBlocker>> = const { RefCell::new(None) };
+        }
+        struct Active(WorkerRuntime<()>, Option<mpsc::Sender<()>>);
+        impl WorkerRuntimeSupervisorActiveEntry for Active {
+            fn supervisor_body_completion(&self) -> super::WorkerBodyCompletionObservation {
+                let observation = self.0.observe_body_completion();
+                if matches!(
+                    observation,
+                    super::WorkerBodyCompletionObservation::Contended(_)
+                ) {
+                    if let Some(probe) = &self.1 {
+                        probe.send(()).unwrap();
+                    }
+                }
+                observation
+            }
+            fn supervisor_request_stop(&self) {
+                self.0.request_stop();
+            }
+        }
+        struct Reaping {
+            key: u32,
+            active: Active,
+            transferred_at: Instant,
+            deadline_reported: bool,
+            restart_requested: bool,
+        }
+        impl WorkerRuntimeSupervisorReapingEntry<u32, Active> for Reaping {
+            type DeadlineTarget = u32;
+            fn from_terminal(key: u32, active: Active) -> Self {
+                Self {
+                    key,
+                    active,
+                    transferred_at: Instant::now(),
+                    deadline_reported: false,
+                    restart_requested: false,
+                }
+            }
+            fn from_stop(key: u32, active: Active) -> Self {
+                Self::from_terminal(key, active)
+            }
+            fn from_reset(key: u32, active: Active) -> Self {
+                Self::from_terminal(key, active)
+            }
+            fn supervisor_is_finished(
+                &self,
+                deadline: Option<Instant>,
+            ) -> Result<bool, super::WorkerRuntimeOwnerFailure> {
+                self.active.0.is_finished_by(deadline)
+            }
+            fn supervisor_set_restart_requested(&mut self, requested: bool) -> bool {
+                std::mem::replace(&mut self.restart_requested, requested) != requested
+            }
+            fn supervisor_deadline_reported(&self) -> bool {
+                self.deadline_reported
+            }
+            fn supervisor_mark_deadline_reported(&mut self) {
+                self.deadline_reported = true;
+            }
+            fn supervisor_transferred_at(&self) -> Instant {
+                self.transferred_at
+            }
+            fn supervisor_deadline_target(&self) -> Self::DeadlineTarget {
+                self.key
+            }
+        }
+        impl WorkerRuntimeSupervisorStartOperation<Active> for Active {
+            fn start(self) -> Result<Active, maleicacid_tuner_hal2_common::HalError> {
+                Ok(self)
+            }
+        }
+
+        let supervisor =
+            WorkerRuntime::supervisor::<u32, Active, Reaping>(2, Duration::from_millis(20));
+        let (body_tx, body_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = WorkerRuntime::spawn(
+            "supervised-tls".into(),
+            1,
+            1,
+            move |_| {
+                TLS_BLOCKER
+                    .with(|slot| *slot.borrow_mut() = Some(TlsBlocker(started_tx, release_rx)));
+                Ok(())
+            },
+            move || {
+                body_tx.send(()).unwrap();
+            },
+        )
+        .unwrap();
+        body_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        // wake通知は本体完了flagより後なので、active->reapingへの移管を見逃さない。
+        assert!(worker.is_body_finished());
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        supervisor
+            .start_supervised(1, Active(worker, None))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let (action, next_wait) = supervisor.take_supervisor_action().unwrap();
+            match action {
+                Some(WorkerRuntimeSupervisorAction::Deadline(1)) => break,
+                None => {
+                    assert!(next_wait.is_some());
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                _ => panic!("TLS保留中に物理完了として扱われました"),
+            }
+        }
+        let (action, next_wait) = supervisor.take_supervisor_action().unwrap();
+        assert!(
+            action.is_none() && next_wait.is_some(),
+            "期限通知後も回収義務のみ再観測"
+        );
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let (action, next_wait) = supervisor.take_supervisor_action().unwrap();
+            match action {
+                Some(WorkerRuntimeSupervisorAction::Completed(job)) => {
+                    assert_eq!(
+                        job.active
+                            .0
+                            .join(|error| panic!("unexpected observer notice: {error:?}")),
+                        super::WorkerTerminalResult::Normal(())
+                    );
+                    break;
+                }
+                None => {
+                    assert!(next_wait.is_some());
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                _ => panic!("期限通知を二重に発行しました"),
+            }
+        }
+        let (action, next_wait) = supervisor.take_supervisor_action().unwrap();
+        assert!(
+            action.is_none() && next_wait.is_none(),
+            "回収義務がない監督はpollしない"
+        );
+
+        // 期限前後の実終了を、監督の次回実行が期限後でも区別する。
+        for late in [false, true] {
+            let supervisor =
+                WorkerRuntime::supervisor::<u32, Active, Reaping>(2, Duration::from_millis(100));
+            let (tls_tx, tls_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let worker = WorkerRuntime::spawn(
+                "supervised-delayed-tls".into(),
+                1,
+                1,
+                move |_| {
+                    TLS_BLOCKER
+                        .with(|slot| *slot.borrow_mut() = Some(TlsBlocker(tls_tx, release_rx)));
+                    Ok(())
+                },
+                || {},
+            )
+            .unwrap();
+            tls_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            supervisor
+                .start_supervised(1, Active(worker, None))
+                .unwrap();
+            assert!(supervisor.take_supervisor_action().unwrap().0.is_none());
+            let deadline = supervisor.lock_supervisor_state().unwrap().reaping[&1].transferred_at
+                + Duration::from_millis(100);
+            if late {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+            release_tx.send(()).unwrap();
+            let observed = Instant::now() + Duration::from_secs(2);
+            while !supervisor.lock_supervisor_state().unwrap().reaping[&1]
+                .active
+                .0
+                .is_finished()
+                .unwrap()
+            {
+                assert!(Instant::now() < observed);
+                std::thread::yield_now();
+            }
+            std::thread::sleep(
+                deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
             );
+            let (action, _) = supervisor.take_supervisor_action().unwrap();
+            let action = if late {
+                assert!(matches!(
+                    action,
+                    Some(WorkerRuntimeSupervisorAction::Deadline(1))
+                ));
+                supervisor.take_supervisor_action().unwrap().0
+            } else {
+                action
+            };
+            let Some(WorkerRuntimeSupervisorAction::Completed(job)) = action else {
+                panic!("期限通知後または期限内の物理回収結果が必要です");
+            };
+            assert_eq!(
+                job.active.0.join(|error| panic!("回収監視失敗: {error:?}")),
+                super::WorkerTerminalResult::Normal(())
+            );
+            assert!(supervisor.take_supervisor_action().unwrap().0.is_none());
+        }
+
+        // 無関係なactive本体完了ロックが保持されても、既に期限到達した別票を処理する。
+        for poison in [false, true] {
+            let budget = Duration::from_millis(20);
+            let supervisor = WorkerRuntime::supervisor::<u32, Active, Reaping>(2, budget);
+            let (first_tx, first_rx) = mpsc::channel();
+            let first = WorkerRuntime::spawn(
+                "期限到達票".into(),
+                1,
+                1,
+                move |_| {
+                    first_rx.recv().unwrap();
+                    Ok(())
+                },
+                || {},
+            )
+            .unwrap();
+            let (second_tx, second_rx) = mpsc::channel();
+            let second = WorkerRuntime::spawn(
+                "無関係なactive票".into(),
+                2,
+                1,
+                move |_| {
+                    second_rx.recv().unwrap();
+                    Ok(())
+                },
+                || {},
+            )
+            .unwrap();
+            let completion = second.handle.as_ref().unwrap().completion.clone();
+            supervisor.start_supervised(1, Active(first, None)).unwrap();
+            supervisor
+                .start_supervised(2, Active(second, None))
+                .unwrap();
+            supervisor.request_supervised_stop(1).unwrap();
+            std::thread::sleep(budget);
+            std::thread::scope(|scope| {
+                let (locked_tx, locked_rx) = mpsc::channel();
+                let (returned_tx, returned_rx) = mpsc::channel();
+                let completion = &completion;
+                let holder = scope.spawn(move || {
+                    let _guard = completion.0.lock().unwrap();
+                    locked_tx.send(()).unwrap();
+                    returned_rx.recv_timeout(Duration::from_millis(200)).is_ok()
+                });
+                locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let action = supervisor.take_supervisor_action().unwrap().0;
+                returned_tx.send(()).ok();
+                assert!(holder.join().unwrap(), "無関係なactive票が監督を妨げました");
+                assert!(matches!(
+                    action,
+                    Some(WorkerRuntimeSupervisorAction::Deadline(1))
+                ));
+            });
+            assert!(supervisor
+                .lock_supervisor_state()
+                .unwrap()
+                .active
+                .contains_key(&2));
+            if poison {
+                let _ = std::panic::catch_unwind(|| {
+                    let _guard = completion.0.lock().unwrap();
+                    panic!("本体完了ロックを汚染");
+                });
+            }
+            first_tx.send(()).unwrap();
+            second_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut completed = Vec::new();
+            while completed.len() < 2 {
+                match supervisor.take_supervisor_action().unwrap().0 {
+                    Some(WorkerRuntimeSupervisorAction::Completed(job)) => {
+                        let key = job.key;
+                        let result = job.active.0.join(|error| panic!("回収監視失敗: {error:?}"));
+                        if key == 2 && poison {
+                            assert_eq!(
+                                result,
+                                super::WorkerRuntimeOwnerFailure::CompletionLockPoison
+                                    .into_terminal_result("WorkerRuntime")
+                            );
+                        } else if key == 1 {
+                            assert_eq!(result, super::WorkerTerminalResult::StopRequested);
+                        } else {
+                            assert_eq!(result, super::WorkerTerminalResult::Normal(()));
+                        }
+                        completed.push(key);
+                    }
+                    Some(WorkerRuntimeSupervisorAction::Deadline(2)) | None => {}
+                    _ => panic!("期限通知の重複"),
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            completed.sort();
+            assert_eq!(completed, [1, 2]);
+        }
+
+        // 同一キーの再開始も、別キーの期限到来処理を止めずに現行状態を再照会する。
+        // 本体稼働中、完了済み、汚染、待機中の停止/リセットを同じ実worker経路で対照する。
+        struct NeverStart;
+        impl WorkerRuntimeSupervisorStartOperation<Active> for NeverStart {
+            fn start(self) -> Result<Active, maleicacid_tuner_hal2_common::HalError> {
+                panic!("旧workerの回収前に新規起動しました");
+            }
+        }
+        use super::WorkerRuntimeSupervisorStartDisposition as Start;
+        for (finished, poison, cancel) in [
+            (false, false, None),
+            (true, false, None),
+            (false, true, None),
+            (false, false, Some(false)),
+            (false, false, Some(true)),
+        ] {
+            let budget = Duration::from_millis(20);
+            let supervisor = WorkerRuntime::supervisor::<u32, Active, Reaping>(2, budget);
+            let (first_tx, first_rx) = mpsc::channel();
+            let first = WorkerRuntime::spawn(
+                "再開始時の別期限票".into(),
+                1,
+                1,
+                move |_| {
+                    first_rx.recv().unwrap();
+                    Ok(())
+                },
+                || {},
+            )
+            .unwrap();
+            let (second_tx, second_rx) = mpsc::channel();
+            let (started_tx, started_rx) = mpsc::channel();
+            let second = WorkerRuntime::spawn(
+                "再開始照会対象".into(),
+                2,
+                1,
+                move |_| {
+                    if finished {
+                        TLS_BLOCKER.with(|slot| {
+                            *slot.borrow_mut() = Some(TlsBlocker(started_tx, second_rx))
+                        });
+                    } else {
+                        started_tx.send(()).unwrap();
+                        second_rx.recv().unwrap();
+                    }
+                    Ok(())
+                },
+                || {},
+            )
+            .unwrap();
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let completion = second.handle.as_ref().unwrap().completion.clone();
+            let (probe_tx, probe_rx) = mpsc::channel();
+            supervisor.start_supervised(1, Active(first, None)).unwrap();
+            supervisor
+                .start_supervised(2, Active(second, Some(probe_tx)))
+                .unwrap();
+            supervisor.request_supervised_stop(1).unwrap();
+            std::thread::sleep(budget);
+            let timely = std::sync::atomic::AtomicBool::new(false);
+            let disposition = std::thread::scope(|scope| {
+                let (held_tx, held_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let completion = &completion;
+                let timely_ref = &timely;
+                let holder = scope.spawn(move || {
+                    let _guard = completion.0.lock().unwrap();
+                    held_tx.send(()).unwrap();
+                    timely_ref.store(
+                        release_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                    if poison {
+                        panic!("本体完了ロックを汚染");
+                    }
+                });
+                held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let caller = scope.spawn(|| supervisor.start_supervised(2, NeverStart));
+                // 再開始側が実際に同一キーの競合を観測してから別期限票を処理する。
+                probe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(
+                    supervisor.take_supervisor_action().unwrap().0,
+                    Some(WorkerRuntimeSupervisorAction::Deadline(1))
+                ));
+                if let Some(reset) = cancel {
+                    if reset {
+                        supervisor.request_supervised_reset().unwrap();
+                    } else {
+                        supervisor.request_supervised_stop(2).unwrap();
+                    }
+                }
+                let released = release_tx.send(()).is_ok();
+                assert_eq!(holder.join().is_err(), poison);
+                assert!(
+                    released && timely.load(std::sync::atomic::Ordering::Acquire),
+                    "再開始が監督または停止処理を妨げました"
+                );
+                caller.join().unwrap().unwrap()
+            });
+            if finished || poison || cancel.is_some() {
+                assert_eq!(disposition, Start::ReapingPending);
+                assert!(supervisor.lock_supervisor_state().unwrap().reaping[&2].restart_requested);
+                // 再開始を受理した後の停止/リセットは、その要求を取り消す。
+                if cancel == Some(true) {
+                    supervisor.request_supervised_reset().unwrap();
+                } else {
+                    supervisor.request_supervised_stop(2).unwrap();
+                }
+                assert!(!supervisor.lock_supervisor_state().unwrap().reaping[&2].restart_requested);
+            } else {
+                assert_eq!(disposition, Start::Active);
+                assert!(supervisor
+                    .lock_supervisor_state()
+                    .unwrap()
+                    .active
+                    .contains_key(&2));
+                supervisor.request_supervised_stop(2).unwrap();
+            }
+            first_tx.send(()).unwrap();
+            second_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut collected = Vec::new();
+            while collected.len() < 2 {
+                match supervisor.take_supervisor_action().unwrap().0 {
+                    Some(WorkerRuntimeSupervisorAction::Completed(job)) => {
+                        let result = job.active.0.join(|error| panic!("回収監視失敗: {error:?}"));
+                        if job.key == 2 && poison {
+                            assert_eq!(
+                                result,
+                                super::WorkerRuntimeOwnerFailure::CompletionLockPoison
+                                    .into_terminal_result("WorkerRuntime")
+                            );
+                        }
+                        collected.push(job.key);
+                    }
+                    Some(WorkerRuntimeSupervisorAction::Deadline(2)) | None => {}
+                    _ => panic!("予期しない期限通知"),
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            collected.sort();
+            assert_eq!(collected, [1, 2]);
+        }
+
+        // 監督自身の完了ロックも投入側のworker保管ロック内で待たない。
+        for poison in [false, true] {
+            let supervisor = WorkerRuntime::supervisor::<u32, (), ()>(2, Duration::from_millis(20));
+            let (running_tx, running_rx) = mpsc::channel();
+            let (stop_tx, stop_rx) = mpsc::channel();
+            supervisor
+                .start_worker(
+                    "監督の完了競合",
+                    move |_| {
+                        running_tx.send(()).unwrap();
+                        stop_rx.recv().unwrap();
+                        Ok(())
+                    },
+                    |_| {},
+                )
+                .unwrap();
+            running_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let completion = {
+                let slot = supervisor.worker.lock().unwrap();
+                let super::SupervisorWorkerState::Running(worker) = &*slot else {
+                    panic!("監督が未起動です");
+                };
+                worker.handle.as_ref().unwrap().completion.clone()
+            };
+            let timely = std::sync::atomic::AtomicBool::new(false);
+            let result = std::thread::scope(|scope| {
+                let (held_tx, held_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let completion = &completion;
+                let timely_ref = &timely;
+                let holder = scope.spawn(move || {
+                    let _guard = completion.0.lock().unwrap();
+                    held_tx.send(()).unwrap();
+                    timely_ref.store(
+                        release_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                    if poison {
+                        panic!("監督の本体完了ロックを汚染");
+                    }
+                });
+                held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let baseline = std::sync::Arc::strong_count(completion);
+                let caller =
+                    scope.spawn(|| supervisor.start_supervised(1, ImmediateSupervisorStart));
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    // 競合した投入側が完了ロックの読取り待機を取得したことを確認する。
+                    if std::sync::Arc::strong_count(completion) > baseline {
+                        break;
+                    }
+                    assert!(!caller.is_finished() && Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                assert!(supervisor.worker_terminal_result().unwrap().is_none());
+                release_tx.send(()).unwrap();
+                assert_eq!(holder.join().is_err(), poison);
+                assert!(timely.load(std::sync::atomic::Ordering::Acquire));
+                caller.join().unwrap()
+            });
+            if poison {
+                assert_eq!(
+                    result,
+                    Err(super::WorkerRuntimeOwnerFailure::CompletionLockPoison
+                        .into_hal("監督ワーカー"))
+                );
+                assert!(supervisor
+                    .lock_supervisor_state()
+                    .unwrap()
+                    .active
+                    .is_empty());
+            } else {
+                assert_eq!(result, Ok(Start::Started));
+                supervisor.request_supervised_stop(1).unwrap();
+            }
+            stop_tx.send(()).unwrap();
+        }
+
+        // 監督thread自身がTLS破棄中の場合、物理terminalを捏造せず新規投入を拒否。
+        let supervisor = WorkerRuntime::supervisor::<u32, (), ()>(2, Duration::from_millis(20));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        supervisor
+            .start_worker(
+                "supervisor-tls",
+                move |_| {
+                    TLS_BLOCKER
+                        .with(|slot| *slot.borrow_mut() = Some(TlsBlocker(started_tx, release_rx)));
+                    Ok(())
+                },
+                |_| {},
+            )
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(supervisor.worker_terminal_result().unwrap().is_none());
+        assert!(supervisor
+            .start_supervised(1, ImmediateSupervisorStart)
+            .is_err());
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(terminal) = supervisor.worker_terminal_result().unwrap() {
+                assert_eq!(terminal, super::WorkerTerminalResult::Normal(()));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn supervisor_observer_failure_does_not_starve_other_reaping_entries() {
+        use super::{
+            WorkerRuntimeOwnerFailure as Failure, WorkerRuntimeSupervisorAction as Action,
+            WorkerRuntimeSupervisorReapingEntry, WorkerTerminalResult,
+        };
+        use std::time::{Duration, Instant};
+        struct Entry {
+            key: u32,
+            worker: Option<WorkerRuntime<()>>,
+            error: Option<Failure>,
+            transferred_at: Instant,
+            reported: bool,
+        }
+        impl WorkerRuntimeSupervisorReapingEntry<u32, ()> for Entry {
+            type DeadlineTarget = u32;
+            fn from_terminal(_: u32, _: ()) -> Self {
+                panic!("試験は回収票を直接登録するためactive終端移管は発生しない")
+            }
+            fn from_stop(_: u32, _: ()) -> Self {
+                panic!("試験は回収票を直接登録するためactive停止移管は発生しない")
+            }
+            fn from_reset(_: u32, _: ()) -> Self {
+                panic!("試験は回収票を直接登録するためactiveリセット移管は発生しない")
+            }
+            fn supervisor_is_finished(&self, deadline: Option<Instant>) -> Result<bool, Failure> {
+                if let Some(error) = self.error {
+                    return Err(error);
+                }
+                match self.worker.as_ref() {
+                    Some(worker) => worker.is_finished_by(deadline),
+                    None => Ok(false),
+                }
+            }
+            fn supervisor_set_restart_requested(&mut self, _: bool) -> bool {
+                false
+            }
+            fn supervisor_deadline_reported(&self) -> bool {
+                self.reported
+            }
+            fn supervisor_mark_deadline_reported(&mut self) {
+                self.reported = true;
+            }
+            fn supervisor_transferred_at(&self) -> Instant {
+                self.transferred_at
+            }
+            fn supervisor_deadline_target(&self) -> u32 {
+                self.key
+            }
+        }
+        let real_worker = || {
+            let worker =
+                WorkerRuntime::spawn("supervisor-fairness".into(), 1, 1, |_| Ok(()), || {})
+                    .unwrap();
+            assert!(worker
+                .handle
+                .as_ref()
+                .unwrap()
+                .wait_until_finished(Some(Instant::now() + Duration::from_secs(1)))
+                .unwrap());
+            worker
+        };
+        let budget = Duration::from_secs(10);
+        let supervisor = WorkerRuntime::supervisor::<u32, (), Entry>(4, budget);
+        let first_error = Failure::JoinObserverStartFailure { errno: Some(11) };
+        let other_error = Failure::JoinObserverHandoffFailure;
+        let now = Instant::now();
+        {
+            let mut state = supervisor.lock_supervisor_state().unwrap();
+            for (key, worker, error, transferred_at) in [
+                (1, Some(real_worker()), Some(first_error), now),
+                (2, Some(real_worker()), None, now),
+                (3, None, None, now - budget),
+                (4, Some(real_worker()), Some(other_error), now),
+            ] {
+                state.reaping.insert(
+                    key,
+                    Entry {
+                        key,
+                        worker,
+                        error,
+                        transferred_at,
+                        reported: false,
+                    },
+                );
+            }
+        }
+        let (action, _) = supervisor.take_supervisor_action().unwrap();
+        assert!(
+            matches!(action, Some(Action::Deadline(3))),
+            "後続票の期限は優先処理"
+        );
+        let (action, wait) = supervisor.take_supervisor_action().unwrap();
+        assert!(
+            matches!(action, Some(Action::PendingFailure { target: 4, error, deadline_reached: false }) if error == other_error)
+        );
+        assert!(wait.is_some());
+        let (action, wait) = supervisor.take_supervisor_action().unwrap();
+        assert!(
+            matches!(action, Some(Action::PendingFailure { target: 1, error, deadline_reached: false }) if error == first_error)
+        );
+        assert!(wait.is_some());
+        let (action, _) = supervisor.take_supervisor_action().unwrap();
+        let Some(Action::Completed(entry)) = action else {
+            panic!("先頭票の失敗は後続票の実回収を妨げない")
+        };
+        assert_eq!(entry.key, 2);
+        assert_eq!(
+            entry.worker.unwrap().join(|_| panic!("unexpected notice")),
+            WorkerTerminalResult::Normal(())
+        );
+        let (action, _) = supervisor.take_supervisor_action().unwrap();
+        assert!(matches!(
+            action,
+            Some(Action::PendingFailure { target: 4, .. })
+        ));
+        let (action, _) = supervisor.take_supervisor_action().unwrap();
+        assert!(matches!(
+            action,
+            Some(Action::PendingFailure { target: 1, .. })
+        ));
+        supervisor
+            .lock_supervisor_state()
+            .unwrap()
+            .reaping
+            .get_mut(&1)
+            .unwrap()
+            .error = None;
+        // エラーが解消すれば元の票・実join結果を消費できる。
+        assert!(matches!(
+            supervisor.take_supervisor_action().unwrap().0,
+            Some(Action::PendingFailure { target: 4, .. })
+        ));
+        let Some(Action::Completed(entry)) = supervisor.take_supervisor_action().unwrap().0 else {
+            panic!("元の回収義務が消失")
+        };
+        assert_eq!(entry.key, 1);
+        assert_eq!(
+            entry.worker.unwrap().join(|_| panic!("unexpected notice")),
+            WorkerTerminalResult::Normal(())
+        );
+    }
+
+    #[test]
+    fn deferred_join_observer_reports_failure_after_registration_or_consumed_observation() {
+        use super::{
+            WorkerContext, WorkerHandle, WorkerJoin, WorkerRuntime,
+            WorkerRuntimeOwnerFailure as Failure, WorkerTerminalResult,
+        };
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let fail_with = |errno| {
+            move |join: &super::SharedWorkerJoin, state: &mut WorkerJoin| {
+                super::start_join_observer_with(join, state, |_| {
+                    Err(std::io::Error::from_raw_os_error(errno))
+                })
+            }
+        };
+        let make_owner = || {
+            let (release, body) = mpsc::channel();
+            let (done, auto_attempt_done) = mpsc::channel();
+            let owner = WorkerHandle::start_with_context_and_observer(
+                "deferred-join-race".into(),
+                move |_| {
+                    body.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Ok::<_, ()>(WorkerTerminalResult::Normal(7))
+                },
+                WorkerContext::new(),
+                move || {
+                    done.send(()).unwrap();
+                },
+                move |join| super::start_join_observer_after_body_completion(join, fail_with(11)),
+            )
+            .unwrap();
+            (owner, release, auto_attempt_done)
+        };
+        let e11 = Failure::JoinObserverStartFailure { errno: Some(11) };
+        let e12 = Failure::JoinObserverStartFailure { errno: Some(12) };
+
+        // callback登録時点では本体未完。初回の自動起動失敗も公開の型付き通知先へ渡る。
+        let (owner, release, auto_attempt_done) = make_owner();
+        let worker = WorkerRuntime {
+            owner_id: 1,
+            generation: 1,
+            handle: Some(owner),
+        };
+        let (tx, rx) = mpsc::channel();
+        worker.defer_terminal_result(move |result, prior| tx.send((result, prior)).unwrap());
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        release.send(()).unwrap();
+        auto_attempt_done
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (Err(e11), None)
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        // 自動起動の失敗を既に公開照会で受理した場合、次のDrop失敗だけを通知する。
+        let (owner, release, auto_attempt_done) = make_owner();
+        release.send(()).unwrap();
+        auto_attempt_done
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(owner.is_thread_finished_by(None), Err(e11));
+        let (tx, rx) = mpsc::channel();
+        owner.defer_result_with(
+            move |result, prior| tx.send((result, prior)).unwrap(),
+            || {},
+            fail_with(12),
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (Err(e12), None)
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn deferred_join_observer_rechecks_body_and_preserves_distinct_failures() {
+        use super::{
+            start_join_observer_after_body_completion, start_join_observer_with, SharedWorkerJoin,
+            WorkerContext, WorkerHandle, WorkerJoin, WorkerRuntimeOwnerFailure as Failure,
+            WorkerTerminalResult,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let e11 = Failure::JoinObserverStartFailure { errno: Some(11) };
+        let e12 = Failure::JoinObserverStartFailure { errno: Some(12) };
+        let handoff = Failure::JoinObserverHandoffFailure;
+        let attempt = |join: &SharedWorkerJoin,
+                       state: &mut WorkerJoin,
+                       error: Option<Failure>,
+                       attempts: &AtomicUsize| {
+            start_join_observer_with(join, state, |run| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                match error {
+                    Some(Failure::JoinObserverStartFailure { errno: Some(errno) }) => {
+                        Err(std::io::Error::from_raw_os_error(errno))
+                    }
+                    Some(Failure::JoinObserverHandoffFailure) => {
+                        // 起動した監視threadに受信側が存在せず、元のhandleが残る。
+                        drop(run);
+                        Ok(std::thread::spawn(|| {}))
+                    }
+                    None => std::thread::Builder::new().spawn(run),
+                    _ => panic!("試験入力範囲外"),
+                }
+            })
+        };
+
+        for auto_first in [false, true] {
+            for (first, second) in [
+                (Some(e11), None),
+                (Some(e11), Some(e12)),
+                (Some(e11), Some(e11)),
+                (Some(e11), Some(handoff)),
+                (Some(handoff), None),
+                (Some(handoff), Some(e11)),
+                (Some(handoff), Some(handoff)),
+                (None, Some(e12)),
+                (None, Some(handoff)),
+                (None, None),
+            ] {
+                let (release, body) = mpsc::channel();
+                let (body_ready, body_is_ready) = mpsc::channel();
+                let (auto_go, auto_wait) = mpsc::channel();
+                let (auto_done, auto_attempt_done) = mpsc::channel();
+                let (finish, exit) = mpsc::channel();
+                let (tx, rx) = mpsc::channel();
+                let attempts = Arc::new(AtomicUsize::new(0));
+                let auto_attempts = Arc::clone(&attempts);
+                let (auto_error, drop_error) = if auto_first {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                let owner = WorkerHandle::start_with_context_and_observer(
+                    "deferred-join-order".into(),
+                    move |_| {
+                        body.recv_timeout(Duration::from_secs(2)).unwrap();
+                        Ok::<_, ()>(WorkerTerminalResult::Normal(7))
+                    },
+                    WorkerContext::new(),
+                    move || {
+                        auto_done.send(()).unwrap();
+                        exit.recv_timeout(Duration::from_secs(2)).unwrap();
+                    },
+                    move |join| {
+                        // 実workerの本体完了flag公開後、join lockを得る前に順序を固定する。
+                        body_ready.send(()).unwrap();
+                        auto_wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                        start_join_observer_after_body_completion(join, |join, state| {
+                            attempt(join, state, auto_error, &auto_attempts)
+                        });
+                    },
+                )
+                .unwrap();
+                assert!(!owner.is_body_finished());
+                owner.defer_result_with(
+                    move |result, prior| tx.send((result, prior)).unwrap(),
+                    || {
+                        // Dropがjoin lockへ入る直前に本体を終了させる。
+                        release.send(()).unwrap();
+                        body_is_ready.recv_timeout(Duration::from_secs(1)).unwrap();
+                        if auto_first {
+                            auto_go.send(()).unwrap();
+                            auto_attempt_done
+                                .recv_timeout(Duration::from_secs(1))
+                                .unwrap();
+                        }
+                    },
+                    |join, state| attempt(join, state, drop_error, &attempts),
+                );
+                let before_auto = if auto_first {
+                    None
+                } else {
+                    // Drop先行失敗も通知先を消費せず、実workerが続けて結果を確定する。
+                    let observed = (rx.try_recv(), attempts.load(Ordering::Relaxed));
+                    auto_go.send(()).unwrap();
+                    auto_attempt_done
+                        .recv_timeout(Duration::from_secs(1))
+                        .unwrap();
+                    Some(observed)
+                };
+                let (expected, before_exit) = match (first, second) {
+                    (Some(prior), Some(error)) => ((Err(error), Some(prior)), None),
+                    (prior, _) => (
+                        (Ok(Ok(WorkerTerminalResult::Normal(7))), prior),
+                        Some(rx.try_recv()),
+                    ),
+                };
+                finish.send(()).unwrap();
+                if let Some(observed) = before_auto {
+                    assert_eq!(observed, (Err(mpsc::TryRecvError::Empty), 1));
+                }
+                if let Some(observed) = before_exit {
+                    assert_eq!(observed, Err(mpsc::TryRecvError::Empty));
+                }
+                assert_eq!(
+                    attempts.load(Ordering::Relaxed),
+                    if first.is_some() { 2 } else { 1 }
+                );
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                    expected,
+                    "起動順={auto_first}, 初回={first:?}, 次回={second:?}"
+                );
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_secs(1)),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_terminal_result_is_not_observation_failure_or_early_tls_completion() {
+        use super::{WorkerRuntime, WorkerTerminalResult};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        struct TlsGate(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for TlsGate {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+        }
+        std::thread_local! {
+            static GATE: std::cell::RefCell<Option<TlsGate>> = const { std::cell::RefCell::new(None) };
+        }
+        let (entered, tls) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let worker = WorkerRuntime::spawn(
+            "deferred-terminal-tls".into(),
+            1,
+            1,
+            move |_| {
+                GATE.with(|gate| *gate.borrow_mut() = Some(TlsGate(entered, wait)));
+                Ok(7)
+            },
+            || {},
+        )
+        .unwrap();
+        tls.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.defer_terminal_result(move |terminal, prior| tx.send((terminal, prior)).unwrap());
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        release.send(()).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (Ok(WorkerTerminalResult::Normal(7)), None)
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn pending_join_observer_failure_is_reported_without_consuming_native_handle() {
+        use super::{
+            WorkerContext, WorkerHandle, WorkerJoin, WorkerJoinState,
+            WorkerRuntimeOwnerFailure as Failure, WorkerRuntimePoll,
+        };
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+        for handoff in [false, true] {
+            for path in 0..4 {
+                let join = Arc::new(super::WorkerJoinShared::new(WorkerJoin {
+                    state: WorkerJoinState::Ready(std::thread::spawn(|| {})),
+                    auto_observer_attempted: true,
+                    pending_failure: None,
+                    deferred: None,
+                }));
+                let mut owner = WorkerHandle {
+                    result: Arc::new(Mutex::new(Some(Ok::<_, ()>(7)))),
+                    owner_failure: Arc::new(Mutex::new(None)),
+                    completion: Arc::new((Mutex::new(true), Condvar::new())),
+                    join,
+                    collected: false,
+                    context: WorkerContext::new(),
+                };
+                let error = if handoff {
+                    Failure::JoinObserverHandoffFailure
+                } else {
+                    Failure::JoinObserverStartFailure { errno: Some(11) }
+                };
+                {
+                    let mut state = owner.join.state.lock().unwrap();
+                    let failure = super::start_join_observer_with(&owner.join, &mut state, |run| {
+                        if handoff {
+                            // 起動したthreadが受信側を失う対照。元のnative handleはまだ移管していない。
+                            drop(run);
+                            Ok(std::thread::spawn(|| {}))
+                        } else {
+                            Err(std::io::Error::from_raw_os_error(11))
+                        }
+                    });
+                    assert_eq!(failure, Err(error));
+                    assert!(matches!(state.state, WorkerJoinState::Ready(_)));
+                }
+                let deadline = Instant::now() + Duration::from_secs(1);
+                match path {
+                    0 => {
+                        assert!(
+                            matches!(owner.collect_if_finished(), WorkerRuntimePoll::PendingFailure(actual) if actual == error)
+                        );
+                        loop {
+                            match owner.collect_if_finished() {
+                                WorkerRuntimePoll::Running => assert!(Instant::now() < deadline),
+                                WorkerRuntimePoll::Completed(Ok(7)) => break,
+                                _ => panic!("回収結果の消失または失敗通知の重複"),
+                            }
+                            std::thread::yield_now();
+                        }
+                    }
+                    1 => {
+                        assert_eq!(owner.is_thread_finished_by(None), Err(error));
+                        while !owner.is_thread_finished_by(None).unwrap() {
+                            assert!(Instant::now() < deadline);
+                            std::thread::yield_now();
+                        }
+                        assert_eq!(
+                            owner.join_after_stop(|failure| panic!("重複通知 {failure:?}")),
+                            Ok(Ok(7))
+                        );
+                    }
+                    2 => {
+                        assert_eq!(owner.wait_until_finished(Some(deadline)), Err(error));
+                        assert!(owner.wait_until_finished(Some(deadline)).unwrap());
+                        assert_eq!(
+                            owner.join_after_stop(|failure| panic!("重複通知 {failure:?}")),
+                            Ok(Ok(7))
+                        );
+                    }
+                    3 => {
+                        let mut actual = None;
+                        assert_eq!(
+                            owner.join_after_stop(|failure| actual = Some(failure)),
+                            Ok(Ok(7))
+                        );
+                        assert_eq!(actual, Some(error));
+                    }
+                    // pathは直上の0..4からだけ取得するため、0〜3以外は到達不能。
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owner_failure_conversion_preserves_typed_identity_and_terminal_category() {
+        use super::{WorkerRuntimeOwnerFailure as Failure, WorkerTerminalResult};
+        use maleicacid_tuner_hal2_common::{
+            HalError, HalErrorDetail, HalInternalKind, WorkerLockKind,
+        };
+        for owner in ["frontend", "DVR notifier"] {
+            for (failure, error, panic_or_join) in [
+                (
+                    Failure::ThreadPanic,
+                    HalError::internal(
+                        HalInternalKind::WorkerPanicOrJoinFailure,
+                        format!("{owner}: thread panicked"),
+                    ),
+                    true,
+                ),
+                (
+                    Failure::JoinFailure,
+                    HalError::internal(
+                        HalInternalKind::WorkerPanicOrJoinFailure,
+                        format!("{owner}: thread join failed"),
+                    ),
+                    true,
+                ),
+                (
+                    Failure::JoinObserverStartFailure { errno: Some(11) },
+                    HalError::Io {
+                        backend: owner,
+                        operation: "物理join実行thread生成",
+                        path: None,
+                        errno: Some(11),
+                        detail: HalErrorDetail::new("join observer could not start"),
+                    },
+                    false,
+                ),
+                (
+                    Failure::JoinObserverStartFailure { errno: None },
+                    HalError::Io {
+                        backend: owner,
+                        operation: "物理join実行thread生成",
+                        path: None,
+                        errno: None,
+                        detail: HalErrorDetail::new("join observer could not start"),
+                    },
+                    false,
+                ),
+                (
+                    Failure::JoinObserverHandoffFailure,
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        format!("{owner}: physical join handoff failed"),
+                    ),
+                    false,
+                ),
+                (
+                    Failure::ResultLockPoison,
+                    HalError::WorkerLockPoisoned {
+                        owner,
+                        lock: WorkerLockKind::Result,
+                    },
+                    false,
+                ),
+                (
+                    Failure::CompletionLockPoison,
+                    HalError::WorkerLockPoisoned {
+                        owner,
+                        lock: WorkerLockKind::Completion,
+                    },
+                    false,
+                ),
+                (
+                    Failure::MissingReport,
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        format!("{owner}: finished without report"),
+                    ),
+                    false,
+                ),
+                (
+                    Failure::ResultAlreadyCollected,
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        format!("{owner}: thread result already collected"),
+                    ),
+                    false,
+                ),
+            ] {
+                assert_eq!(failure.into_hal(owner), error);
+                assert_eq!(
+                    failure.into_terminal_result::<()>(owner),
+                    if panic_or_join {
+                        WorkerTerminalResult::PanicOrJoinFailure
+                    } else {
+                        WorkerTerminalResult::RuntimeFailure(error)
+                    }
+                );
+            }
         }
     }
 
@@ -2664,7 +5546,10 @@ mod tests {
         for key in [1, 2] {
             let started = Instant::now();
             assert!(matches!(
-                pending.wait_until_released([&key], Duration::from_millis(5)),
+                pending.wait_until_released(
+                    [&key],
+                    std::time::Instant::now() + Duration::from_millis(5)
+                ),
                 Err(maleicacid_tuner_hal2_common::HalError::CleanupFailed { .. })
             ));
             assert!(started.elapsed() < Duration::from_secs(1));
@@ -2673,8 +5558,451 @@ mod tests {
         }
         pending.release_group(group).unwrap();
         assert!(pending
-            .wait_until_released([&1, &2], Duration::ZERO)
+            .wait_until_released([&1, &2], std::time::Instant::now())
             .is_ok());
+    }
+
+    #[test]
+    fn bounded_reservation_wait_does_not_wait_for_state_or_terminal_lock() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        for terminal_lock in [false, true] {
+            for first_query in [false, true] {
+                for zero_budget in [false, true] {
+                    if zero_budget && !first_query {
+                        continue;
+                    }
+                    let pending = WorkerRuntimeReaperPending::new(2);
+                    let group = pending.reserve_group([(1u32, 1u32), (2, 2)]).unwrap();
+                    let probe_group = if first_query {
+                        None
+                    } else {
+                        Some(pending.reserve_group([(3, 3)]).unwrap())
+                    };
+                    let (locked_tx, locked_rx) = mpsc::channel();
+                    let (release_tx, release_rx) = mpsc::channel();
+                    std::thread::scope(|scope| {
+                        let pending_ref = &pending;
+                        let holder = scope.spawn(move || {
+                            if let Some(probe_group) = probe_group {
+                                let start = Instant::now();
+                                while pending_ref
+                                    .state
+                                    .lock()
+                                    .unwrap()
+                                    .release_observers
+                                    .is_empty()
+                                {
+                                    assert!(start.elapsed() < Duration::from_secs(2));
+                                    std::thread::yield_now();
+                                }
+                                pending_ref.release_group(probe_group).unwrap();
+                                // 別group解放の時刻が未完照会で消費されるまで待つ。
+                                while pending_ref.state.lock().unwrap().release_observers[0]
+                                    .released_at
+                                    .is_some()
+                                {
+                                    assert!(start.elapsed() < Duration::from_secs(2));
+                                    std::thread::yield_now();
+                                }
+                            }
+                            if terminal_lock {
+                                let _guard = pending_ref.failure.terminal_failure.lock().unwrap();
+                                locked_tx.send(()).unwrap();
+                                release_rx.recv_timeout(Duration::from_millis(200)).is_ok()
+                            } else {
+                                let _guard = pending_ref.state.lock().unwrap();
+                                locked_tx.send(()).unwrap();
+                                release_rx.recv_timeout(Duration::from_millis(200)).is_ok()
+                            }
+                        });
+                        if first_query {
+                            locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        }
+                        let budget = if zero_budget {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_millis(60)
+                        };
+                        let result =
+                            pending.wait_until_released([&1, &2, &3], Instant::now() + budget);
+                        // ロックを解放するのは呼出元の復帰後だけ。旧実装ではholder側が時間切れになる。
+                        release_tx.send(()).ok();
+                        assert!(holder.join().unwrap(), "期限付き待機がロックの解放を待った");
+                        assert!(matches!(
+                            result,
+                            Err(maleicacid_tuner_hal2_common::HalError::CleanupFailed { .. })
+                        ));
+                    });
+                    pending.release_group(group).unwrap();
+                    assert!(pending
+                        .wait_until_released([&1, &2], Instant::now())
+                        .is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expired_release_observers_do_not_accumulate_while_group_remains_pending() {
+        use std::time::Instant;
+        let pending = WorkerRuntimeReaperPending::new(1);
+        let group = pending.reserve_group([(1, 1)]).unwrap();
+        for _ in 0..24 {
+            let wait = pending.begin_release_wait([&1]).unwrap();
+            let held = pending.state.lock().unwrap();
+            assert!(wait.wait(Instant::now()).is_err());
+            assert!(held.release_observers.len() <= 1);
+            assert!(held
+                .release_observers
+                .iter()
+                .all(|observer| observer.active.strong_count() == 0));
+        }
+        pending.release_group(group).unwrap();
+        assert!(pending.state.lock().unwrap().release_observers.is_empty());
+        assert!(pending.wait_until_released([&1], Instant::now()).is_ok());
+        assert!(pending.state.lock().unwrap().release_observers.is_empty());
+    }
+
+    #[test]
+    fn contention_does_not_invalidate_earlier_release_receipt() {
+        use std::time::{Duration, Instant};
+        let old_receipt = Instant::now();
+        let mut first = true;
+        let deadline = Instant::now() + Duration::from_millis(7);
+        let result = WorkerRuntime::wait_for_reaper_release(deadline, || {
+            if first {
+                first = false;
+                Ok(WorkerReaperRelease::Contended)
+            } else {
+                Ok(WorkerReaperRelease::Released(Some(old_receipt)))
+            }
+        });
+        assert_eq!(result, Ok(true));
+    }
+
+    #[test]
+    fn bounded_reservation_wait_preserves_lock_poison_diagnostics() {
+        use maleicacid_tuner_hal2_common::{HalError, RuntimeLockKind, WorkerLockKind};
+        use std::time::Instant;
+        for lock in [None, Some(RuntimeLockKind::WorkerReaperPending)] {
+            let pending = WorkerRuntimeReaperPending::new(1);
+            pending.reserve_group([(1u32, 1u32)]).unwrap();
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match lock {
+                    None => {
+                        let _guard = pending.failure.terminal_failure.lock().unwrap();
+                        panic!("終端ロックを汚染");
+                    }
+                    Some(_) => {
+                        let _guard = pending.state.lock().unwrap();
+                        panic!("予約ロックを汚染");
+                    }
+                }
+            }))
+            .is_err());
+            for count in [1, 2] {
+                let error = pending
+                    .wait_until_released([&1], Instant::now())
+                    .unwrap_err();
+                if lock.is_none() {
+                    assert_eq!(
+                        error,
+                        HalError::WorkerLockPoisoned {
+                            owner: "ワーカー回収終端",
+                            lock: WorkerLockKind::Result
+                        }
+                    );
+                } else {
+                    assert!(matches!(error, HalError::LockPoisoned(poison)
+                        if Some(poison.lock) == lock && poison.poison_count == count));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reaper_release_observation_does_not_extend_pending_deadline() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let budget = Duration::from_millis(100);
+        for first_query in [false, true] {
+            for late in [false, true] {
+                let pending = WorkerRuntimeReaperPending::new(1);
+                let group = pending.reserve_group([(1, 1), (2, 2)]).unwrap();
+                std::thread::scope(|scope| {
+                    let (start_tx, start_rx) = mpsc::channel();
+                    let (locked_tx, locked_rx) = mpsc::channel();
+                    let (observe_tx, observe_rx) = mpsc::channel();
+                    let pending = &pending;
+                    let holder = scope.spawn(move || {
+                        start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        let _guard = pending.lock_state().unwrap();
+                        locked_tx.send(()).unwrap();
+                        observe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        if late {
+                            std::thread::sleep(budget);
+                        }
+                    });
+                    if first_query {
+                        start_tx.send(()).unwrap();
+                        locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    }
+                    let mut observed = first_query;
+                    let deadline = Instant::now() + budget;
+                    let result = WorkerRuntime::wait_for_reaper_release(deadline, || {
+                        if observed {
+                            observe_tx.send(()).unwrap();
+                            pending.release_group(group)?;
+                            Ok(WorkerReaperRelease::Released(Some(Instant::now())))
+                        } else {
+                            assert!(pending.any_pending([&1, &2])?);
+                            start_tx.send(()).unwrap();
+                            locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            observed = true;
+                            Ok(WorkerReaperRelease::Pending)
+                        }
+                    });
+                    holder.join().unwrap();
+                    assert_eq!(result, Ok(!late));
+                });
+                assert!(pending
+                    .wait_until_released([&1, &2], Instant::now())
+                    .is_ok());
+                let next = pending.reserve_group([(1, 3), (2, 4)]).unwrap();
+                pending.release_group(next).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn reaper_wait_accepts_receipt_at_deadline_not_observer_time() {
+        use std::time::{Duration, Instant};
+        // 最終poll区間(10 ms未満)の実予約解放を、期限後に再照会する。
+        let pending = WorkerRuntimeReaperPending::new(1);
+        let group = pending.reserve_group([(1, 1), (2, 2)]).unwrap();
+        let mut receipt = None;
+        let deadline = Instant::now() + Duration::from_millis(7);
+        let mut first = true;
+        let result = WorkerRuntime::wait_for_reaper_release(deadline, || {
+            if first {
+                first = false;
+                assert!(pending.any_pending([&1, &2])?);
+                // sleep前に解放し、確認関数の戻りをPendingのまま遅らせる。
+                pending.release_group(group)?;
+                receipt = Some(Instant::now());
+                assert!(receipt.unwrap() <= deadline);
+                Ok(WorkerReaperRelease::Pending)
+            } else {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                assert!(Instant::now() >= deadline);
+                Ok(WorkerReaperRelease::Released(receipt))
+            }
+        });
+        assert_eq!(result, Ok(true));
+        assert!(pending
+            .wait_until_released([&1, &2], Instant::now())
+            .is_ok());
+    }
+
+    #[test]
+    fn reaper_wait_uses_actual_group_receipts_across_renewal() {
+        use std::time::{Duration, Instant};
+
+        for late in [false, true] {
+            let pending = WorkerRuntimeReaperPending::new(2);
+            let first = pending.reserve_group([(1, 1)]).unwrap();
+            let second = pending.reserve_group([(2, 2)]).unwrap();
+
+            let deadline = Instant::now() + Duration::from_millis(100);
+            std::thread::scope(|scope| {
+                let pending_ref = &pending;
+                let release = scope.spawn(move || {
+                    // 実waitが観測を登録してから再投入、解放を進める。
+                    while pending_ref
+                        .state
+                        .lock()
+                        .unwrap()
+                        .release_observers
+                        .is_empty()
+                    {
+                        assert!(Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+                    let renewed = pending_ref.renew_group_id(second).unwrap();
+                    pending_ref.release_group(first).unwrap();
+                    if late {
+                        std::thread::sleep(
+                            deadline.saturating_duration_since(Instant::now())
+                                + Duration::from_millis(2),
+                        );
+                    }
+                    pending_ref.release_group(renewed).unwrap();
+                    Instant::now()
+                });
+                let result = pending.wait_until_released([&1, &2], deadline);
+                let released_at = release.join().unwrap();
+                assert_eq!(result.is_ok(), released_at <= deadline);
+            });
+            assert!(pending
+                .wait_until_released([&1, &2], Instant::now())
+                .is_ok());
+        }
+    }
+
+    #[test]
+    fn reservation_wait_handoff_preserves_actual_release_across_reuse() {
+        use std::time::Instant;
+
+        for late in [false, true] {
+            let pending = WorkerRuntimeReaperPending::new(2);
+            let first = pending.reserve_group([(1, 1)]).unwrap();
+            let second = pending.reserve_group([(2, 2)]).unwrap();
+            let wait = pending.begin_release_wait([&1, &2]).unwrap();
+            assert!(!wait.is_released());
+            let renamed = pending.renew_group_id(second).unwrap();
+            pending.release_group(first).unwrap();
+            let successor = pending.reserve_group([(1, 3)]).unwrap();
+            pending.release_group(renamed).unwrap();
+            let before = Instant::now() - std::time::Duration::from_nanos(1);
+            pending.release_group(successor).unwrap();
+            let deadline = if late { before } else { Instant::now() };
+            // 期限後の照会でも初回保留確認に結び付いた最後の実解放時刻で判定する。
+            assert_eq!(wait.wait(deadline).is_ok(), !late);
+            assert!(pending.state.lock().unwrap().release_observers.is_empty());
+            assert!(pending
+                .wait_until_released([&1, &2], Instant::now())
+                .is_ok());
+        }
+    }
+
+    #[test]
+    fn confirmed_reservation_wait_observes_release_in_final_poll_interval() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        struct ReleaseGateChannels {
+            held: mpsc::Sender<()>,
+            proceed: mpsc::Receiver<()>,
+        }
+        #[derive(Clone)]
+        struct ReleaseGate(Arc<Mutex<Option<ReleaseGateChannels>>>);
+        impl Drop for ReleaseGate {
+            fn drop(&mut self) {
+                if let Some(channels) = self.0.lock().unwrap().take() {
+                    channels.held.send(()).unwrap();
+                    channels
+                        .proceed
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap();
+                }
+            }
+        }
+
+        for late in [false, true] {
+            let mut verified = false;
+            for _ in 0..8 {
+                let pending = WorkerRuntimeReaperPending::new(1);
+                let (held_tx, held_rx) = mpsc::channel();
+                let (proceed_tx, proceed_rx) = mpsc::channel();
+                let group = pending
+                    .reserve_group([(
+                        1,
+                        ReleaseGate(Arc::new(Mutex::new(Some(ReleaseGateChannels {
+                            held: held_tx,
+                            proceed: proceed_rx,
+                        })))),
+                    )])
+                    .unwrap();
+                let wait = pending.begin_release_wait([&1]).unwrap();
+                assert_eq!(wait.initial, WorkerReaperRelease::Pending);
+                let (result, released_at, deadline) = std::thread::scope(|scope| {
+                    let pending_ref = &pending;
+                    let release = scope.spawn(move || {
+                        pending_ref.release_group(group).unwrap();
+                        Instant::now()
+                    });
+                    held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                    let deadline = Instant::now() + Duration::from_millis(80);
+                    let proceed = scope.spawn(move || {
+                        let target = if late {
+                            deadline + Duration::from_millis(10)
+                        } else {
+                            deadline - Duration::from_millis(8)
+                        };
+                        std::thread::sleep(target.saturating_duration_since(Instant::now()));
+                        proceed_tx.send(()).unwrap();
+                    });
+                    let result = wait.wait(deadline);
+                    proceed.join().unwrap();
+                    let released_at = release.join().unwrap();
+                    (result, released_at, deadline)
+                });
+                assert!(pending.wait_until_released([&1], Instant::now()).is_ok());
+                assert!(pending
+                    .state
+                    .lock()
+                    .unwrap()
+                    .release_observers
+                    .iter()
+                    .all(|observer| observer.active.strong_count() == 0));
+                if (released_at <= deadline) == late {
+                    continue;
+                }
+                assert_eq!(result.is_ok(), !late);
+                verified = true;
+                break;
+            }
+            assert!(verified, "期限前後の解放条件を構成できませんでした");
+        }
+    }
+
+    #[test]
+    fn initially_contended_reservation_requires_an_in_deadline_observation() {
+        use std::time::{Duration, Instant};
+
+        for terminal in [false, true] {
+            for late in [false, true] {
+                let pending = WorkerRuntimeReaperPending::new(1);
+                let group = pending.reserve_group([(1, 1)]).unwrap();
+                let wait = if terminal {
+                    let _held = pending.failure.terminal_failure.lock().unwrap();
+                    pending.begin_release_wait([&1]).unwrap()
+                } else {
+                    let _held = pending.state.lock().unwrap();
+                    pending.begin_release_wait([&1]).unwrap()
+                };
+                assert_eq!(wait.initial, WorkerReaperRelease::Contended);
+                assert!(pending.state.lock().unwrap().release_observers.is_empty());
+                pending.release_group(group).unwrap();
+                let deadline = if late {
+                    Instant::now() - Duration::from_millis(1)
+                } else {
+                    Instant::now() + Duration::from_secs(1)
+                };
+                assert_eq!(wait.wait(deadline).is_ok(), !late);
+                assert!(pending.state.lock().unwrap().release_observers.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn reaper_release_observation_preserves_typed_failure() {
+        use maleicacid_tuner_hal2_common::HalError;
+        use std::time::{Duration, Instant};
+        for budget in [Duration::from_millis(7), Duration::from_millis(100)] {
+            let mut observed = false;
+            let result = WorkerRuntime::wait_for_reaper_release(Instant::now() + budget, || {
+                if observed {
+                    return Err(HalError::WorkerReaperPanicked);
+                }
+                observed = true;
+                Ok(WorkerReaperRelease::Pending)
+            });
+            assert_eq!(result, Err(HalError::WorkerReaperPanicked));
+        }
     }
 
     #[test]
@@ -2716,7 +6044,7 @@ mod tests {
         resume_tx.send(()).unwrap();
         assert!(completed_rx.recv_timeout(Duration::from_secs(2)).unwrap());
         queue
-            .wait_until_released([&7], Duration::from_secs(2))
+            .wait_until_released([&7], std::time::Instant::now() + Duration::from_secs(2))
             .unwrap();
         assert_eq!(queue.pending_value(&7).unwrap(), None);
     }
@@ -2906,7 +6234,7 @@ mod tests {
             assert_eq!(queue.pending_value(&12).unwrap(), None);
             finish_tx.send(()).unwrap();
             queue
-                .wait_until_released([&7, &8], Duration::from_secs(2))
+                .wait_until_released([&7, &8], std::time::Instant::now() + Duration::from_secs(2))
                 .unwrap();
             queue.release_reservation(other).unwrap();
         }
@@ -2930,7 +6258,10 @@ mod tests {
         finish_tx.send(()).unwrap();
         finish_tx.send(()).unwrap();
         queue
-            .wait_until_released([&7, &8, &10, &12], Duration::from_secs(2))
+            .wait_until_released(
+                [&7, &8, &10, &12],
+                std::time::Instant::now() + Duration::from_secs(2),
+            )
             .unwrap();
     }
 
@@ -2991,8 +6322,11 @@ mod tests {
         let pending = queue.pending.clone();
         let (tx, rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            tx.send(pending.wait_until_released([&1], Duration::from_secs(30)))
-                .unwrap();
+            tx.send(
+                pending
+                    .wait_until_released([&1], std::time::Instant::now() + Duration::from_secs(30)),
+            )
+            .unwrap();
         });
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(3)).unwrap(),
@@ -3047,10 +6381,13 @@ mod tests {
             worker.wake().unwrap();
             finish_tx.send(()).unwrap();
             assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), expected);
-            assert!(!worker.is_finished());
+            assert!(!worker.is_finished().unwrap());
             let rejected = worker.wake().is_err();
             observer_tx.send(()).unwrap();
-            assert_eq!(worker.join(), expected);
+            assert_eq!(
+                worker.join(|error| panic!("unexpected observer notice: {error:?}")),
+                expected
+            );
             assert!(rejected);
         }
     }
@@ -3073,7 +6410,10 @@ mod tests {
             .wait_until_finished(None)
             .unwrap();
         assert!(matches!(worker.wake(), Err(HalError::CleanupFailed { .. })));
-        assert_eq!(worker.join(), WorkerTerminalResult::Normal(()));
+        assert_eq!(
+            worker.join(|error| panic!("unexpected observer notice: {error:?}")),
+            WorkerTerminalResult::Normal(())
+        );
     }
 
     #[test]
@@ -3174,7 +6514,7 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(1))
             .unwrap();
         assert!(matches!(
-            worker.join(),
+            worker.join(|error| panic!("unexpected observer notice: {error:?}")),
             super::WorkerTerminalResult::Normal(())
         ));
     }
@@ -3206,7 +6546,7 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(1))
             .unwrap();
         assert!(matches!(
-            worker.join(),
+            worker.join(|error| panic!("unexpected observer notice: {error:?}")),
             super::WorkerTerminalResult::StopRequested
         ));
     }
@@ -3704,6 +7044,94 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_worker_thread_query_does_not_wait_for_join_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = WorkerRuntime::spawn(
+            "unfinished-worker-query".into(),
+            1,
+            1,
+            move |_| {
+                release_rx.recv().unwrap();
+                Ok(())
+            },
+            || {},
+        )
+        .unwrap();
+        let handle = worker.handle.as_ref().unwrap();
+        let result = std::thread::scope(|scope| {
+            let guard = handle.join.state.lock().unwrap();
+            let (tx, rx) = mpsc::channel();
+            let query = scope.spawn(move || tx.send(handle.is_thread_finished_by(None)).unwrap());
+            let result = rx.recv_timeout(Duration::from_millis(100));
+            drop(guard);
+            query.join().unwrap();
+            result
+        });
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            worker.join(|error| panic!("回収監視失敗: {error:?}")),
+            WorkerTerminalResult::Normal(())
+        );
+        assert_eq!(result, Ok(Ok(false)));
+    }
+
+    #[test]
+    fn physical_join_poll_and_bounded_wait_do_not_wait_for_owned_locks() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        for completion_lock in [false, true] {
+            for zero_budget in [false, true] {
+                let mut owner =
+                    WorkerRuntime::spawn_handle("期限付きjoin照会".into(), || Ok::<_, ()>(()))
+                        .unwrap();
+                assert!(owner
+                    .wait_until_finished(Some(Instant::now() + Duration::from_secs(2)))
+                    .unwrap());
+                let completion = owner.completion.clone();
+                let join = owner.join.clone();
+                std::thread::scope(|scope| {
+                    let (locked_tx, locked_rx) = mpsc::channel();
+                    let (release_tx, release_rx) = mpsc::channel();
+                    let holder = scope.spawn(move || {
+                        if completion_lock {
+                            let _guard = completion.0.lock().unwrap();
+                            locked_tx.send(()).unwrap();
+                            release_rx.recv_timeout(Duration::from_millis(200)).is_ok()
+                        } else {
+                            let _guard = join.state.lock().unwrap();
+                            locked_tx.send(()).unwrap();
+                            release_rx.recv_timeout(Duration::from_millis(200)).is_ok()
+                        }
+                    });
+                    locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let budget = if zero_budget {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_millis(20)
+                    };
+                    assert!(!owner
+                        .wait_until_finished(Some(Instant::now() + budget))
+                        .unwrap());
+                    assert!(!owner.is_thread_finished_by(None).unwrap());
+                    assert!(matches!(
+                        owner.collect_if_finished(),
+                        WorkerRuntimePoll::Running
+                    ));
+                    release_tx.send(()).ok();
+                    assert!(holder.join().unwrap());
+                });
+                assert!(matches!(
+                    owner.collect_if_finished(),
+                    WorkerRuntimePoll::Completed(Ok(()))
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn join_preserves_result_and_completion_poison_identity() {
         use maleicacid_tuner_hal2_common::{HalError, WorkerLockKind};
 
@@ -3734,7 +7162,7 @@ mod tests {
             assert!(poisoned.is_err());
             release_tx.send(()).unwrap();
             assert_eq!(
-                worker.join(),
+                worker.join(|error| panic!("unexpected observer notice: {error:?}")),
                 WorkerTerminalResult::RuntimeFailure(HalError::WorkerLockPoisoned {
                     owner: "WorkerRuntime",
                     lock,

@@ -1,56 +1,72 @@
+use maleicacid_tuner_hal2_common::{FrontendRuntimeId, LnbRuntimeId};
+
 use crate::runtime::{
-    LnbBackendApplyOutcome, LnbBackendOps, LnbElectricalState, LnbRuntime, LnbRuntimeState,
+    LnbBackendApplyOutcome, LnbElectricalState, LnbOwnerIdentity, LnbRuntime, LnbRuntimeState,
 };
-use crate::{LnbFailureKind, LnbFailureRecord, LnbFailureStep};
+use crate::{LnbFailureRecord, LnbFailureStep};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LnbApplyStep {
-    ValidateState,
-    AdvanceGeneration,
-    ApplyBackend,
-    CommitRegistry,
-    CommitOpen,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LnbApplyOutcome {
-    pub steps: Vec<LnbApplyStep>,
-    pub result: Result<LnbElectricalState, LnbFailureRecord>,
-}
-
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::PreparedLnbStateApply;
+/// fn forge(ticket: PreparedLnbStateApply) {
+///     let _ = PreparedLnbStateApply { target_state: maleicacid_tuner_hal2_lnb::LnbElectricalState::safe(), ..ticket };
+/// }
+/// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_lnb::{PreparedLnbStateApply, LnbElectricalState};
+/// fn alter(mut ticket: PreparedLnbStateApply) {
+///     ticket.target_state = LnbElectricalState::safe();
+/// }
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::PreparedLnbStateApply;
+/// fn duplicate(ticket: PreparedLnbStateApply) {
+///     let _ = ticket.clone();
+/// }
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRailRegistry, PreparedLnbStateApply};
+/// fn borrowed(registry: &mut LnbRailRegistry, ticket: &PreparedLnbStateApply) {
+///     let _ = registry.finish_state_apply(maleicacid_tuner_hal2_common::LnbRuntimeId(1), ticket, LnbBackendApplyOutcome::Applied);
+/// }
+/// ```
 #[must_use = "準備済みLNB状態変更はbackend結果を正確に1件消費する必要があります"]
 #[derive(Debug, Eq, PartialEq)]
 pub struct PreparedLnbStateApply {
-    lnb_id: i32,
-    expected_generation: u64,
+    owner_identity: LnbOwnerIdentity,
+    lnb_id: LnbRuntimeId,
     next_generation: u64,
     target_state: LnbElectricalState,
     public_voltage: bool,
     recovery: Option<LnbFailureRecord>,
+    fixed_release: Option<(FrontendRuntimeId, LnbOwnerIdentity)>,
 }
 
 impl PreparedLnbStateApply {
-    fn begin_with_generation(
-        runtime: &mut LnbRuntime,
-        target_state: LnbElectricalState,
-        next_generation: u64,
-        public_voltage: bool,
-    ) -> Result<Self, LnbFailureRecord> {
-        runtime.begin_apply()?;
-        if next_generation <= runtime.generation() {
-            return Err(runtime.quarantine_generation_overflow());
-        }
-        Ok(Self {
-            lnb_id: runtime.lnb_id(),
-            expected_generation: runtime.generation(),
-            next_generation,
-            target_state,
-            public_voltage,
-            recovery: None,
-        })
+    pub(crate) fn bind_fixed_release(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+        owner_identity: LnbOwnerIdentity,
+    ) {
+        self.fixed_release = Some((frontend_id, owner_identity));
     }
 
-    pub const fn lnb_id(&self) -> i32 {
+    pub(crate) fn fixed_release(&self) -> Option<&(FrontendRuntimeId, LnbOwnerIdentity)> {
+        self.fixed_release.as_ref()
+    }
+
+    pub(crate) fn matches_runtime(&self, runtime: &LnbRuntime) -> bool {
+        runtime.owner_identity() == &self.owner_identity
+            && runtime.lnb_id() == self.lnb_id
+            && runtime.generation().checked_add(1) == Some(self.next_generation)
+            && runtime.state()
+                == if self.recovery.is_some() {
+                    LnbRuntimeState::RecoveringFixedPowerOff
+                } else {
+                    LnbRuntimeState::Applying
+                }
+    }
+
+    pub const fn lnb_id(&self) -> LnbRuntimeId {
         self.lnb_id
     }
 
@@ -59,22 +75,8 @@ impl PreparedLnbStateApply {
     }
 }
 
-pub fn prepare_lnb_state_apply(
-    runtime: &mut LnbRuntime,
-    target_state: LnbElectricalState,
-) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
-    prepare_lnb_state_apply_with_origin(runtime, target_state, false)
-}
-
-/// 公開電圧要求の確定を既存の状態適用transactionへ接続する。
-pub fn prepare_public_lnb_voltage_apply(
-    runtime: &mut LnbRuntime,
-    target_state: LnbElectricalState,
-) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
-    prepare_lnb_state_apply_with_origin(runtime, target_state, true)
-}
-
-fn prepare_lnb_state_apply_with_origin(
+/// 公開電圧要求の確定も既存の状態適用transactionへ接続する。
+pub(crate) fn prepare_lnb_state_apply(
     runtime: &mut LnbRuntime,
     target_state: LnbElectricalState,
     public_voltage: bool,
@@ -83,46 +85,45 @@ fn prepare_lnb_state_apply_with_origin(
         Ok(next) => next,
         Err(_) => return Err(runtime.quarantine_generation_overflow()),
     };
-    PreparedLnbStateApply::begin_with_generation(
-        runtime,
-        target_state,
+    // レール所有者が公開需要と固定給電需要の整合を照合済み。
+    runtime.begin_apply()?;
+    Ok(PreparedLnbStateApply {
+        owner_identity: runtime.owner_identity().clone(),
+        lnb_id: runtime.lnb_id(),
         next_generation,
+        target_state,
         public_voltage,
-    )
+        recovery: None,
+        fixed_release: None,
+    })
 }
 
 /// 固定給電の後片付けに限り、結果不明の適用を安全状態へ復帰させる。
-pub fn prepare_fixed_power_off_recovery(
+pub(crate) fn prepare_fixed_power_off_recovery(
     runtime: &mut LnbRuntime,
 ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
     let next_generation = runtime.checked_next_generation()?;
     let recovery = runtime.begin_fixed_power_off_recovery()?;
     Ok(PreparedLnbStateApply {
+        owner_identity: runtime.owner_identity().clone(),
         lnb_id: runtime.lnb_id(),
-        expected_generation: runtime.generation(),
         next_generation,
         target_state: LnbElectricalState::safe(),
         public_voltage: false,
         recovery: Some(recovery),
+        fixed_release: None,
     })
 }
 
-pub fn finish_lnb_state_apply(
+/// 発行元・世代・状態をレール所有者が同じ可変借用内で照合済みの完了を確定する。
+pub(crate) fn finish_accepted_lnb_state_apply(
     runtime: &mut LnbRuntime,
     prepared: PreparedLnbStateApply,
     backend_result: LnbBackendApplyOutcome,
 ) -> Result<LnbElectricalState, LnbFailureRecord> {
-    if runtime.lnb_id() != prepared.lnb_id
-        || runtime.generation() != prepared.expected_generation
-        || runtime.state() != LnbRuntimeState::Applying
-    {
-        return Err(
-            runtime.record_failure(LnbFailureKind::InvalidState, LnbFailureStep::ValidateState)
-        );
-    }
     if let Some(original) = prepared.recovery {
-        if !matches!(backend_result, LnbBackendApplyOutcome::Applied) {
-            return Err(runtime.quarantine(original.kind, original.step));
+        if let Some(failure) = runtime.record_recovery_failure(original, backend_result) {
+            return Err(failure);
         }
     }
     match backend_result {
@@ -130,10 +131,8 @@ pub fn finish_lnb_state_apply(
         LnbBackendApplyOutcome::Rejected(kind) => {
             return Err(runtime.abort_rejected_apply(kind, LnbFailureStep::ApplyBackend));
         }
-        LnbBackendApplyOutcome::Indeterminate(kind) => {
-            return Err(
-                runtime.quarantine_indeterminate_backend(kind, LnbFailureStep::ApplyBackend)
-            );
+        LnbBackendApplyOutcome::Indeterminate => {
+            return Err(runtime.quarantine_indeterminate_backend(LnbFailureStep::ApplyBackend));
         }
     }
     runtime.commit_successful_apply(
@@ -142,240 +141,4 @@ pub fn finish_lnb_state_apply(
         prepared.public_voltage,
     );
     Ok(prepared.target_state)
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct LnbApplyTxn {
-    steps: Vec<LnbApplyStep>,
-}
-
-impl LnbApplyTxn {
-    pub(crate) fn new() -> Self {
-        Self { steps: Vec::new() }
-    }
-    fn record_step(&mut self, step: LnbApplyStep) {
-        self.steps.push(step);
-    }
-
-    pub(crate) fn apply<B: LnbBackendOps>(
-        self,
-        runtime: &mut LnbRuntime,
-        backend: &mut B,
-        target_state: LnbElectricalState,
-    ) -> LnbApplyOutcome {
-        let next_generation = match runtime.checked_next_generation() {
-            Ok(next) => next,
-            Err(_) => {
-                let record = runtime.quarantine_generation_overflow();
-                return LnbApplyOutcome {
-                    steps: vec![LnbApplyStep::AdvanceGeneration],
-                    result: Err(record),
-                };
-            }
-        };
-        self.apply_with_generation(runtime, backend, target_state, next_generation)
-    }
-
-    pub(crate) fn apply_with_generation<B: LnbBackendOps>(
-        mut self,
-        runtime: &mut LnbRuntime,
-        backend: &mut B,
-        target_state: LnbElectricalState,
-        next_generation: u64,
-    ) -> LnbApplyOutcome {
-        self.record_step(LnbApplyStep::ValidateState);
-        let prepared = match PreparedLnbStateApply::begin_with_generation(
-            runtime,
-            target_state,
-            next_generation,
-            false,
-        ) {
-            Ok(prepared) => prepared,
-            Err(record) => {
-                return LnbApplyOutcome {
-                    steps: self.steps,
-                    result: Err(record),
-                };
-            }
-        };
-        self.record_step(LnbApplyStep::AdvanceGeneration);
-
-        self.record_step(LnbApplyStep::ApplyBackend);
-        let backend_result = backend.apply_lnb_state(runtime.lnb_id(), target_state);
-        if backend_result != LnbBackendApplyOutcome::Applied {
-            return LnbApplyOutcome {
-                steps: self.steps,
-                result: finish_lnb_state_apply(runtime, prepared, backend_result),
-            };
-        }
-
-        self.record_step(LnbApplyStep::CommitRegistry);
-        if let Err(record) = finish_lnb_state_apply(runtime, prepared, backend_result) {
-            return LnbApplyOutcome {
-                steps: self.steps,
-                result: Err(record),
-            };
-        }
-
-        self.record_step(LnbApplyStep::CommitOpen);
-        LnbApplyOutcome {
-            steps: self.steps,
-            result: Ok(target_state),
-        }
-    }
-}
-
-pub fn apply_lnb_state_with_txn<B: LnbBackendOps>(
-    runtime: &mut LnbRuntime,
-    backend: &mut B,
-    target_state: LnbElectricalState,
-) -> LnbApplyOutcome {
-    LnbApplyTxn::new().apply(runtime, backend, target_state)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime::{LnbTone, LnbVoltage};
-
-    struct TestBackend {
-        fail: bool,
-        applied: Vec<LnbElectricalState>,
-    }
-    impl TestBackend {
-        fn new() -> Self {
-            Self {
-                fail: false,
-                applied: Vec::new(),
-            }
-        }
-    }
-    impl LnbBackendOps for TestBackend {
-        fn apply_lnb_state(
-            &mut self,
-            _lnb_id: i32,
-            state: LnbElectricalState,
-        ) -> LnbBackendApplyOutcome {
-            if self.fail {
-                return LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed);
-            }
-            self.applied.push(state);
-            LnbBackendApplyOutcome::Applied
-        }
-        fn send_diseqc_message(
-            &mut self,
-            _lnb_id: i32,
-            _message: &crate::runtime::LnbDiseqcMessage,
-        ) -> LnbBackendApplyOutcome {
-            LnbBackendApplyOutcome::Rejected(LnbFailureKind::DiseqcUnsupported)
-        }
-    }
-
-    #[test]
-    fn previously_applied_public_voltage_is_preserved_on_rejection_but_not_proven_by_indeterminate_result(
-    ) {
-        use crate::runtime::LnbVoltage;
-        for outcome in [
-            LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
-            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
-        ] {
-            let mut runtime = LnbRuntime::new(1);
-            let target = LnbElectricalState {
-                voltage: LnbVoltage::Voltage15V,
-                ..LnbElectricalState::safe()
-            };
-            let prepared = prepare_public_lnb_voltage_apply(&mut runtime, target).unwrap();
-            finish_lnb_state_apply(&mut runtime, prepared, LnbBackendApplyOutcome::Applied)
-                .unwrap();
-            assert!(runtime.has_confirmed_public_voltage());
-            let prepared =
-                prepare_public_lnb_voltage_apply(&mut runtime, LnbElectricalState::safe()).unwrap();
-            assert!(finish_lnb_state_apply(&mut runtime, prepared, outcome).is_err());
-            assert_eq!(
-                runtime.has_confirmed_public_voltage(),
-                matches!(outcome, LnbBackendApplyOutcome::Rejected(_))
-            );
-        }
-    }
-
-    #[test]
-    fn apply_commits_backend_and_registry_together() {
-        let mut runtime = LnbRuntime::new(1);
-        let mut backend = TestBackend::new();
-        let target = LnbElectricalState {
-            voltage: LnbVoltage::Voltage11V,
-            tone: LnbTone::On,
-            satellite_position: Some(3),
-        };
-        let outcome = LnbApplyTxn::new().apply(&mut runtime, &mut backend, target);
-        assert_eq!(outcome.result, Ok(target));
-        assert_eq!(backend.applied, vec![target]);
-        assert_eq!(runtime.registry_state(), target);
-        assert_eq!(runtime.backend_committed_state(), target);
-    }
-
-    #[test]
-    fn backend_success_has_an_infallible_final_commit() {
-        let mut runtime = LnbRuntime::new(1);
-        let mut backend = TestBackend::new();
-        let target = LnbElectricalState {
-            voltage: LnbVoltage::Voltage15V,
-            tone: LnbTone::Off,
-            satellite_position: None,
-        };
-        let outcome = LnbApplyTxn::new().apply(&mut runtime, &mut backend, target);
-        assert_eq!(outcome.result, Ok(target));
-        assert_eq!(runtime.state(), crate::runtime::LnbRuntimeState::Open);
-        assert_eq!(runtime.registry_state(), target);
-        assert_eq!(runtime.backend_committed_state(), target);
-        assert_eq!(runtime.generation(), 1);
-    }
-
-    #[test]
-    fn explicit_backend_rejection_restores_open_with_registry_unchanged() {
-        let mut runtime = LnbRuntime::new(1);
-        let target = LnbElectricalState {
-            voltage: LnbVoltage::Voltage15V,
-            tone: LnbTone::Off,
-            satellite_position: None,
-        };
-        let prepared = prepare_lnb_state_apply(&mut runtime, target).unwrap();
-
-        let result = finish_lnb_state_apply(
-            &mut runtime,
-            prepared,
-            LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
-        );
-
-        assert!(result.is_err());
-        assert_eq!(runtime.state(), LnbRuntimeState::Open);
-        assert_eq!(runtime.registry_state(), LnbElectricalState::safe());
-        assert_eq!(
-            runtime.backend_committed_state(),
-            LnbElectricalState::safe()
-        );
-        assert_eq!(runtime.generation(), 0);
-    }
-
-    #[test]
-    fn indeterminate_backend_result_quarantines_without_committing_candidate() {
-        let mut runtime = LnbRuntime::new(1);
-        let target = LnbElectricalState {
-            voltage: LnbVoltage::Voltage15V,
-            tone: LnbTone::Off,
-            satellite_position: None,
-        };
-        let prepared = prepare_lnb_state_apply(&mut runtime, target).unwrap();
-
-        let result = finish_lnb_state_apply(
-            &mut runtime,
-            prepared,
-            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
-        );
-
-        assert!(result.is_err());
-        assert_eq!(runtime.state(), LnbRuntimeState::Quarantined);
-        assert_eq!(runtime.registry_state(), LnbElectricalState::safe());
-        assert_eq!(runtime.generation(), 0);
-    }
 }

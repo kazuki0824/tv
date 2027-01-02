@@ -1,5 +1,6 @@
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeLockKind {
@@ -10,13 +11,15 @@ pub enum RuntimeLockKind {
     FrontendCallbackFallbackDiagnostics,
     DropLeakDiagnostics,
     CleanupReaperOwner,
+    FrontendWorkerCleanupDiagnostics,
+    ObjectCleanupDiagnostics,
     WorkerReaperPending,
     WorkerReaperReceiver,
     DvrPostCommitDiagnostics,
     DvrNotifierCleanupDiagnostics,
     CallbackRuntimeSplitDiagnostics,
     FrontendCancelReason,
-    Px4ControlFd,
+    FrontendControlFd,
     SupervisorState,
     SupervisorWorker,
     DvrQueueEpoch { queue_identity: Option<u64> },
@@ -55,6 +58,18 @@ impl<T> PoisonTrackedMutex<T> {
         })
     }
 
+    /// 物理I/O中などの取得待ちを避ける照会用。汚染はlockと同じ診断へ接続する。
+    pub fn try_lock(&self) -> Result<Option<MutexGuard<'_, T>>, LockPoisonDiagnostic> {
+        match self.inner.try_lock() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(error)) => {
+                drop(error);
+                Err(self.record_poison())
+            }
+        }
+    }
+
     pub fn wait<'a>(
         &self,
         condition: &Condvar,
@@ -75,7 +90,9 @@ impl<T> PoisonTrackedMutex<T> {
             .unwrap_or_else(|count| count);
         let poison_count = previous.saturating_add(1);
         if poison_count == u64::MAX && !self.saturation_reported.swap(true, Ordering::Relaxed) {
-            eprintln!(
+            // 計数値・型付き失敗をログ出力先の障害で変更しない。
+            let _diagnostic_result = writeln!(
+                std::io::stderr(),
                 "diagnostic_counter_saturated counter=poison_count owner={:?}",
                 self.kind
             );
@@ -127,6 +144,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poison_saturation_survives_stderr_failure() {
+        let stderr = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "poison_lock::tests::poison_is_permanent_counted_and_saturating",
+                "--nocapture",
+            ])
+            .stderr(stderr)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
 
     #[test]
     fn poison_is_permanent_counted_and_saturating() {

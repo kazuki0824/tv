@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 
+use maleicacid_tuner_hal2_common::{HalError, HalInvalidStateKind};
+
 use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
 use maleicacid_tuner_hal2_resource_ledger::{CleanupStep, LedgerGeneration, LedgerId};
 
 use crate::object_close_txn::{
     CloseCleanupAttemptKey, CloseCleanupAttemptOutcome, CloseCleanupAuthorityKey, DvrNotifierStart,
-    ObjectCloseTxn, ObjectCloseTxnStateError,
+    ObjectCleanupExecutionFence, ObjectCloseTxn, ObjectCloseTxnStateError, QuarantineCleanupStatus,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,22 +19,6 @@ pub enum RuntimeOwnerRelation {
     },
     Demux {
         demux: AidlObjectId,
-        generation: AidlObjectGeneration,
-    },
-    Filter {
-        filter: AidlObjectId,
-        generation: AidlObjectGeneration,
-    },
-    Dvr {
-        dvr: AidlObjectId,
-        generation: AidlObjectGeneration,
-    },
-    Descrambler {
-        descrambler: AidlObjectId,
-        generation: AidlObjectGeneration,
-    },
-    Lnb {
-        lnb: AidlObjectId,
         generation: AidlObjectGeneration,
     },
 }
@@ -48,15 +34,6 @@ impl RuntimeOwnerRelation {
                 generation,
             } => Some((AidlObjectKind::Frontend, frontend, generation)),
             Self::Demux { demux, generation } => Some((AidlObjectKind::Demux, demux, generation)),
-            Self::Filter { filter, generation } => {
-                Some((AidlObjectKind::Filter, filter, generation))
-            }
-            Self::Dvr { dvr, generation } => Some((AidlObjectKind::Dvr, dvr, generation)),
-            Self::Descrambler {
-                descrambler,
-                generation,
-            } => Some((AidlObjectKind::Descrambler, descrambler, generation)),
-            Self::Lnb { lnb, generation } => Some((AidlObjectKind::Lnb, lnb, generation)),
         }
     }
 
@@ -246,6 +223,7 @@ pub enum RuntimeObjectTableError {
 
 #[derive(Debug)]
 pub struct RuntimeObjectTable {
+    domain_cleanup_identity: crate::object_domain_cleanup::ObjectDomainCleanupIdentity,
     entries: BTreeMap<AidlObjectId, RuntimeObjectEntry>,
     object_close_txn: ObjectCloseTxn,
 }
@@ -253,24 +231,120 @@ pub struct RuntimeObjectTable {
 impl Default for RuntimeObjectTable {
     fn default() -> Self {
         Self {
+            domain_cleanup_identity: crate::object_domain_cleanup::ObjectDomainCleanupIdentity::new(
+            ),
             entries: BTreeMap::new(),
             object_close_txn: ObjectCloseTxn::new(),
         }
     }
 }
 
+impl crate::TunerServiceRuntime {
+    /// 物理ownerから公開LNBを解決し、同じruntimeのtableへそのまま適用する。
+    /// 呼出元はrootだけを指定し、別のLNB一覧・table・registryを組み合わせられない。
+    pub(crate) fn begin_close_cascade_with_owned_lnbs(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        step: CleanupStep,
+    ) -> Result<(Vec<RuntimeObjectEntry>, CloseCleanupAuthorityKey), HalError> {
+        let owned = frontend_owner_loss_lnb_keys(self, object_id, generation)?;
+        self.object_table_mut()
+            .begin_close_cascade_with_owned_lnbs(object_id, generation, step, &owned)
+            .map_err(crate::error_mapping::object_table_error_to_hal)
+    }
+
+    pub(crate) fn begin_quarantine_cleanup_with_owned_lnbs(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Result<Option<Vec<RuntimeObjectEntry>>, HalError> {
+        let owned = frontend_owner_loss_lnb_keys(self, object_id, generation)?;
+        self.object_table_mut()
+            .begin_quarantine_cleanup_with_owned_lnbs(object_id, generation, &owned)
+            .map_err(crate::error_mapping::object_table_error_to_hal)
+    }
+}
+
+/// Frontendの物理owner lossで終了する公開LNBの現世代を取得する。
+fn frontend_owner_loss_lnb_keys(
+    runtime: &crate::TunerServiceRuntime,
+    object_id: AidlObjectId,
+    generation: AidlObjectGeneration,
+) -> Result<Vec<(AidlObjectId, AidlObjectGeneration)>, HalError> {
+    let entry = runtime
+        .object_table()
+        .entry(object_id)
+        .filter(|entry| entry.generation == generation)
+        .ok_or_else(|| {
+            HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "cleanup object generation mismatch",
+            )
+        })?;
+    if entry.object_kind != AidlObjectKind::Frontend {
+        return Ok(Vec::new());
+    }
+    let frontend_id = i32::try_from(entry.ledger_id.0).map_err(|_| {
+        HalError::invalid_state(
+            HalInvalidStateKind::InvalidLifecycle,
+            "frontend runtime ID is outside range",
+        )
+    })?;
+    Ok(runtime
+        .registry()
+        .owned_lnb_ids_for_frontend(crate::registry::FrontendRuntimeId(frontend_id))
+        .into_iter()
+        .filter_map(|id| {
+            runtime
+                .object_table()
+                .active_entry_for_runtime(
+                    AidlObjectKind::Lnb,
+                    maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(id.0)),
+                )
+                .map(|entry| (entry.object_id, entry.generation))
+        })
+        .collect())
+}
+
 impl RuntimeObjectTable {
+    #[cfg(test)]
+    pub(crate) fn exhaust_cleanup_ids_for_test(&mut self) {
+        self.object_close_txn.exhaust_cleanup_ids_for_test();
+    }
+
+    pub(crate) fn domain_cleanup_identity(
+        &self,
+    ) -> &crate::object_domain_cleanup::ObjectDomainCleanupIdentity {
+        &self.domain_cleanup_identity
+    }
+
+    fn entry_binding_is_occupied(&self, entry: &RuntimeObjectEntry) -> bool {
+        !entry.lifecycle.is_terminal()
+            || self
+                .object_close_txn
+                .has_outstanding_obligation(entry.object_id, entry.generation)
+    }
+
+    pub(crate) fn runtime_binding_is_occupied(
+        &self,
+        kind: AidlObjectKind,
+        ledger_id: LedgerId,
+    ) -> bool {
+        self.entries.values().any(|entry| {
+            entry.object_kind == kind
+                && entry.ledger_id == ledger_id
+                && self.entry_binding_is_occupied(entry)
+        })
+    }
+
     fn insert_with_lifecycle(
         &mut self,
         mut entry: RuntimeObjectEntry,
         lifecycle: RuntimeObjectLifecycle,
     ) -> Result<(), RuntimeObjectTableError> {
         if let Some(existing) = self.entries.get(&entry.object_id) {
-            if !existing.lifecycle.is_terminal()
-                || self
-                    .object_close_txn
-                    .has_outstanding_obligation(existing.object_id, existing.generation)
-            {
+            if self.entry_binding_is_occupied(existing) {
                 return Err(RuntimeObjectTableError::DuplicateObjectId {
                     object_id: entry.object_id,
                     existing_kind: existing.object_kind,
@@ -278,14 +352,7 @@ impl RuntimeObjectTable {
                 });
             }
         }
-        if self.entries.values().any(|existing| {
-            existing.object_kind == entry.object_kind
-                && existing.ledger_id == entry.ledger_id
-                && (!existing.lifecycle.is_terminal()
-                    || self
-                        .object_close_txn
-                        .has_outstanding_obligation(existing.object_id, existing.generation))
-        }) {
+        if self.runtime_binding_is_occupied(entry.object_kind, entry.ledger_id) {
             return Err(RuntimeObjectTableError::DuplicateRuntimeBinding {
                 object_kind: entry.object_kind,
                 runtime_id: entry.ledger_id,
@@ -298,6 +365,7 @@ impl RuntimeObjectTable {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "aidl-service-test-support"))]
     pub fn insert(&mut self, entry: RuntimeObjectEntry) -> Result<(), RuntimeObjectTableError> {
         self.insert_with_lifecycle(entry, RuntimeObjectLifecycle::Live)
     }
@@ -323,6 +391,23 @@ impl RuntimeObjectTable {
         }
         entry.lifecycle = RuntimeObjectLifecycle::Live;
         Ok(entry.clone())
+    }
+
+    pub(crate) fn cancel_prepared(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Result<RuntimeObjectEntry, RuntimeObjectTableError> {
+        let entry = self.entry_checked_any(object_id, generation)?;
+        if entry.lifecycle != RuntimeObjectLifecycle::Prepared {
+            return Err(RuntimeObjectTableError::InvalidLifecycle {
+                object_id,
+                lifecycle: entry.lifecycle,
+            });
+        }
+        self.entries
+            .remove(&object_id)
+            .ok_or(RuntimeObjectTableError::MissingObject { object_id })
     }
 
     pub fn remove(
@@ -379,13 +464,99 @@ impl RuntimeObjectTable {
         Ok(changed)
     }
 
+    fn frontend_owner_loss_entries(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        owned_lnbs: &[(AidlObjectId, AidlObjectGeneration)],
+    ) -> Result<Vec<RuntimeObjectEntry>, RuntimeObjectTableError> {
+        if owned_lnbs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = self.entry_checked_any(object_id, generation)?;
+        if root.object_kind != AidlObjectKind::Frontend || root.lifecycle.is_terminal() {
+            return Err(RuntimeObjectTableError::InvalidLifecycle {
+                object_id,
+                lifecycle: root.lifecycle,
+            });
+        }
+        let mut entries = Vec::with_capacity(owned_lnbs.len());
+        for &(id, gen) in owned_lnbs {
+            let mut entry = self.entry_checked_any(id, gen)?.clone();
+            if entry.object_kind != AidlObjectKind::Lnb
+                || !(entry.owner == RuntimeOwnerRelation::Root
+                    || entry.owner.owns(object_id, generation))
+            {
+                return Err(RuntimeObjectTableError::InvalidLifecycle {
+                    object_id: id,
+                    lifecycle: entry.lifecycle,
+                });
+            }
+            entry.owner = RuntimeOwnerRelation::Frontend {
+                frontend: object_id,
+                generation,
+            };
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    /// Drop隔離は既存の親子関係と物理owner loss候補を同一lock内で照合する。
+    /// 既存義務へ委譲する場合はリンクを維持し、権限発行に失敗した場合は今回のリンクを戻す。
+    fn begin_quarantine_cleanup_with_owned_lnbs(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        owned_lnbs: &[(AidlObjectId, AidlObjectGeneration)],
+    ) -> Result<Option<Vec<RuntimeObjectEntry>>, RuntimeObjectTableError> {
+        let linked = self.frontend_owner_loss_entries(object_id, generation, owned_lnbs)?;
+        let mut previous = Vec::with_capacity(linked.len());
+        for entry in linked {
+            // frontend_owner_loss_entriesで検証済み。元のownerだけを復元対象にする。
+            if let Some(old) = self.entries.insert(entry.object_id, entry) {
+                previous.push(old);
+            }
+        }
+        let result = (|| {
+            if self.has_active_cleanup_attempt_in_cascade(object_id, generation)? {
+                return Ok(None);
+            }
+            let adopted = self.owner_loss_lnb_cleanup_obligations(object_id, generation);
+            if self.has_related_outstanding_cleanup(object_id, generation, &adopted)? {
+                return Ok(None);
+            }
+            self.begin_quarantine_cleanup(object_id, generation, &adopted)
+                .map(Some)
+        })();
+        if result.is_err() {
+            for entry in previous.into_iter().rev() {
+                self.entries.insert(entry.object_id, entry);
+            }
+        }
+        result
+    }
+
+    #[cfg(test)]
     pub(crate) fn begin_close_cascade_with_cleanup_authority(
         &mut self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
         step: CleanupStep,
     ) -> Result<(Vec<RuntimeObjectEntry>, CloseCleanupAuthorityKey), RuntimeObjectTableError> {
-        let root_lifecycle = self.entry_checked_any(object_id, generation)?.lifecycle;
+        self.begin_close_cascade_with_owned_lnbs(object_id, generation, step, &[])
+    }
+
+    /// Frontend closeと同じ確定点で、物理ownerに属する公開LNBを世代付きcascadeへ加える。
+    /// 未完の独立cleanup義務は既存の子の回収義務として維持する。
+    fn begin_close_cascade_with_owned_lnbs(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        step: CleanupStep,
+        owned_lnbs: &[(AidlObjectId, AidlObjectGeneration)],
+    ) -> Result<(Vec<RuntimeObjectEntry>, CloseCleanupAuthorityKey), RuntimeObjectTableError> {
+        let root = self.entry_checked_any(object_id, generation)?;
+        let root_lifecycle = root.lifecycle;
         match root_lifecycle {
             RuntimeObjectLifecycle::Live
             | RuntimeObjectLifecycle::Closing { .. }
@@ -407,13 +578,25 @@ impl RuntimeObjectTable {
                 lifecycle: root_lifecycle,
             });
         }
+        let linked = self.frontend_owner_loss_entries(object_id, generation, owned_lnbs)?;
         let mut targets = self.descendant_object_keys(object_id, generation);
+        for entry in &linked {
+            let key = (entry.object_id, entry.generation);
+            if !targets.contains(&key) {
+                targets.push(key);
+            }
+        }
         targets.push((object_id, generation));
         let mut changed = Vec::with_capacity(targets.len());
         for (target_id, target_generation) in targets {
-            let mut entry = self
-                .entry_checked_any(target_id, target_generation)?
-                .clone();
+            let attached = linked.iter().find(|entry| {
+                entry.object_id == target_id && entry.generation == target_generation
+            });
+            let mut entry = match attached {
+                Some(entry) => entry,
+                None => self.entry_checked_any(target_id, target_generation)?,
+            }
+            .clone();
             let is_root = target_id == object_id && target_generation == generation;
             // 独立した子の回収義務を親のclose準備で書き換えない。
             if !is_root
@@ -421,6 +604,9 @@ impl RuntimeObjectTable {
                     .object_close_txn
                     .has_outstanding_obligation(target_id, target_generation)
             {
+                if attached.is_some() {
+                    changed.push(entry);
+                }
                 continue;
             }
             match entry.lifecycle {
@@ -466,17 +652,86 @@ impl RuntimeObjectTable {
                 lifecycle,
             });
         }
-        // 親子の物理cleanupは重複させず、独立した子の未完義務を先に完了する。
-        if self.has_active_cleanup_attempt_in_cascade(object_id, generation)?
-            || self.has_descendant_outstanding_cleanup(object_id, generation)
-        {
+        // 実行中の子とは競合させない。Frontend owner lossが回収する公開LNBの
+        // 未実行義務だけは、Frontendの固定lease解除より先に完了させる必要がない。
+        if self.has_active_cleanup_attempt_in_cascade(object_id, generation)? {
+            return Err(RuntimeObjectTableError::InvalidLifecycle {
+                object_id,
+                lifecycle,
+            });
+        }
+        let adopted = self.owner_loss_lnb_cleanup_obligations(object_id, generation);
+        if self.has_descendant_outstanding_cleanup(object_id, generation, &adopted) {
+            return Err(RuntimeObjectTableError::InvalidLifecycle {
+                object_id,
+                lifecycle,
+            });
+        }
+        let attempt = self
+            .object_close_txn
+            .begin_cleanup_attempt(object_id, generation, authority)
+            .map_err(|error| Self::close_txn_error(object_id, lifecycle, error))?;
+        for id in adopted {
+            self.object_close_txn
+                .adopt_cleanup_obligation(object_id, id);
+        }
+        Ok(attempt)
+    }
+
+    pub(crate) fn close_cleanup_attempt_is_current(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        attempt: CloseCleanupAttemptKey,
+    ) -> bool {
+        self.object_close_txn
+            .attempt_is_current(object_id, generation, attempt)
+    }
+
+    pub(crate) fn runtime_unregister_completed(&self, entry: &RuntimeObjectEntry) -> bool {
+        self.object_close_txn.runtime_unregister_completed(entry)
+    }
+
+    pub(crate) fn record_runtime_unregister_completed(
+        &mut self,
+        fence: &ObjectCleanupExecutionFence,
+        entry: &RuntimeObjectEntry,
+    ) -> Result<(), HalError> {
+        if !fence.is_current(self) {
+            return Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "runtime unregister completion belongs to another table or inactive attempt",
+            ));
+        }
+        self.object_close_txn
+            .record_runtime_unregister_completed(fence, entry)
+    }
+
+    pub(crate) fn lnb_domain_close_completed(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> bool {
+        self.object_close_txn
+            .lnb_domain_close_completed(object_id, generation)
+    }
+
+    pub(crate) fn record_lnb_domain_close_completed(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        attempt: CloseCleanupAttemptKey,
+    ) -> Result<(), RuntimeObjectTableError> {
+        let entry = self.entry_checked_any(object_id, generation)?;
+        let lifecycle = entry.lifecycle;
+        if entry.object_kind != AidlObjectKind::Lnb {
             return Err(RuntimeObjectTableError::InvalidLifecycle {
                 object_id,
                 lifecycle,
             });
         }
         self.object_close_txn
-            .begin_cleanup_attempt(object_id, generation, authority)
+            .record_lnb_domain_close_completed(object_id, generation, attempt)
             .map_err(|error| Self::close_txn_error(object_id, lifecycle, error))
     }
 
@@ -522,35 +777,11 @@ impl RuntimeObjectTable {
         generation: AidlObjectGeneration,
         step: CleanupStep,
     ) -> Result<Vec<RuntimeObjectEntry>, RuntimeObjectTableError> {
-        self.ensure_root_ready_for_close_finalization(object_id, generation)?;
-        let mut targets = self.descendant_object_keys(object_id, generation);
-        targets.push((object_id, generation));
-        let mut changed = Vec::with_capacity(targets.len());
-        for (target_id, target_generation) in targets {
-            let mut entry = self
-                .entry_checked_any(target_id, target_generation)?
-                .clone();
-            let is_root = target_id == object_id && target_generation == generation;
-            match entry.lifecycle {
-                RuntimeObjectLifecycle::Closing { .. }
-                | RuntimeObjectLifecycle::CleanupPending { .. } => {
-                    entry.lifecycle = RuntimeObjectLifecycle::CleanupPending { step };
-                    changed.push(entry);
-                }
-                RuntimeObjectLifecycle::Closed | RuntimeObjectLifecycle::Quarantined
-                    if !is_root => {}
-                lifecycle => {
-                    return Err(RuntimeObjectTableError::InvalidLifecycle {
-                        object_id: target_id,
-                        lifecycle,
-                    });
-                }
-            }
-        }
-        for entry in &changed {
-            self.entries.insert(entry.object_id, entry.clone());
-        }
-        Ok(changed)
+        self.update_close_cascade_lifecycle(
+            object_id,
+            generation,
+            RuntimeObjectLifecycle::CleanupPending { step },
+        )
     }
 
     pub fn close_cascade_entries(
@@ -586,33 +817,24 @@ impl RuntimeObjectTable {
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
     ) -> Result<Vec<RuntimeObjectEntry>, RuntimeObjectTableError> {
-        self.ensure_root_ready_for_close_finalization(object_id, generation)?;
-        let mut targets = self.descendant_object_keys(object_id, generation);
-        targets.push((object_id, generation));
-        let mut changed = Vec::with_capacity(targets.len());
-        for (target_id, target_generation) in targets {
-            let mut entry = self
-                .entry_checked_any(target_id, target_generation)?
-                .clone();
-            let is_root = target_id == object_id && target_generation == generation;
-            match entry.lifecycle {
-                RuntimeObjectLifecycle::Closing { .. }
-                | RuntimeObjectLifecycle::CleanupPending { .. } => {
-                    entry.lifecycle = RuntimeObjectLifecycle::Closed;
-                    changed.push(entry);
-                }
-                RuntimeObjectLifecycle::Closed | RuntimeObjectLifecycle::Quarantined
-                    if !is_root => {}
-                lifecycle => {
-                    return Err(RuntimeObjectTableError::InvalidLifecycle {
-                        object_id: target_id,
-                        lifecycle,
-                    });
-                }
-            }
-        }
-        for entry in &changed {
+        self.update_close_cascade_lifecycle(object_id, generation, RuntimeObjectLifecycle::Closed)
+    }
+
+    fn update_close_cascade_lifecycle(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        lifecycle: RuntimeObjectLifecycle,
+    ) -> Result<Vec<RuntimeObjectEntry>, RuntimeObjectTableError> {
+        // 全対象を同じclose条件で検証し、失敗時は一件も変更しない。
+        let mut changed = self.close_cascade_entries(object_id, generation)?;
+        for entry in &mut changed {
+            entry.lifecycle = lifecycle;
             self.entries.insert(entry.object_id, entry.clone());
+            if lifecycle == RuntimeObjectLifecycle::Closed {
+                self.object_close_txn
+                    .clear_dvr_notifier_registration(entry.object_id);
+            }
         }
         Ok(changed)
     }
@@ -650,20 +872,73 @@ impl RuntimeObjectTable {
             .any(|(id, gen)| self.object_close_txn.has_active_cleanup_attempt(id, gen)))
     }
 
+    /// 物理owner lossは公開LNBの物理cleanupとcallback解除を含むため、
+    /// 別試行が実行中・隔離中でない場合に限り同じ親の回収義務へ移管できる。
+    fn can_adopt_owner_loss_lnb(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        entry: &RuntimeObjectEntry,
+    ) -> bool {
+        entry.object_kind == AidlObjectKind::Lnb
+            && entry.owner
+                == RuntimeOwnerRelation::Frontend {
+                    frontend: object_id,
+                    generation,
+                }
+            && matches!(
+                entry.lifecycle,
+                RuntimeObjectLifecycle::Closing { .. }
+                    | RuntimeObjectLifecycle::CleanupPending { .. }
+            )
+            && !self
+                .object_close_txn
+                .has_active_cleanup_attempt(entry.object_id, entry.generation)
+            && self
+                .object_close_txn
+                .quarantine_cleanup_status(entry.object_id, entry.generation)
+                .is_none()
+    }
+
+    pub(crate) fn owner_loss_lnb_cleanup_obligations(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Vec<AidlObjectId> {
+        if !self.entries.get(&object_id).is_some_and(|entry| {
+            entry.generation == generation && entry.object_kind == AidlObjectKind::Frontend
+        }) {
+            return Vec::new();
+        }
+        self.object_close_txn
+            .outstanding_obligation_keys()
+            .filter_map(|(id, gen)| {
+                let entry = self.entries.get(&id)?;
+                (entry.generation == gen
+                    && self.can_adopt_owner_loss_lnb(object_id, generation, entry))
+                .then_some(id)
+            })
+            .collect()
+    }
+
     fn has_descendant_outstanding_cleanup(
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
+        adopted: &[AidlObjectId],
     ) -> bool {
         self.descendant_object_keys(object_id, generation)
             .into_iter()
-            .any(|(id, gen)| self.object_close_txn.has_outstanding_obligation(id, gen))
+            .any(|(id, gen)| {
+                self.object_close_txn.has_outstanding_obligation(id, gen) && !adopted.contains(&id)
+            })
     }
 
     pub(crate) fn has_related_outstanding_cleanup(
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
+        adopted: &[AidlObjectId],
     ) -> Result<bool, RuntimeObjectTableError> {
         self.entry_checked_any(object_id, generation)?;
         // 独立した義務がある子は未実行の祖先を待たない。祖先の物理実行との
@@ -673,12 +948,14 @@ impl RuntimeObjectTable {
             .object_close_txn
             .has_outstanding_obligation(object_id, generation)
         {
-            return Ok(self.has_descendant_outstanding_cleanup(object_id, generation));
+            return Ok(self.has_descendant_outstanding_cleanup(object_id, generation, adopted));
         }
         Ok(self
             .related_cleanup_keys(object_id, generation, false)?
             .into_iter()
-            .any(|(id, gen)| self.object_close_txn.has_outstanding_obligation(id, gen)))
+            .any(|(id, gen)| {
+                self.object_close_txn.has_outstanding_obligation(id, gen) && !adopted.contains(&id)
+            }))
     }
 
     fn ancestor_object_keys(
@@ -767,7 +1044,7 @@ impl RuntimeObjectTable {
     }
 
     /// 隔離対象を変更せず全件検証する。後続の権限発行が失敗しても状態を変えない。
-    pub(crate) fn quarantine_candidate_entries(
+    fn quarantine_candidate_entries(
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
@@ -797,20 +1074,38 @@ impl RuntimeObjectTable {
         Ok(entries)
     }
 
-    pub(crate) fn begin_quarantine_cleanup(
+    fn begin_quarantine_cleanup(
         &mut self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-        notifier_candidates: impl IntoIterator<Item = (AidlObjectId, AidlObjectGeneration)>,
+        adopted: &[AidlObjectId],
     ) -> Result<Vec<RuntimeObjectEntry>, RuntimeObjectTableError> {
         // 前検証・権限発行・lifecycle確定を同一runtime lockで実行する。
-        let entries = self.quarantine_candidate_entries(object_id, generation)?;
-        let lifecycle = self.entry_checked_any(object_id, generation)?.lifecycle;
-        // 子objectの独立したcleanup権限を上書きしてはならない。
+        let mut entries = self.quarantine_candidate_entries(object_id, generation)?;
+        let root = self.entry_checked_any(object_id, generation)?;
+        let lifecycle = root.lifecycle;
+        // 候補を再列挙せず、渡されたIDだけを現行の回収義務と照合する。
+        // 別owner・世代違い・実行中の義務を誤って移管しない。
+        for &id in adopted {
+            if root.object_kind != AidlObjectKind::Frontend
+                || !self.entries.get(&id).is_some_and(|entry| {
+                    self.object_close_txn
+                        .has_outstanding_obligation(id, entry.generation)
+                        && self.can_adopt_owner_loss_lnb(object_id, generation, entry)
+                })
+            {
+                return Err(RuntimeObjectTableError::InvalidLifecycle {
+                    object_id,
+                    lifecycle,
+                });
+            }
+        }
+        // 実行中または独立した回収の必要な子の権限を上書きしない。
         for (child_id, child_generation) in self.descendant_object_keys(object_id, generation) {
             if self
                 .object_close_txn
                 .has_outstanding_obligation(child_id, child_generation)
+                && !adopted.contains(&child_id)
             {
                 return Err(RuntimeObjectTableError::InvalidLifecycle {
                     object_id: child_id,
@@ -821,17 +1116,23 @@ impl RuntimeObjectTable {
             }
         }
         // 識別子枯渇・先行権限競合による失敗を、破壊的mutationより先に確定する。
+        let notifier_candidates = entries
+            .iter()
+            .filter(|entry| entry.object_kind == AidlObjectKind::Dvr)
+            .map(|entry| (entry.object_id, entry.generation));
         self.object_close_txn
             .begin_quarantined_cleanup(object_id, generation, notifier_candidates)
             .map_err(|error| Self::close_txn_error(object_id, lifecycle, error))?;
         // 全entryを検証済みのため、ここからは失敗するlookupを行わない。
-        let mut changed = Vec::with_capacity(entries.len());
-        for mut entry in entries {
+        for &id in adopted {
+            self.object_close_txn
+                .adopt_cleanup_obligation(object_id, id);
+        }
+        for entry in &mut entries {
             entry.lifecycle = RuntimeObjectLifecycle::Quarantined;
             self.entries.insert(entry.object_id, entry.clone());
-            changed.push(entry);
         }
-        Ok(changed)
+        Ok(entries)
     }
 
     /// 物理回収完了時の全子孫状態を、未完義務を消す前に検証する。
@@ -869,6 +1170,7 @@ impl RuntimeObjectTable {
             let entry = self.entry_mut_checked_any(id, gen)?;
             if entry.lifecycle == RuntimeObjectLifecycle::Quarantined {
                 entry.lifecycle = RuntimeObjectLifecycle::Closed;
+                self.object_close_txn.clear_dvr_notifier_registration(id);
             }
         }
         Ok(())
@@ -878,7 +1180,10 @@ impl RuntimeObjectTable {
         &mut self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-        pending: &[(AidlObjectId, AidlObjectGeneration)],
+        pending: &[(
+            (AidlObjectId, AidlObjectGeneration),
+            crate::object_close_txn::DvrNotifierStopConfirmation,
+        )],
     ) -> Result<bool, RuntimeObjectTableError> {
         let lifecycle = self.entry_checked_any(object_id, generation)?.lifecycle;
         if lifecycle != RuntimeObjectLifecycle::Quarantined {
@@ -909,6 +1214,39 @@ impl RuntimeObjectTable {
             .register_dvr_notifier(object_id, generation)
     }
 
+    #[cfg(test)]
+    pub(crate) fn dvr_notifier_registration_count(&self) -> usize {
+        self.object_close_txn.dvr_notifier_registration_count()
+    }
+
+    pub(crate) fn dvr_notifier_cleanup_release(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Result<crate::WorkerReaperRelease, HalError> {
+        self.entry_checked_any(object_id, generation)
+            .map_err(crate::error_mapping::object_table_error_to_hal)?;
+        self.object_close_txn
+            .dvr_notifier_cleanup_release(object_id)
+    }
+
+    pub(crate) fn matches_dvr_notifier_stop_identity(
+        &self,
+        evidence: &crate::object_close_txn::DvrNotifierStopIdentity,
+    ) -> bool {
+        self.object_close_txn
+            .matches_dvr_notifier_stop_identity(evidence)
+    }
+
+    pub(crate) fn record_dvr_notifier_join_failure(
+        &mut self,
+        registration: &DvrNotifierStart,
+        error: HalError,
+    ) {
+        self.object_close_txn
+            .record_dvr_notifier_join_failure(registration, error)
+    }
+
     pub(crate) fn finish_dvr_notifier_join(
         &mut self,
         registration: &DvrNotifierStart,
@@ -920,7 +1258,7 @@ impl RuntimeObjectTable {
         let (object_id, generation) = registration.key();
         self.notify_supervised_dvr_joined(object_id, generation)?;
         self.object_close_txn
-            .clear_dvr_notifier_registration(object_id);
+            .record_dvr_notifier_released(registration);
         Ok(())
     }
 
@@ -997,16 +1335,58 @@ impl RuntimeObjectTable {
             .collect()
     }
 
-    pub(crate) fn quarantine_cleanup_is_supervised(
+    /// 物理cleanup commandのfenceは祖先ではなく、発行元の隔離義務そのものを照合する。
+    pub(crate) fn quarantine_cleanup_root_is_awaiting_report(
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-    ) -> Option<bool> {
+    ) -> bool {
+        self.entry_checked_any(object_id, generation).is_ok()
+            && self
+                .object_close_txn
+                .quarantine_cleanup_status(object_id, generation)
+                == Some(QuarantineCleanupStatus::AwaitingReport)
+    }
+
+    pub(crate) fn quarantine_unconfirmed_notifiers(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Vec<(AidlObjectId, AidlObjectGeneration)> {
+        self.object_close_txn
+            .quarantine_unconfirmed_notifiers(object_id, generation)
+    }
+
+    pub(crate) fn quarantine_notifier_needs_confirmation(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        notifier: (AidlObjectId, AidlObjectGeneration),
+    ) -> bool {
+        self.object_close_txn
+            .quarantine_notifier_needs_confirmation(object_id, generation, notifier)
+    }
+
+    pub(crate) fn confirm_quarantine_notifier_stop(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        notifier: (AidlObjectId, AidlObjectGeneration),
+    ) {
+        self.object_close_txn
+            .confirm_quarantine_notifier_stop(object_id, generation, notifier);
+    }
+
+    pub(crate) fn quarantine_cleanup_status(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Option<QuarantineCleanupStatus> {
         let mut entry = self.entry_checked_any(object_id, generation).ok()?;
         loop {
             if let Some(supervised) = self
                 .object_close_txn
-                .quarantine_cleanup_is_supervised(entry.object_id, entry.generation)
+                .quarantine_cleanup_status(entry.object_id, entry.generation)
             {
                 return Some(supervised);
             }
@@ -1100,15 +1480,12 @@ impl RuntimeObjectTable {
         &self,
         kind: AidlObjectKind,
         ledger_id: LedgerId,
-    ) -> Option<RuntimeObjectEntry> {
-        self.entries
-            .values()
-            .find(|entry| {
-                entry.object_kind == kind
-                    && entry.ledger_id == ledger_id
-                    && !matches!(entry.lifecycle, RuntimeObjectLifecycle::Closed)
-            })
-            .cloned()
+    ) -> Option<&RuntimeObjectEntry> {
+        self.entries.values().find(|entry| {
+            entry.object_kind == kind
+                && entry.ledger_id == ledger_id
+                && !matches!(entry.lifecycle, RuntimeObjectLifecycle::Closed)
+        })
     }
 
     pub(crate) fn active_diagnostic_snapshots(&self) -> Vec<RuntimeObjectDiagnosticSnapshot> {
@@ -1119,18 +1496,22 @@ impl RuntimeObjectTable {
             .collect()
     }
 
-    pub fn active_public_runtime_ids(&self, kind: AidlObjectKind) -> Vec<LedgerId> {
+    pub(crate) fn active_public_runtime_ids(
+        &self,
+        kind: AidlObjectKind,
+    ) -> impl Iterator<Item = LedgerId> + '_ {
         self.entries
             .values()
-            .filter(|entry| {
+            .filter(move |entry| {
                 entry.object_kind == kind
                     && !matches!(entry.lifecycle, RuntimeObjectLifecycle::Closed)
             })
             .map(|entry| entry.ledger_id)
-            .collect()
     }
 
     pub fn clear(&mut self) {
+        self.domain_cleanup_identity =
+            crate::object_domain_cleanup::ObjectDomainCleanupIdentity::new();
         self.entries.clear();
         self.object_close_txn.clear();
     }
@@ -1335,7 +1716,7 @@ mod qg_object_lifecycle_tests {
             ))
             .expect("子登録");
         table.object_close_txn.exhaust_cleanup_ids_for_test();
-        assert!(table.begin_quarantine_cleanup(id, generation, []).is_err());
+        assert!(table.begin_quarantine_cleanup(id, generation, &[]).is_err());
         for target in [id, AidlObjectId(992)] {
             assert_eq!(
                 table.entry(target).unwrap().lifecycle,
@@ -1346,6 +1727,154 @@ mod qg_object_lifecycle_tests {
         assert!(!table
             .object_close_txn
             .has_outstanding_obligation(id, generation));
+    }
+
+    #[test]
+    fn quarantine_adopts_only_pending_owned_lnb_after_parent_authority() {
+        let parent = AidlObjectId(993);
+        let child = AidlObjectId(994);
+        let peer = AidlObjectId(995);
+        let generation = AidlObjectGeneration(1);
+        for authority_exhausted in [false, true] {
+            let mut table = RuntimeObjectTable::default();
+            table
+                .insert(entry(
+                    AidlObjectKind::Frontend,
+                    parent.0,
+                    parent.0,
+                    RuntimeOwnerRelation::Root,
+                ))
+                .unwrap();
+            for id in [child, peer] {
+                table
+                    .insert(entry(
+                        AidlObjectKind::Lnb,
+                        id.0,
+                        id.0,
+                        RuntimeOwnerRelation::Root,
+                    ))
+                    .unwrap();
+                let (_, authority) = table
+                    .begin_close_cascade_with_cleanup_authority(
+                        id,
+                        generation,
+                        CleanupStep::StopWorker,
+                    )
+                    .unwrap();
+                let attempt = table
+                    .begin_close_cleanup_attempt(id, generation, authority)
+                    .unwrap();
+                if id == child {
+                    assert!(table
+                        .begin_quarantine_cleanup_with_owned_lnbs(
+                            parent,
+                            generation,
+                            &[(child, generation)]
+                        )
+                        .unwrap()
+                        .is_none());
+                    assert!(table
+                        .has_active_cleanup_attempt_in_cascade(parent, generation)
+                        .unwrap());
+                    assert!(table
+                        .owner_loss_lnb_cleanup_obligations(parent, generation)
+                        .is_empty());
+                    assert!(table
+                        .begin_quarantine_cleanup(parent, generation, &[child])
+                        .is_err());
+                    assert_eq!(
+                        table.entry(parent).unwrap().lifecycle,
+                        RuntimeObjectLifecycle::Live
+                    );
+                    assert!(table
+                        .object_close_txn
+                        .has_active_cleanup_attempt(child, generation));
+                }
+                table
+                    .finish_close_cleanup_attempt(
+                        id,
+                        generation,
+                        attempt,
+                        CloseCleanupAttemptOutcome::Pending {
+                            step: CleanupStep::ReleaseBackend,
+                        },
+                    )
+                    .unwrap();
+            }
+            let requested_at = std::time::Instant::now();
+            table
+                .request_cleanup_recovery(child, generation, requested_at)
+                .unwrap();
+            assert!(table
+                .owner_loss_lnb_cleanup_obligations(parent, AidlObjectGeneration(2))
+                .is_empty());
+            assert!(!table
+                .has_active_cleanup_attempt_in_cascade(parent, generation)
+                .unwrap());
+            let adopted = table.owner_loss_lnb_cleanup_obligations(parent, generation);
+            assert_eq!(adopted, [child]);
+            assert!(table
+                .begin_quarantine_cleanup(parent, generation, &[child, peer])
+                .is_err());
+            assert_eq!(
+                table.entry(parent).unwrap().lifecycle,
+                RuntimeObjectLifecycle::Live
+            );
+            assert!(table
+                .object_close_txn
+                .has_outstanding_obligation(child, generation));
+            assert!(table
+                .object_close_txn
+                .has_outstanding_obligation(peer, generation));
+            assert!(!table
+                .has_related_outstanding_cleanup(parent, generation, &adopted)
+                .unwrap());
+            if authority_exhausted {
+                table.object_close_txn.exhaust_cleanup_ids_for_test();
+            }
+            let result = table.begin_quarantine_cleanup(parent, generation, &adopted);
+            assert_eq!(result.is_err(), authority_exhausted);
+            assert_eq!(
+                table.entry(parent).unwrap().lifecycle,
+                if authority_exhausted {
+                    RuntimeObjectLifecycle::Live
+                } else {
+                    RuntimeObjectLifecycle::Quarantined
+                }
+            );
+            assert_eq!(
+                table.entry(child).unwrap().lifecycle,
+                if authority_exhausted {
+                    RuntimeObjectLifecycle::CleanupPending {
+                        step: CleanupStep::ReleaseBackend,
+                    }
+                } else {
+                    RuntimeObjectLifecycle::Quarantined
+                }
+            );
+            assert_eq!(
+                table
+                    .object_close_txn
+                    .has_outstanding_obligation(child, generation),
+                authority_exhausted
+            );
+            assert_eq!(
+                table
+                    .object_close_txn
+                    .has_outstanding_obligation(parent, generation),
+                !authority_exhausted
+            );
+            assert!(table
+                .object_close_txn
+                .has_outstanding_obligation(peer, generation));
+            let requests = table.cleanup_recovery_requests().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0].object_id,
+                if authority_exhausted { child } else { parent }
+            );
+            assert_eq!(requests[0].requested_at, requested_at);
+        }
     }
 
     #[test]
@@ -1374,7 +1903,7 @@ mod qg_object_lifecycle_tests {
             ))
             .unwrap();
         table
-            .begin_quarantine_cleanup(root, generation, [(child, generation)])
+            .begin_quarantine_cleanup(root, generation, &[])
             .unwrap();
         // 回収reportの受領前に子のlifecycle検査が失敗しても、義務は残る。
         table
@@ -1433,10 +1962,17 @@ mod qg_object_lifecycle_tests {
             ))
             .unwrap();
         table
-            .begin_quarantine_cleanup(root, generation, [(child, generation)])
+            .begin_quarantine_cleanup(root, generation, &[])
             .unwrap();
         table
-            .finish_quarantined_cleanup_report(root, generation, &[(child, generation)])
+            .finish_quarantined_cleanup_report(
+                root,
+                generation,
+                &[(
+                    (child, generation),
+                    crate::object_close_txn::DvrNotifierStopConfirmation::Confirmed,
+                )],
+            )
             .unwrap();
         table
             .entry_mut_checked_any(child, generation)
@@ -1806,7 +2342,7 @@ mod qg_object_lifecycle_tests {
             )
             .expect("親close権限発行、物理cleanupは未開始");
         assert!(table
-            .has_related_outstanding_cleanup(AidlObjectId(151), AidlObjectGeneration(1))
+            .has_related_outstanding_cleanup(AidlObjectId(151), AidlObjectGeneration(1), &[])
             .expect("親権限の検証"));
         assert_eq!(
             table.entry(AidlObjectId(151)).unwrap().lifecycle,
@@ -1864,16 +2400,16 @@ mod qg_object_lifecycle_tests {
             .begin_close_cleanup_attempt(parent, generation, parent_authority)
             .is_err());
         assert!(table
-            .has_related_outstanding_cleanup(parent, generation)
+            .has_related_outstanding_cleanup(parent, generation, &[])
             .unwrap());
         assert!(!table
-            .has_related_outstanding_cleanup(child, generation)
+            .has_related_outstanding_cleanup(child, generation, &[])
             .unwrap());
         assert!(!table
             .has_active_cleanup_attempt_in_cascade(child, generation)
             .unwrap());
         table
-            .begin_quarantine_cleanup(child, generation, [])
+            .begin_quarantine_cleanup(child, generation, &[])
             .unwrap();
         assert!(table
             .begin_close_cleanup_attempt(parent, generation, parent_authority)
@@ -2033,10 +2569,17 @@ mod qg_object_lifecycle_tests {
             ))
             .expect("DVR登録");
         table
-            .begin_quarantine_cleanup(object_id, generation, [(object_id, generation)])
+            .begin_quarantine_cleanup(object_id, generation, &[])
             .expect("隔離遷移とObjectCloseTxn未完義務を同時確定");
         assert!(!table
-            .finish_quarantined_cleanup_report(object_id, generation, &[(object_id, generation)])
+            .finish_quarantined_cleanup_report(
+                object_id,
+                generation,
+                &[(
+                    (object_id, generation),
+                    crate::object_close_txn::DvrNotifierStopConfirmation::Confirmed
+                )]
+            )
             .expect("DVR WorkerをSupervisorに移管"));
         assert!(table
             .insert(entry(
@@ -2093,7 +2636,7 @@ mod qg_object_lifecycle_tests {
             let foreign_worker = start(&mut foreign_runtime);
             runtime
                 .object_table_mut()
-                .begin_quarantine_cleanup(object_id, generation, [(object_id, generation)])
+                .begin_quarantine_cleanup(object_id, generation, &[])
                 .unwrap();
             let finish_report = |runtime: &mut crate::TunerServiceRuntime| {
                 runtime
@@ -2101,7 +2644,10 @@ mod qg_object_lifecycle_tests {
                     .finish_quarantined_cleanup_report(
                         object_id,
                         generation,
-                        &[(object_id, generation)],
+                        &[(
+                            (object_id, generation),
+                            crate::object_close_txn::DvrNotifierStopConfirmation::Confirmed,
+                        )],
                     )
                     .unwrap()
             };
@@ -2110,9 +2656,8 @@ mod qg_object_lifecycle_tests {
             }
             // 同じID・世代の別runtimeのworkerでも、こちらの隔離を完了できない。
             foreign_worker
-                .join()
+                .join(|error| panic!("unexpected notice: {error:?}"))
                 .1
-                .unwrap()
                 .finish(&mut runtime)
                 .unwrap();
             assert_eq!(
@@ -2123,14 +2668,26 @@ mod qg_object_lifecycle_tests {
                 .object_table()
                 .object_close_txn
                 .has_outstanding_obligation(object_id, generation));
-            worker.join().1.unwrap().finish(&mut runtime).unwrap();
+            worker
+                .join(|error| panic!("unexpected notice: {error:?}"))
+                .1
+                .finish(&mut runtime)
+                .unwrap();
             if !report_first {
+                assert_eq!(runtime.object_table().dvr_notifier_registration_count(), 1);
+                assert!(matches!(
+                    runtime
+                        .object_table()
+                        .dvr_notifier_cleanup_release(object_id, generation),
+                    Ok(crate::WorkerReaperRelease::Released(Some(_)))
+                ));
                 assert!(finish_report(&mut runtime));
             }
             assert_eq!(
                 runtime.object_table().entry(object_id).unwrap().lifecycle,
                 RuntimeObjectLifecycle::Closed
             );
+            assert_eq!(runtime.object_table().dvr_notifier_registration_count(), 0);
             assert!(!runtime
                 .object_table()
                 .object_close_txn

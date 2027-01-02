@@ -10,6 +10,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct FrontendRuntimeId(pub i32);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct LnbRuntimeId(pub i32);
+
 pub const TUNER_SERVICE_NAME: &str = "android.hardware.tv.tuner.ITuner/default";
 /// LineageOS 22.1 / Android 15のTRM資源handleでは、資源IDの下位8ビットを保持する。
 pub const ANDROID15_TRM_RESOURCE_ID_MAX: i32 = 0xff;
@@ -383,10 +389,61 @@ pub fn fail_after_cleanup<T>(
     ))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum FrontendBackendKind {
     Px4CharDevice,
     LinuxDvb,
+}
+
+/// OSに渡せない空パスとNULを含むパスを除外する。実在性やアクセス権の確認は行わない。
+pub fn device_path_has_valid_bytes(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    !bytes.is_empty() && !bytes.contains(&0)
+}
+
+/// OSに渡す機器nodeの生の最終成分を検査する。Pathの成分正規化で末尾の区切りや点を失わない。
+pub fn device_node_path_has_valid_bytes(path: &Path) -> bool {
+    device_path_has_valid_bytes(path)
+        && path
+            .as_os_str()
+            .as_encoded_bytes()
+            .rsplit(|byte| *byte == b'/')
+            .next()
+            .is_some_and(|last| !last.is_empty() && last != b"." && last != b"..")
+}
+
+/// 起動時に取得した物理基板の識別子。表示名ではなく機器種別と非損失パスで照合する。
+/// 空またはNULを含む物理パスは構築できない。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_common::{FrontendBackendKind, LnbPhysicalRailKey};
+/// let _ = LnbPhysicalRailKey { backend: FrontendBackendKind::LinuxDvb, physical_device_identity: std::path::PathBuf::new() };
+/// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_common::LnbPhysicalRailKey;
+/// fn alter(mut key: LnbPhysicalRailKey) {
+///     key.physical_device_identity = std::path::PathBuf::new();
+/// }
+/// ```
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct LnbPhysicalRailKey {
+    backend: FrontendBackendKind,
+    physical_device_identity: PathBuf,
+}
+
+impl LnbPhysicalRailKey {
+    pub fn new(backend: FrontendBackendKind, physical_device_identity: PathBuf) -> Option<Self> {
+        if !device_path_has_valid_bytes(&physical_device_identity) {
+            return None;
+        }
+        Some(Self {
+            backend,
+            physical_device_identity,
+        })
+    }
+
+    pub fn backend(&self) -> FrontendBackendKind {
+        self.backend
+    }
 }
 
 impl FrontendBackendKind {
@@ -578,6 +635,10 @@ pub enum WorkerCleanupFailureKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HalError {
     LockPoisoned(LockPoisonDiagnostic),
+    CleanupDiagnosticLockPoisoned {
+        poison: LockPoisonDiagnostic,
+        record_failure_count: u64,
+    },
     QueueEpochLockPoisoned {
         dvr_id: Option<i32>,
         poison: LockPoisonDiagnostic,
@@ -802,6 +863,7 @@ impl fmt::Display for HalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HalError::LockPoisoned(poison) => write!(f, "ロックが汚染されています: {poison:?}"),
+            HalError::CleanupDiagnosticLockPoisoned { poison, record_failure_count } => write!(f, "後片付け診断ロックが汚染されています: {poison:?} 記録失敗回数={record_failure_count}"),
             HalError::QueueEpochLockPoisoned { dvr_id, poison } => write!(f, "DVRキューエポックのロックが汚染されています: DVR ID={dvr_id:?} {poison:?}"),
             HalError::ServiceRuntimeLockPoisoned { operation } => {
                 write!(
@@ -952,6 +1014,7 @@ impl std::error::Error for HalError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FmqFailureKind {
+    ReadAvailabilityFailed,
     WriteFailed,
     ShortWrite,
     EventFlagWakeFailed,
@@ -965,6 +1028,26 @@ mod tests {
         let mut p = [seed; TS_PACKET_SIZE];
         p[0] = 0x47;
         p
+    }
+
+    #[test]
+    fn device_node_requires_raw_terminal_component_but_board_identity_does_not() {
+        let base = Path::new("/dev/dvb/adapter0/frontend0");
+        assert!(device_node_path_has_valid_bytes(base));
+        for suffix in ["/", "//", "/.", "/.//.", "/.."] {
+            let mut raw = base.as_os_str().to_owned();
+            raw.push(suffix);
+            let path = Path::new(&raw);
+            assert!(!device_node_path_has_valid_bytes(path));
+            assert!(device_path_has_valid_bytes(path));
+            assert!(
+                LnbPhysicalRailKey::new(FrontendBackendKind::LinuxDvb, path.to_path_buf())
+                    .is_some()
+            );
+        }
+        for path in ["", "/", ".", "..", "/dev/invalid\0node"] {
+            assert!(!device_node_path_has_valid_bytes(Path::new(path)));
+        }
     }
 
     #[test]

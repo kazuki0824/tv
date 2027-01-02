@@ -541,7 +541,8 @@ impl DemuxRuntimeError {
     pub const fn queue_runtime_error(id: i32, error: QueueRuntimeError) -> Self {
         match error.kind {
             QueueRuntimeErrorKind::GateLockPoisoned { .. }
-            | QueueRuntimeErrorKind::EpochLockPoisoned(_) => Self {
+            | QueueRuntimeErrorKind::EpochLockPoisoned(_)
+            | QueueRuntimeErrorKind::ReadAvailabilityFailed => Self {
                 kind: DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(error),
                 id: Some(id),
             },
@@ -4173,6 +4174,46 @@ impl DemuxRuntime {
     ) -> Result<super::generation_boundary::StreamBoundaryReport, DemuxRuntimeError> {
         let prepared = self.prepare_stream_boundary(reason)?;
         self.commit_stream_boundary(prepared)
+    }
+
+    /// 旧frontendの世代を遮断した後、未解除の接続から古い出力が残らないことを照合する。
+    pub fn old_stream_outputs_fenced(&self) -> Result<bool, DemuxRuntimeError> {
+        if self.filters.is_empty() && self.dvrs.is_empty() {
+            return Ok(self.filter_producer_gates.is_empty()
+                && self.filter_queue_runtimes.is_empty()
+                && self.dvr_queue_runtimes.is_empty());
+        }
+        if self.state != DemuxRuntimeState::Quarantined {
+            return Ok(false);
+        }
+        let mut fenced = self.filters.iter().all(|(id, filter)| {
+            self.filter_producer_gates.contains_key(id)
+                && (!filter.queue_present() || self.filter_queue_runtimes.contains_key(id))
+        }) && self
+            .dvrs
+            .iter()
+            .all(|(id, dvr)| dvr.buffer_size() <= 0 || self.dvr_queue_runtimes.contains_key(id));
+        for (id, gate) in &self.filter_producer_gates {
+            fenced &= gate
+                .is_closed_and_drained()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
+        }
+        for (id, queue) in &self.filter_queue_runtimes {
+            fenced &= queue
+                .available_to_read()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?
+                == 0;
+        }
+        for (id, queue) in &self.dvr_queue_runtimes {
+            fenced &= queue
+                .dvr_protocol_closed_and_drained()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
+            fenced &= queue
+                .available_to_read()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?
+                == 0;
+        }
+        Ok(fenced)
     }
 
     pub fn quarantine_runtime_from_typed_request(

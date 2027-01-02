@@ -94,6 +94,7 @@ pub fn failure_domain(error: &HalError) -> RuntimeFailureDomain {
         HalError::Internal { .. }
         | HalError::QueueEpochLockPoisoned { .. }
         | HalError::LockPoisoned(_)
+        | HalError::CleanupDiagnosticLockPoisoned { .. }
         | HalError::WorkerLockPoisoned { .. }
         | HalError::WorkerReaperPanicked
         | HalError::WorkerReaperUnavailable

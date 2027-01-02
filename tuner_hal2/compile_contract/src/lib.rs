@@ -6,7 +6,8 @@ use maleicacid_tuner_hal2_control_core::{
 };
 #[cfg(test)]
 use maleicacid_tuner_hal2_device::{
-    FrontendLivePumpOwner, FrontendWorkerStopTicket, PreparedFrontendLivePump,
+    FrontendLivePumpOwner, FrontendWorkerPreparedSubmitTicket, FrontendWorkerStopTicket,
+    PreparedFrontendLivePump,
 };
 
 #[test]
@@ -23,6 +24,7 @@ fn prepared_frontend_live_pump_is_opaque_single_use_contract() {
 #[test]
 fn frontend_worker_stop_ticket_is_opaque_single_use_contract() {
     static_assertions::assert_not_impl_any!(FrontendWorkerStopTicket: Clone, Copy);
+    static_assertions::assert_not_impl_any!(FrontendWorkerPreparedSubmitTicket: Clone, Copy);
 }
 
 #[test]
@@ -45,4 +47,6 @@ fn worker_reaper_reservation_is_opaque_single_use_contract() {
 
     let _: fn(&Queue, Reservation) -> Result<(), HalError> = release_by_value;
     let _: fn(&Queue, Reservation) -> Result<Update, HalError> = transfer_by_value;
+    let _: fn(&Queue, &u32) -> Result<Option<u32>, HalError> = Queue::pending_value;
+    let _: fn(&mut Reservation, u32) -> Result<(), HalError> = Reservation::update_group_value;
 }

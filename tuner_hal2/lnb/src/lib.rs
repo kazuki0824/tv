@@ -1,28 +1,22 @@
 mod apply_txn;
 mod lifecycle_txn;
+mod rail_registry;
 mod runtime;
 
-pub use apply_txn::{
-    apply_lnb_state_with_txn, finish_lnb_state_apply, prepare_fixed_power_off_recovery,
-    prepare_lnb_state_apply, prepare_public_lnb_voltage_apply, LnbApplyOutcome, LnbApplyStep,
-    PreparedLnbStateApply,
-};
-pub use lifecycle_txn::{
-    close_lnb_lifecycle, finish_lnb_close, prepare_lnb_close, record_lnb_drop_leak_lifecycle,
-    LnbLifecycleOutcome, LnbLifecycleOutcomeReason, LnbLifecycleReason, LnbLifecycleStep,
-    PreparedLnbClose,
+pub use apply_txn::PreparedLnbStateApply;
+pub use lifecycle_txn::{LnbLifecycleReason, PreparedLnbClose};
+pub use rail_registry::{
+    FixedPowerBeginReservation, FixedPowerLeaseAcquisition, FixedPowerLeaseIdentity,
+    FixedPowerLeaseRelease, FixedPowerLeaseRetention, LnbCompletionFailure, LnbRailRegistry,
 };
 pub use runtime::{
-    LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbRuntime,
-    LnbRuntimeState, LnbTone, LnbVoltage,
+    LnbBackendApplyOutcome, LnbElectricalState, LnbRuntime, LnbRuntimeState, LnbTone, LnbVoltage,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LnbFailureKind {
     InvalidState,
     BackendApplyFailed,
-    DiseqcInvalidMessage,
-    DiseqcUnsupported,
     GenerationOverflow,
     DropWithoutClose,
 }
@@ -31,13 +25,8 @@ pub enum LnbFailureKind {
 pub enum LnbFailureStep {
     ValidateState,
     MarkClosing,
-    BuildSafeState,
     AdvanceGeneration,
     ApplyBackend,
-    CommitRegistry,
-    ClearRuntimeCallbackState,
-    SendDiseqc,
-    CommitClosed,
     DropLeakRecord,
 }
 

@@ -8,7 +8,7 @@ use binder::BinderFeatures;
 use maleicacid_tuner_hal2_common::os_abi::{last_errno, raw_ioctl_ptr};
 use maleicacid_tuner_hal2_common::{
     japan_isdbt_frequency_contract_range_hz, FrontendBackendKind, FrontendSystem, HalError,
-    HalErrorDetail, ANDROID15_TRM_RESOURCE_ID_MAX, TUNER_SERVICE_NAME,
+    HalErrorDetail, LnbPhysicalRailKey, ANDROID15_TRM_RESOURCE_ID_MAX, TUNER_SERVICE_NAME,
 };
 use maleicacid_tuner_hal2_device::dvb::{
     DtvProperties, DtvProperty, DtvPropertyBuffer, DtvPropertyUnion, DvbFrontendInfo,
@@ -113,6 +113,18 @@ fn probe_lnb_profile_for_frontend(
         }
         FrontendBackendKind::LinuxDvb => LnbRegistryProfile::EarthPt1FixedLnb,
     })
+}
+
+fn lnb_board_key(
+    profile: LnbRegistryProfile,
+    identity: &std::path::Path,
+) -> Option<LnbPhysicalRailKey> {
+    let backend = match profile {
+        LnbRegistryProfile::Px4Device15VOnly => FrontendBackendKind::Px4CharDevice,
+        LnbRegistryProfile::EarthPt1FixedLnb => FrontendBackendKind::LinuxDvb,
+        LnbRegistryProfile::NoPower => return None,
+    };
+    LnbPhysicalRailKey::new(backend, identity.to_path_buf())
 }
 
 fn probe_satellite_power_topology(
@@ -390,8 +402,15 @@ fn dvb_physical_device_identity(adapter: i32, frontend_index: i32) -> Result<Pat
     let path = PathBuf::from(format!(
         "/sys/class/dvb/dvb{adapter}.frontend{frontend_index}/device"
     ));
-    std::fs::canonicalize(&path)
-        .map_err(|error| probe_io_error("dvb", "物理device解決", &path, error))
+    physical_device_identity("dvb", &path)
+}
+
+fn physical_device_identity(
+    backend: &'static str,
+    path: &std::path::Path,
+) -> Result<PathBuf, HalError> {
+    std::fs::canonicalize(path)
+        .map_err(|error| probe_io_error(backend, "物理device解決", path, error))
 }
 
 fn systems_from_dvb_delsys_buffer(buffer: DtvPropertyBuffer) -> Vec<FrontendSystem> {
@@ -522,11 +541,12 @@ fn collect_px4_probe_candidates(
     candidates
 }
 
-fn probe_frontends() -> Vec<FrontendProbeOutcome> {
-    let mut outcomes = Vec::new();
-    let mut frontend_ids = FrontendIdAllocator::default();
-
-    let px4_candidates = collect_px4_probe_candidates(std::path::Path::try_exists, &mut outcomes);
+fn append_px4_probe_outcomes(
+    px4_candidates: Vec<(i32, PathBuf, String)>,
+    frontend_ids: &mut FrontendIdAllocator,
+    outcomes: &mut Vec<FrontendProbeOutcome>,
+    mut resolve_physical_device: impl FnMut(&std::path::Path) -> Result<PathBuf, HalError>,
+) {
     for (unit, path, name) in px4_candidates {
         for system in px4_frontend_systems(unit, &name) {
             let Some(capability) = px4_capability(unit, &name, system) else {
@@ -537,6 +557,31 @@ fn probe_frontends() -> Vec<FrontendProbeOutcome> {
                 });
                 continue;
             };
+            let lnb_profile = probe_lnb_profile_for_frontend(
+                FrontendBackendKind::Px4CharDevice,
+                system,
+                &path,
+                Some(&name),
+            );
+            let lnb_physical_key = match lnb_profile {
+                Some(profile @ LnbRegistryProfile::Px4Device15VOnly) => {
+                    // 採用driverのpx4video class nodeは同じ基板groupのdeviceを親にする。
+                    // 番号の近さではなく実device識別子から給電レールを確定する。
+                    let identity_path = PathBuf::from(format!("/sys/class/px4/{name}/device"));
+                    match resolve_physical_device(&identity_path) {
+                        Ok(identity) => lnb_board_key(profile, &identity),
+                        Err(error) => {
+                            outcomes.push(FrontendProbeOutcome::DeviceProbeFailed {
+                                backend: FrontendBackendKind::Px4CharDevice,
+                                path: path.clone(),
+                                error,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                _ => None,
+            };
             let Some(frontend_id) = frontend_ids.allocate() else {
                 outcomes.push(FrontendProbeOutcome::CapabilitySuppressed {
                     backend: FrontendBackendKind::Px4CharDevice,
@@ -545,23 +590,28 @@ fn probe_frontends() -> Vec<FrontendProbeOutcome> {
                 });
                 continue;
             };
-            let lnb_profile = probe_lnb_profile_for_frontend(
-                FrontendBackendKind::Px4CharDevice,
-                system,
-                &path,
-                Some(&name),
-            );
             outcomes.push(FrontendProbeOutcome::Available {
                 id: frontend_id,
                 backend: FrontendBackendKind::Px4CharDevice,
                 system,
                 path: path.clone(),
+                lnb_physical_key,
                 lnb_profile,
                 satellite_power_topology: probe_satellite_power_topology(system, lnb_profile),
                 capability,
             });
         }
     }
+}
+
+fn probe_frontends() -> Vec<FrontendProbeOutcome> {
+    let mut outcomes = Vec::new();
+    let mut frontend_ids = FrontendIdAllocator::default();
+
+    let px4_candidates = collect_px4_probe_candidates(std::path::Path::try_exists, &mut outcomes);
+    append_px4_probe_outcomes(px4_candidates, &mut frontend_ids, &mut outcomes, |path| {
+        physical_device_identity("px4", path)
+    });
 
     let mut dvb_candidates = Vec::new();
     for adapter in 0..16 {
@@ -630,7 +680,11 @@ fn probe_frontends() -> Vec<FrontendProbeOutcome> {
             path,
             ..
         } = candidate;
-        let Some(exclusive_group_id) = group_ids.get(&(adapter, frontend_index)).copied() else {
+        let Some((exclusive_group_id, topology_key)) = group_ids
+            .get(&(adapter, frontend_index))
+            .copied()
+            .zip(topology_keys.get(&(adapter, frontend_index)))
+        else {
             outcomes.push(FrontendProbeOutcome::CapabilitySuppressed {
                 backend: FrontendBackendKind::LinuxDvb,
                 path,
@@ -670,11 +724,15 @@ fn probe_frontends() -> Vec<FrontendProbeOutcome> {
                             });
                             continue;
                         };
+                        let lnb_physical_key = lnb_profile.and_then(|profile| {
+                            lnb_board_key(profile, &topology_key.physical_device_identity)
+                        });
                         outcomes.push(FrontendProbeOutcome::Available {
                             id: frontend_id,
                             backend: FrontendBackendKind::LinuxDvb,
                             system: variant.system,
                             path: path.clone(),
+                            lnb_physical_key,
                             lnb_profile,
                             satellite_power_topology: probe_satellite_power_topology(
                                 variant.system,
@@ -787,7 +845,10 @@ pub fn run_service() {
     }
     binder::ProcessState::join_thread_pool();
     monitor.request_stop();
-    match monitor.join() {
+    match monitor.join(|failure| {
+        log::error!("ServiceCritical監視workerのjoin観測に失敗しました: {failure:?}");
+        std::process::exit(1);
+    }) {
         maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::Normal(())
         | maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult::StopRequested => {}
         terminal => {
@@ -990,6 +1051,76 @@ mod tests {
     }
 
     #[test]
+    fn px4_failed_physical_identity_does_not_consume_frontend_id() {
+        let beyond_capacity = ANDROID15_TRM_RESOURCE_ID_MAX + 2;
+        for (count, fail_first) in [(2, true), (beyond_capacity, true), (beyond_capacity, false)] {
+            let candidates = (0..count)
+                .map(|unit| {
+                    let name = format!("px4video{unit}");
+                    (unit, PathBuf::from(format!("/dev/{name}")), name)
+                })
+                .collect();
+            let mut ids = FrontendIdAllocator::default();
+            let mut outcomes = Vec::new();
+            append_px4_probe_outcomes(candidates, &mut ids, &mut outcomes, |path| {
+                if fail_first && path == std::path::Path::new("/sys/class/px4/px4video0/device") {
+                    return Err(probe_io_error(
+                        "px4",
+                        "物理device解決",
+                        path,
+                        std::io::Error::from(std::io::ErrorKind::NotFound),
+                    ));
+                }
+                Ok(path.to_path_buf())
+            });
+            let available: Vec<_> = outcomes
+                .iter()
+                .filter_map(|outcome| match outcome {
+                    FrontendProbeOutcome::Available { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            let expected_count =
+                (count - i32::from(fail_first)).min(ANDROID15_TRM_RESOURCE_ID_MAX + 1);
+            assert_eq!(
+                available,
+                (0..expected_count)
+                    .map(FrontendRuntimeId)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .filter(|outcome| matches!(
+                        outcome,
+                        FrontendProbeOutcome::DeviceProbeFailed { .. }
+                    ))
+                    .count(),
+                usize::from(fail_first)
+            );
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .filter(|outcome| matches!(
+                        outcome,
+                        FrontendProbeOutcome::CapabilitySuppressed {
+                            reason: CapabilitySuppressionReason::RuntimeCapacityExhausted,
+                            ..
+                        }
+                    ))
+                    .count(),
+                usize::try_from(count - i32::from(fail_first) - expected_count).unwrap()
+            );
+            // DVB側も同じ採番器から次の公開IDを取得する。
+            assert_eq!(
+                ids.allocate(),
+                (expected_count <= ANDROID15_TRM_RESOURCE_ID_MAX)
+                    .then_some(FrontendRuntimeId(expected_count))
+            );
+        }
+    }
+
+    #[test]
     fn frontend_id_allocator_stays_within_android15_resource_handle_domain() {
         let mut allocator = FrontendIdAllocator::default();
         for expected in 0..=ANDROID15_TRM_RESOURCE_ID_MAX {
@@ -1076,6 +1207,59 @@ mod tests {
 
         assert_eq!(group_ids[&(0, 0)], group_ids[&(1, 0)]);
         assert_ne!(group_ids[&(0, 0)], group_ids[&(2, 0)]);
+    }
+
+    #[test]
+    fn physical_lnb_board_key_is_not_the_independent_stream_key() {
+        let profile = LnbRegistryProfile::EarthPt1FixedLnb;
+        let candidates = (0..8)
+            .map(|adapter| {
+                candidate(
+                    adapter,
+                    if adapter % 2 == 0 {
+                        "/sys/devices/pt1-a"
+                    } else {
+                        "/sys/devices/pt1-b"
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let topology = earth_pt1_verified_topology_keys(&candidates);
+        assert_eq!(topology.len(), 8);
+        assert_ne!(topology[&(0, 0)], topology[&(2, 0)]);
+        assert_eq!(
+            lnb_board_key(profile, &topology[&(0, 0)].physical_device_identity),
+            lnb_board_key(profile, &topology[&(2, 0)].physical_device_identity)
+        );
+        assert_ne!(
+            lnb_board_key(profile, &topology[&(0, 0)].physical_device_identity),
+            lnb_board_key(profile, &topology[&(1, 0)].physical_device_identity)
+        );
+
+        let profile = LnbRegistryProfile::Px4Device15VOnly;
+        let a = std::path::Path::new("/sys/devices/usb1/1-1/1-1:1.0");
+        let b = std::path::Path::new("/sys/devices/usb1/1-2/1-2:1.0");
+        assert_ne!(lnb_board_key(profile, a), lnb_board_key(profile, b));
+        assert_ne!(
+            lnb_board_key(profile, a),
+            lnb_board_key(LnbRegistryProfile::EarthPt1FixedLnb, a)
+        );
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let [a, b] = [0x80, 0x81].map(|byte| PathBuf::from(OsString::from_vec(vec![b'/', byte])));
+        assert_eq!(a.display().to_string(), b.display().to_string());
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            assert_ne!(lnb_board_key(profile, &a), lnb_board_key(profile, &b));
+            assert!(lnb_board_key(profile, std::path::Path::new("")).is_none());
+            assert!(
+                lnb_board_key(profile, std::path::Path::new("/sys/devices/invalid\0board"))
+                    .is_none()
+            );
+        }
+        assert!(lnb_board_key(LnbRegistryProfile::NoPower, &a).is_none());
     }
 
     #[test]

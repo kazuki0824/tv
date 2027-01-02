@@ -7,12 +7,12 @@ pub mod px4;
 mod runtime;
 
 pub use runtime::{
-    apply_frontend_backend_lnb_voltage, apply_frontend_backend_lnb_voltage_classified,
-    run_frontend_backend_tune_worker, run_frontend_backend_tune_worker_with_previous,
-    BackendTuneRollbackFailure, BackendTuneRollbackStep, BackendTuneStep,
-    FrontendBackendFailureDiagnostic, FrontendBackendLnbApplyOutcome, FrontendBackendLnbApplyPlan,
-    FrontendBackendSession, FrontendBackendSessionKind, FrontendBackendSubmitFailure,
-    FrontendBackendTunePlan, FrontendDiagnosticWriteFailure, FrontendLivePacketSink,
+    apply_frontend_backend_lnb_voltage_classified, run_frontend_backend_tune_worker,
+    run_frontend_backend_tune_worker_with_previous, BackendTuneRollbackFailure,
+    BackendTuneRollbackStep, BackendTuneStep, FrontendBackendFailureDiagnostic,
+    FrontendBackendLnbApplyOutcome, FrontendBackendLnbApplyPlan, FrontendBackendSession,
+    FrontendBackendSessionKind, FrontendBackendSubmitFailure, FrontendBackendTunePlan,
+    FrontendControlFd, FrontendDiagnosticWriteFailure, FrontendLivePacketSink,
     FrontendLivePumpJoinOutcome, FrontendLivePumpOwner, FrontendLivePumpPrepareFailure,
     FrontendLivePumpProgress, FrontendLivePumpProgressSnapshot, FrontendLivePumpReport,
     FrontendLiveReaderDescriptor, FrontendLiveReaderDescriptorKind, FrontendLnbVoltage,
@@ -21,7 +21,8 @@ pub use runtime::{
     FrontendTerminalEventKind, FrontendTerminalEventReason,
     FrontendTmccPartialReceptionObservation, FrontendTmccTsidListObservation,
     FrontendWorkerCancelReason, FrontendWorkerCompletion, FrontendWorkerContext,
-    FrontendWorkerKind, FrontendWorkerRegistry, FrontendWorkerStartError,
-    FrontendWorkerStopOutcome, FrontendWorkerStopPoll, FrontendWorkerStopTicket,
-    FrontendWorkerSubmitWait, PreparedFrontendLivePump, Px4ChannelApplyResult, Px4ControlFd,
+    FrontendWorkerDiagnostic, FrontendWorkerKind, FrontendWorkerPreparedSubmitTicket,
+    FrontendWorkerRegistry, FrontendWorkerStartError, FrontendWorkerStopOutcome,
+    FrontendWorkerStopPoll, FrontendWorkerStopTicket, FrontendWorkerSubmitWait,
+    FrontendWorkerTerminal, PreparedFrontendLivePump, Px4ChannelApplyResult,
 };

@@ -46,6 +46,104 @@ fn runtime_poison_latches_critical_state_and_keeps_diagnostics_readable() {
     ));
     assert!(runtime.is_poisoned());
     assert_eq!(failure_state.snapshot().runtime_lock_poison_count, 2);
+    assert!(matches!(
+        TunerServiceRuntime::try_lock_shared(&runtime, "try retry"),
+        Err(HalError::ServiceRuntimeLockPoisoned {
+            operation: "try retry"
+        })
+    ));
+    assert_eq!(failure_state.snapshot().runtime_lock_poison_count, 3);
+    assert!(matches!(
+        TunerServiceRuntime::lock_shared_by(
+            &runtime,
+            std::time::Instant::now(),
+            "deadline retry",
+            "cleanup"
+        ),
+        Err(HalError::ServiceRuntimeLockPoisoned {
+            operation: "deadline retry"
+        })
+    ));
+    assert_eq!(failure_state.snapshot().runtime_lock_poison_count, 4);
+}
+
+#[test]
+fn runtime_lock_revalidation_does_not_wait_beyond_close_deadline() {
+    use std::sync::{mpsc::channel, Mutex};
+    use std::time::{Duration, Instant};
+    let runtime = Mutex::new(TunerServiceRuntime::new());
+    // runtimeを期限より長く保持し、cleanup前の照合が待機せずに失敗を返すことを確認する。
+    std::thread::scope(|scope| {
+        let (held_tx, held_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let runtime = &runtime;
+        let holder = scope.spawn(move || {
+            let _guard = runtime.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_millis(500)).is_ok()
+        });
+        held_rx.recv().unwrap();
+        let result = TunerServiceRuntime::lock_shared_by(
+            runtime,
+            Instant::now() + Duration::from_millis(30),
+            "close前照合",
+            "cleanup",
+        );
+        let _ = release_tx.send(());
+        assert!(matches!(result, Err(HalError::CleanupFailed { .. })));
+        assert!(holder.join().unwrap());
+    });
+    assert!(TunerServiceRuntime::lock_shared(&runtime, "retry").is_ok());
+}
+
+#[test]
+fn runtime_revalidation_can_acquire_in_final_poll_interval() {
+    use std::sync::{mpsc::channel, Mutex};
+    use std::time::{Duration, Instant};
+    for (budget, release_after) in [(8, 2), (30, 24)] {
+        // 実行環境のsleep超過を製品の期限判定不良とは混同しない。
+        // 期限内に実際に解放できた試行だけで回帰を検査する。
+        let mut observed = false;
+        for _ in 0..3 {
+            let runtime = Mutex::new(TunerServiceRuntime::new());
+            let timely = std::thread::scope(|scope| {
+                let (held_tx, held_rx) = channel();
+                let (start_tx, start_rx) = channel();
+                let runtime = &runtime;
+                let holder = scope.spawn(move || {
+                    let guard = runtime.lock().unwrap();
+                    held_tx.send(()).unwrap();
+                    start_rx.recv().unwrap();
+                    std::thread::sleep(Duration::from_millis(release_after));
+                    drop(guard);
+                    Instant::now()
+                });
+                held_rx.recv().unwrap();
+                let deadline = Instant::now() + Duration::from_millis(budget);
+                start_tx.send(()).unwrap();
+                let result = TunerServiceRuntime::lock_shared_by(
+                    runtime,
+                    deadline,
+                    "close前照合",
+                    "cleanup",
+                );
+                let success = result.is_ok();
+                drop(result);
+                let released_at = holder.join().unwrap();
+                if released_at <= deadline {
+                    assert!(success);
+                    true
+                } else {
+                    false
+                }
+            });
+            if timely {
+                observed = true;
+                break;
+            }
+        }
+        assert!(observed, "期限内にruntimeを解放できた試行がありません");
+    }
 }
 
 #[test]
@@ -279,7 +377,6 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
     };
     use maleicacid_tuner_hal2_domain_request::{
         AidlMethodCall, DvrConfigureKind, DvrConfigureRequest, DvrDataFormat, DvrOpenKind,
-        OpenDvrRequest,
     };
     use std::sync::{mpsc, Arc, Mutex};
 
@@ -288,43 +385,13 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
         .lock()
         .unwrap()
         .root_open_txn()
-        .open_demux_root_object(AidlMethodCall::PublicApi {
-            object: AidlObjectKind::Tuner,
-            api: AidlApi::TunerOpenDemux,
-        })
+        .open_root_object(crate::RootOpenRequest::Demux)
+        .map(|(entry, _)| entry)
         .expect("Demux公開");
 
-    let dvr = ObjectMethodUseCase::execute_after_live(
-        &runtime,
-        demux.object_id(),
-        demux.generation(),
-        AidlObjectKind::Demux,
-        || -> Result<_, HalError> {
-            let request = OpenDvrRequest {
-                kind: DvrOpenKind::Playback,
-                buffer_size: 188,
-            };
-            Ok((AidlMethodCall::DemuxOpenDvr(request.clone()), request))
-        },
-        |runtime, dispatch, request| {
-            runtime
-                .child_open_txn()
-                .open_dvr_child_runtime_for_demux_object(
-                    demux.object_id(),
-                    demux.generation(),
-                    request,
-                    dispatch,
-                )
-        },
-    )
-    .expect("Playback DVR公開");
-    let object_id = dvr.runtime_entry.object_id();
-    let generation = dvr.runtime_entry.generation();
-    runtime
-        .lock()
-        .unwrap()
-        .commit_prepared_child_object(object_id, generation)
-        .expect("DVRを公開確定する");
+    let dvr = crate::tests::open_committed_test_dvr(&runtime, &demux, DvrOpenKind::Playback);
+    let object_id = dvr.object_id();
+    let generation = dvr.generation();
 
     ObjectMethodUseCase::execute_after_live(
         &runtime,
@@ -393,7 +460,7 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
     resume_tx.send(()).expect("workerを隔離後に再開");
     assert!(
         matches!(
-            old_worker.join(),
+            old_worker.join(|error| panic!("予期しないjoin監視失敗: {error:?}")),
             WorkerTerminalResult::RuntimeFailure(HalError::InvalidState { .. })
         ),
         "Quarantined後の旧世代Playback消費はWorkerRuntimeへ失敗を返す"
@@ -769,17 +836,13 @@ fn frontend_scan_end_artifact_lookup_failure_records_lookup_diagnostic_only() {
     let scan_generation = runtime
         .frontend_txn()
         .prepare_frontend_worker_generation(
-            94_007,
+            FrontendRuntimeId(94_007),
             maleicacid_tuner_hal2_device::FrontendWorkerKind::Scan,
         )
         .unwrap();
     runtime
         .frontend_txn()
-        .install_frontend_live_reader_descriptor_for_generation(
-            94_007,
-            maleicacid_tuner_hal2_device::FrontendWorkerKind::Scan,
-            scan_generation,
-        )
+        .fence_frontend_worker_replacement_generation(FrontendRuntimeId(94_007), scan_generation)
         .unwrap();
     let request = FrontendTuneRequest {
         system: FrontendSystem::IsdbT,
@@ -794,8 +857,8 @@ fn frontend_scan_end_artifact_lookup_failure_records_lookup_diagnostic_only() {
     };
     runtime
         .frontend_txn()
-        .begin_frontend_scan_session(
-            94_007,
+        .commit_frontend_scan_after_fence(
+            FrontendRuntimeId(94_007),
             scan_generation,
             (
                 maleicacid_tuner_hal2_common::FrontendScanMode::Auto,

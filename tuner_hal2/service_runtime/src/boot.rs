@@ -10,9 +10,9 @@ use crate::descrambler_key_table::DescramblerKeyLookupError;
 use crate::descrambler_key_table::DescramblerKeySlotId;
 use crate::error_mapping::object_table_error_to_hal;
 use maleicacid_tuner_hal2_common::{
-    compose_primary_cleanup_failure, FirstErrorCollector, FrontendBackendKind, FrontendDevicePath,
-    FrontendSystem, FrontendTuneRequest, HalError, HalInternalKind, HalInvalidArgumentKind,
-    HalInvalidStateKind, ANDROID15_TRM_RESOURCE_ID_MAX, TS_PACKET_SIZE,
+    compose_primary_cleanup_failure, fail_after_cleanup, FirstErrorCollector, FrontendBackendKind,
+    FrontendDevicePath, FrontendSystem, FrontendTuneRequest, HalError, HalInternalKind,
+    HalInvalidArgumentKind, HalInvalidStateKind, LnbPhysicalRailKey, TS_PACKET_SIZE,
 };
 use maleicacid_tuner_hal2_demux::config::{
     AvStreamKind, AvStreamTypeConfig, FilterConfig, FilterDelayHint, FilterOpenType,
@@ -20,8 +20,8 @@ use maleicacid_tuner_hal2_demux::config::{
 use maleicacid_tuner_hal2_demux::OpenFilterRequest;
 use maleicacid_tuner_hal2_demux::{
     AvMediaEventDescriptor, AvSharedBacking, DemuxRuntimeError, DemuxRuntimeErrorKind,
-    DemuxRuntimeRollbackToken, DemuxRuntimeState, DvrKind, DvrRuntimeState, PipelineBoundaryReason,
-    PipelineDiagnostic, PipelineReport, PipelineResetReport, StreamBoundaryReport, TsInputOrigin,
+    DemuxRuntimeState, DvrKind, DvrRuntimeState, PipelineBoundaryReason, PipelineDiagnostic,
+    PipelineReport, PipelineResetReport, StreamBoundaryReport, TsInputOrigin,
     TsPacketValidationError, ValidatedTsPacket,
 };
 #[cfg(test)]
@@ -30,13 +30,14 @@ use maleicacid_tuner_hal2_descrambler::{
     DescrambleFailure, DescramblerKeyTokenError, DescramblerPid, DescramblerPidClaim,
     DescramblerPidClaimError,
 };
+use maleicacid_tuner_hal2_device::dvb::dvr_path_for_frontend_path;
 #[cfg(test)]
 use maleicacid_tuner_hal2_device::FrontendWorkerStopOutcome;
 use maleicacid_tuner_hal2_device::{
     FrontendLivePacketSink, FrontendLivePumpOwner, FrontendLivePumpProgress,
-    FrontendLivePumpReport, FrontendLiveReaderDescriptor, FrontendRuntimeSnapshot,
-    FrontendSignalState, FrontendWorkerCancelReason, FrontendWorkerContext, FrontendWorkerKind,
-    FrontendWorkerRegistry, FrontendWorkerStartError,
+    FrontendLivePumpReport, FrontendLiveReaderDescriptor, FrontendSignalState,
+    FrontendWorkerCancelReason, FrontendWorkerContext, FrontendWorkerKind, FrontendWorkerRegistry,
+    FrontendWorkerStartError,
 };
 use maleicacid_tuner_hal2_domain_request::{
     AidlApi, AidlObjectGeneration, AidlObjectId, AidlObjectKind, CommandPlan, DvrConfigureKind,
@@ -76,10 +77,12 @@ use crate::dispatch::{
     dispatch_target_for, missing_adapter_transactions, ServiceRuntimeDispatchTarget,
 };
 use crate::frontend_worker_txn::{
-    FrontendWorkerCleanupDiagnosticSnapshot, SharedFrontendWorkerCleanupDiagnostics,
+    record_frontend_join_observer_failure, FrontendWorkerCleanupDiagnosticSnapshot,
+    SharedFrontendWorkerCleanupDiagnostics,
 };
 use crate::object_close_txn::{
-    ObjectCleanupDiagnosticRecord, ObjectCleanupDiagnosticSnapshot, SharedObjectCleanupDiagnostics,
+    ObjectArtifactCleanupCommand, ObjectCleanupDiagnosticRecord, ObjectCleanupDiagnosticSnapshot,
+    SharedObjectCleanupDiagnostics,
 };
 use crate::object_lifecycle::aidl_object_live;
 use crate::object_method_use_case::ObjectMethodExecutionToken;
@@ -89,8 +92,8 @@ use crate::object_table::{
 };
 use crate::registry::{
     DemuxRuntimeId, DescramblerRuntimeId, DvrRuntimeId, FilterRuntimeId, FrontendRegistryEntry,
-    FrontendRuntimeId, LnbRegistryEntry, LnbRegistryProfile, LnbRuntimeId, RegistryCommitError,
-    RuntimeRegistry, SatellitePowerTopology,
+    FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId, RegistryCommitError, RuntimeRegistry,
+    RuntimeRegistryKind, SatellitePowerTopology,
 };
 use crate::ServiceState;
 use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
@@ -100,7 +103,8 @@ use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
 mod query_api;
 pub use query_api::DvrStatusPollSnapshot;
 pub(crate) use query_api::{
-    map_queue_descriptor_query_error, QueueDescriptorExportPlan, RuntimeQuery,
+    map_queue_descriptor_query_error, BoundDemuxGeneration, QueueDescriptorExportPlan,
+    RuntimeObjectPublicEntry, RuntimeQuery,
 };
 mod child_open_context;
 pub(crate) use child_open_context::{
@@ -139,6 +143,7 @@ pub enum FrontendProbeOutcome {
         system: FrontendSystem,
         path: PathBuf,
         lnb_profile: Option<LnbRegistryProfile>,
+        lnb_physical_key: Option<LnbPhysicalRailKey>,
         satellite_power_topology: SatellitePowerTopology,
         capability: crate::registry::FrontendCapabilitySnapshot,
     },
@@ -164,40 +169,6 @@ pub enum ServiceBootOutcome {
     Degraded,
 }
 
-fn frontend_capability_is_consistent(
-    backend: FrontendBackendKind,
-    system: FrontendSystem,
-    capability: crate::registry::FrontendCapabilitySnapshot,
-) -> bool {
-    let scalar = capability.scalar;
-    let expected_tag = match backend {
-        FrontendBackendKind::Px4CharDevice => 0x1000_0000,
-        FrontendBackendKind::LinuxDvb => 0x2000_0000,
-    };
-    if capability.exclusive_group_id < 0
-        || (capability.exclusive_group_id & 0x7000_0000) != expected_tag
-        || scalar.min_frequency_hz <= 0
-        || scalar.max_frequency_hz < scalar.min_frequency_hz
-        || scalar.min_symbol_rate < 0
-        || scalar.max_symbol_rate < scalar.min_symbol_rate
-        || scalar.acquire_range_hz < 0
-    {
-        return false;
-    }
-    match system {
-        FrontendSystem::IsdbT => capability
-            .isdbt_segment
-            .is_some_and(|segment| segment.is_segment_auto),
-        FrontendSystem::IsdbS => capability.isdbt_segment.is_none() && scalar.max_symbol_rate > 0,
-        FrontendSystem::IsdbS3 | FrontendSystem::DvbS => false,
-    }
-}
-
-fn dvb_dvr_path_for_frontend_path(path: &std::path::Path) -> Option<PathBuf> {
-    let parent = path.parent()?;
-    Some(parent.join("dvr0"))
-}
-
 fn live_reader_descriptor_for_frontend_entry(
     entry: &FrontendRegistryEntry,
 ) -> Result<FrontendLiveReaderDescriptor, HalError> {
@@ -209,11 +180,11 @@ fn live_reader_descriptor_for_frontend_entry(
             ))
         }
         FrontendBackendKind::LinuxDvb => {
-            let dvr_path = dvb_dvr_path_for_frontend_path(&entry.device_path).ok_or_else(|| {
+            let dvr_path = dvr_path_for_frontend_path(&entry.device_path).ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
                     format!(
-                        "DVB frontend path has no parent directory: {}",
+                        "DVB frontend path has no valid frontend index: {}",
                         entry.device_path.display()
                     ),
                 )
@@ -226,58 +197,10 @@ fn live_reader_descriptor_for_frontend_entry(
     }
 }
 
-#[derive(Debug, Default)]
-struct LnbIdAllocator {
-    next: i32,
-}
-
-impl LnbIdAllocator {
-    fn allocate(&mut self) -> Option<LnbRuntimeId> {
-        if self.next > ANDROID15_TRM_RESOURCE_ID_MAX {
-            return None;
-        }
-        let id = LnbRuntimeId(self.next);
-        self.next = self.next.checked_add(1)?;
-        Some(id)
-    }
-}
-
-fn default_lnb_entry_for_frontend(
-    entry: &FrontendRegistryEntry,
-    id: LnbRuntimeId,
-) -> Option<LnbRegistryEntry> {
-    let profile = match entry.lnb_profile? {
-        // ExternalOrSharedは衛星frontendへの給電を維持する製品配線上の根拠である。
-        // 呼出し元が制御できるILnb操作の根拠にはならないため、公開LNB endpointを生成しない。
-        LnbRegistryProfile::NoPower => return None,
-        profile => profile,
-    };
-    let name = match entry.backend {
-        FrontendBackendKind::Px4CharDevice => {
-            let dev = entry
-                .device_path
-                .file_name()
-                .and_then(|v| v.to_str())
-                .unwrap_or("unknown");
-            Some(format!("maleicacid-lnb-px4-{dev}"))
-        }
-        FrontendBackendKind::LinuxDvb => {
-            let path = entry.device_path.display().to_string();
-            Some(format!("maleicacid-lnb-{path}"))
-        }
-    };
-    Some(LnbRegistryEntry {
-        id,
-        name,
-        owner_frontend_id: entry.id,
-        profile,
-    })
-}
-
 #[derive(Clone)]
 pub struct FrontendDemuxPacketSink {
     runtime: Arc<Mutex<TunerServiceRuntime>>,
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     frontend_generation: u64,
     dispatcher: Arc<dyn FilterEventDispatcher>,
 }
@@ -354,7 +277,7 @@ impl fmt::Debug for FilterEventDispatcherHandle {
 impl FrontendDemuxPacketSink {
     pub fn new(
         runtime: Arc<Mutex<TunerServiceRuntime>>,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         frontend_generation: u64,
         dispatcher: Arc<dyn FilterEventDispatcher>,
     ) -> Self {
@@ -366,7 +289,7 @@ impl FrontendDemuxPacketSink {
         }
     }
 
-    pub fn frontend_id(&self) -> i32 {
+    pub fn frontend_id(&self) -> FrontendRuntimeId {
         self.frontend_id
     }
 }
@@ -378,7 +301,7 @@ impl FrontendLivePacketSink for FrontendDemuxPacketSink {
                 self.runtime.as_ref(),
                 "frontend TS packet配送中にservice runtimeのロックが汚染されました",
             )?;
-            let frontend_key = FrontendRuntimeId(self.frontend_id);
+            let frontend_key = self.frontend_id;
             let current = runtime
                 .registry
                 .frontend_runtime(frontend_key)
@@ -394,7 +317,7 @@ impl FrontendLivePacketSink for FrontendDemuxPacketSink {
             }
             let requests = runtime
                 .registry
-                .descrambler_key_refresh_requests_for_frontend(FrontendRuntimeId(self.frontend_id));
+                .descrambler_key_refresh_requests_for_frontend(self.frontend_id);
             let packet_keys = runtime.registry.snapshot_descrambler_packet_keys(requests);
             let reports = runtime.push_frontend_ts_packet_to_bound_demuxes(
                 self.frontend_id,
@@ -511,41 +434,67 @@ fn descrambler_pid_claim_error_to_hal(error: DescramblerPidClaimError) -> HalErr
     }
 }
 
-fn frontend_demux_live_packet_sink(
+fn frontend_demux_live_pump_inputs(
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     frontend_generation: u64,
-) -> Result<Box<dyn FrontendLivePacketSink>, HalError> {
-    let dispatcher = {
+    worker_kind: FrontendWorkerKind,
+) -> Result<
+    (
+        Box<dyn FrontendLivePacketSink>,
+        impl Fn(HalError) + Send + Sync + 'static,
+    ),
+    HalError,
+> {
+    let (dispatcher, diagnostics) = {
         let guard = TunerServiceRuntime::lock_shared(
             runtime.as_ref(),
             "frontend demux live pump準備中にservice runtimeのロックが汚染されました",
         )?;
         guard.query().frontend_demux_delivery_targets(frontend_id)?;
-        guard.filter_event_dispatcher()?
+        (
+            guard.filter_event_dispatcher()?,
+            guard.frontend_worker_cleanup_diagnostic_sink(),
+        )
     };
-    Ok(Box::new(FrontendDemuxPacketSink::new(
+    let sink = Box::new(FrontendDemuxPacketSink::new(
         Arc::clone(runtime),
         frontend_id,
         frontend_generation,
         dispatcher,
-    )))
+    ));
+    let notice = move |error| {
+        // 既存storeが記録失敗を計数する。回収中の資源・実結果は変更しない。
+        let _diagnostic_result = record_frontend_join_observer_failure(
+            &diagnostics,
+            frontend_id,
+            worker_kind,
+            frontend_generation,
+            error,
+        );
+    };
+    Ok((sink, notice))
 }
 
 pub fn start_frontend_demux_live_pump_from_reader(
     runtime: Arc<Mutex<TunerServiceRuntime>>,
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     frontend_generation: u64,
     reader: Box<dyn Read + Send>,
     descriptor: maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptor,
 ) -> Result<FrontendLivePumpOwner, HalError> {
-    let sink = frontend_demux_live_packet_sink(&runtime, frontend_id, frontend_generation)?;
-    FrontendLivePumpOwner::start(descriptor, reader, sink)
+    let (sink, notice) = frontend_demux_live_pump_inputs(
+        &runtime,
+        frontend_id,
+        frontend_generation,
+        FrontendWorkerKind::Tune,
+    )?;
+    FrontendLivePumpOwner::start(descriptor, reader, sink, notice)
 }
 
 pub(crate) fn prepare_frontend_demux_live_pump_from_reader(
     runtime: Arc<Mutex<TunerServiceRuntime>>,
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     caller: &maleicacid_tuner_hal2_device::FrontendWorkerContext,
     reader: Box<dyn Read + Send>,
     descriptor: maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptor,
@@ -553,9 +502,12 @@ pub(crate) fn prepare_frontend_demux_live_pump_from_reader(
     Option<maleicacid_tuner_hal2_device::PreparedFrontendLivePump>,
     maleicacid_tuner_hal2_device::FrontendLivePumpPrepareFailure,
 > {
-    let sink = frontend_demux_live_packet_sink(&runtime, frontend_id, caller.generation())
-        .map_err(maleicacid_tuner_hal2_device::FrontendLivePumpPrepareFailure::Operation)?;
-    maleicacid_tuner_hal2_device::FrontendLivePumpOwner::prepare(descriptor, reader, sink, caller)
+    let (sink, notice) =
+        frontend_demux_live_pump_inputs(&runtime, frontend_id, caller.generation(), caller.kind())
+            .map_err(maleicacid_tuner_hal2_device::FrontendLivePumpPrepareFailure::Operation)?;
+    maleicacid_tuner_hal2_device::FrontendLivePumpOwner::prepare(
+        descriptor, reader, sink, caller, notice,
+    )
 }
 
 /// サービス状態所有者に従属する読取り用診断参照。通常状態の変更権限を持たない。
@@ -1339,10 +1291,10 @@ mod raw_filter_event_projection_tests {
         kind: FilterConfigKind,
     ) -> (TunerServiceRuntime, i32, i32) {
         let demux = runtime
-            .allocate_demux_runtime()
+            .transact_allocate_demux_runtime()
             .expect("test demux allocation succeeds");
         let filter = runtime
-            .allocate_filter_runtime(demux.id.0)
+            .transact_allocate_filter_runtime(demux.id.0)
             .expect("test filter allocation succeeds");
         runtime
             .register_demux_filter_runtime(
@@ -1356,7 +1308,7 @@ mod raw_filter_event_projection_tests {
             )
             .expect("test filter registration succeeds");
         runtime
-            .configure_filter_runtime_request(
+            .transact_configure_filter_runtime_request(
                 filter.id.0,
                 FilterConfig {
                     open_type,
@@ -1366,7 +1318,7 @@ mod raw_filter_event_projection_tests {
             )
             .expect("test filter configuration succeeds");
         runtime
-            .start_filter_runtime(filter.id.0)
+            .transact_start_filter_runtime(filter.id.0)
             .expect("test filter start succeeds");
         let demux_object_id = AidlObjectId(10_000 + i64::from(demux.id.0));
         runtime
@@ -1938,7 +1890,7 @@ mod raw_filter_event_projection_tests {
                 packet[3] |= cc;
                 let mut delivered = runtime
                     .push_frontend_ts_packet_to_bound_demuxes(
-                        frontend_id,
+                        FrontendRuntimeId(frontend_id),
                         &packet,
                         &DescramblerPacketKeys::default(),
                     )
@@ -2113,7 +2065,6 @@ impl TunerServiceRuntime {
         match i32::try_from(
             self.object_table
                 .active_public_runtime_ids(AidlObjectKind::Frontend)
-                .into_iter()
                 .filter_map(|id| i32::try_from(id.0).ok())
                 .filter(|id| {
                     self.registry
@@ -2127,16 +2078,16 @@ impl TunerServiceRuntime {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn has_active_frontend_lease(&self, frontend_id: i32) -> bool {
         self.object_table
-            .active_public_runtime_ids(AidlObjectKind::Frontend)
-            .contains(&LedgerId(i64::from(frontend_id)))
+            .active_entry_for_runtime(AidlObjectKind::Frontend, LedgerId(i64::from(frontend_id)))
+            .is_some()
     }
 
     pub(crate) fn has_active_frontend_group_lease(&self, exclusive_group_id: i32) -> bool {
         self.object_table
             .active_public_runtime_ids(AidlObjectKind::Frontend)
-            .into_iter()
             .filter_map(|id| i32::try_from(id.0).ok())
             .any(|id| {
                 self.registry
@@ -2155,6 +2106,11 @@ impl TunerServiceRuntime {
     }
 
     fn from_capability_snapshot(capability_snapshot: CapabilitySnapshot) -> Self {
+        let frontend_worker_cleanup_diagnostics = SharedFrontendWorkerCleanupDiagnostics::default();
+        let frontend_workers =
+            crate::frontend_worker_txn::frontend_worker_registry_with_diagnostics(
+                frontend_worker_cleanup_diagnostics.clone(),
+            );
         Self {
             state: ServiceState::Booting,
             failure_state: ServiceFailureState {
@@ -2180,14 +2136,14 @@ impl TunerServiceRuntime {
             packet_pipeline_diagnostics: BoundedDiagnosticStore::default(),
             packet_delivery_failure_totals: Default::default(),
             object_cleanup_diagnostics: SharedObjectCleanupDiagnostics::default(),
-            frontend_worker_cleanup_diagnostics: SharedFrontendWorkerCleanupDiagnostics::default(),
+            frontend_worker_cleanup_diagnostics,
             next_demux_transaction_diagnostic_id: 1,
             demux_transaction_diagnostic_id_saturation_reported: false,
             callback_artifact_runtime_split_diagnostics:
                 SharedCallbackArtifactRuntimeSplitDiagnostics::default(),
             filter_event_dispatcher: None,
             callback_registry: RuntimeCallbackRegistry::default(),
-            frontend_workers: FrontendWorkerRegistry::default(),
+            frontend_workers,
             playback_consume_txns: BTreeMap::new(),
             frontend_worker_reaper: None,
             frontend_current_max: BTreeMap::new(),
@@ -2245,13 +2201,66 @@ impl TunerServiceRuntime {
         runtime: &'a Mutex<Self>,
         operation: &'static str,
     ) -> Result<std::sync::MutexGuard<'a, Self>, HalError> {
-        runtime.lock().map_err(|poisoned| {
-            // 汚染済み内容で処理を再開しない。不変の診断参照だけ取り出し、guardを解放する。
-            let failure_state = poisoned.get_ref().failure_state();
-            drop(poisoned);
-            failure_state.record_runtime_lock_poison();
-            HalError::ServiceRuntimeLockPoisoned { operation }
+        runtime
+            .lock()
+            .map_err(|poisoned| Self::runtime_lock_poisoned(poisoned, operation))
+    }
+
+    pub fn try_lock_shared<'a>(
+        runtime: &'a Mutex<Self>,
+        operation: &'static str,
+    ) -> Result<Option<std::sync::MutexGuard<'a, Self>>, HalError> {
+        match runtime.try_lock() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                Err(Self::runtime_lock_poisoned(poisoned, operation))
+            }
+        }
+    }
+
+    /// 回収の共通期限で状態ロックの再取得を試行し、取得待ちで期限を延長しない。
+    /// 既に取得可能なら最終照会後も追加の待機なしで検証できる。
+    pub fn lock_shared_by<'a>(
+        runtime: &'a Mutex<Self>,
+        deadline: std::time::Instant,
+        operation: &'static str,
+        cleanup_operation: &'static str,
+    ) -> Result<std::sync::MutexGuard<'a, Self>, HalError> {
+        if let Some(guard) = Self::try_lock_shared(runtime, operation)? {
+            return Ok(guard);
+        }
+        let mut acquired = None;
+        if !crate::WorkerRuntime::wait_for_reaper_release(deadline, || {
+            acquired = Self::try_lock_shared(runtime, operation)?;
+            Ok(if acquired.is_some() {
+                crate::WorkerReaperRelease::Released(Some(std::time::Instant::now()))
+            } else {
+                crate::WorkerReaperRelease::Contended
+            })
+        })? {
+            return Err(HalError::cleanup_failed(
+                cleanup_operation,
+                "runtimeを期限内に再取得できませんでした",
+            ));
+        }
+        acquired.ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "runtimeの再取得に成功しましたがguardがありません",
+            )
         })
+    }
+
+    fn runtime_lock_poisoned(
+        poisoned: std::sync::PoisonError<std::sync::MutexGuard<'_, Self>>,
+        operation: &'static str,
+    ) -> HalError {
+        // 汚染済み内容で処理を再開しない。不変の診断参照だけ取り出し、guardを解放する。
+        let failure_state = poisoned.get_ref().failure_state();
+        drop(poisoned);
+        failure_state.record_runtime_lock_poison();
+        HalError::ServiceRuntimeLockPoisoned { operation }
     }
 
     pub fn mark_shared_service_critical(runtime: &Mutex<Self>) {
@@ -2311,10 +2320,9 @@ impl TunerServiceRuntime {
 
     pub(crate) fn try_begin_frontend_demux_start(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Option<crate::registry::FrontendDemuxStartGuard>, HalError> {
-        self.registry
-            .try_begin_frontend_demux_start(crate::registry::FrontendRuntimeId(frontend_id))
+        self.registry.try_begin_frontend_demux_start(frontend_id)
     }
 
     pub(crate) fn registry_mut(&mut self) -> &mut RuntimeRegistry {
@@ -2577,6 +2585,16 @@ impl TunerServiceRuntime {
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
     ) -> Result<RuntimeObjectEntry, HalError> {
+        if self
+            .object_table
+            .entry(object_id)
+            .is_some_and(|entry| entry.owner == RuntimeOwnerRelation::Root)
+        {
+            return Err(HalError::invalid_state(
+                maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
+                "root object cannot be committed by child open",
+            ));
+        }
         self.object_table
             .commit_prepared(object_id, generation)
             .map_err(object_table_error_to_hal)
@@ -2848,7 +2866,7 @@ impl TunerServiceRuntime {
     ) -> OwnerCallbackCleanupUseCaseOutcome<()> {
         let primary_result = match (owner_kind, registration_api) {
             (AidlObjectKind::Frontend, AidlApi::FrontendSetCallback) => self
-                .clear_frontend_callback_registration_for_object(
+                .validate_frontend_callback_registration_for_object(
                     owner_id,
                     owner_generation,
                     dispatch,
@@ -2894,7 +2912,7 @@ impl TunerServiceRuntime {
                 );
                 let commit_result = match (owner_kind, registration_api) {
                     (AidlObjectKind::Frontend, AidlApi::FrontendSetCallback) => self
-                        .commit_frontend_callback_registration_for_object(
+                        .validate_frontend_callback_registration_for_object(
                             owner_id,
                             owner_generation,
                             dispatch,
@@ -3004,9 +3022,12 @@ impl TunerServiceRuntime {
 
     pub fn finish_object_close_callback_cleanup_outcome(
         &mut self,
-        command: OwnerCallbackCleanupArtifactCommand,
+        command: ObjectArtifactCleanupCommand,
         artifact_cleanup_result: Result<CallbackArtifactCleanupResult, HalError>,
     ) -> Result<(), HalError> {
+        let command = command
+            .owner_callback_cleanup_command(self)
+            .map_err(crate::object_close_txn::ObjectCloseCleanupFailure::into_error)?;
         self.finish_owner_callback_cleanup_use_case_with_phase(
             CallbackArtifactRuntimeSplitPhase::ObjectCloseCleanupFinish,
             command,
@@ -3378,8 +3399,12 @@ impl TunerServiceRuntime {
                         }
                     },
                 );
-                if let Err(error) =
-                    self.mark_frontend_scan_session_callback_failed(frontend_id, scan_generation)
+                if let Err(error) = self
+                    .frontend_txn()
+                    .mark_frontend_scan_session_callback_failed(
+                        FrontendRuntimeId(frontend_id),
+                        scan_generation,
+                    )
                 {
                     self.record_frontend_callback_delivery_diagnostic(
                         FrontendCallbackDeliveryDiagnosticRecord::scan_session_accounting(
@@ -3455,7 +3480,7 @@ impl TunerServiceRuntime {
         )
     }
 
-    pub fn finish_owner_callback_cleanup_use_case<T>(
+    pub(crate) fn finish_owner_callback_cleanup_use_case<T>(
         &mut self,
         command: OwnerCallbackCleanupArtifactCommand,
         primary_result: Result<T, HalError>,
@@ -3744,8 +3769,7 @@ impl TunerServiceRuntime {
             );
         }
         self.state = ServiceState::Booting;
-        self.registry.clear_frontends();
-        self.registry.clear_lnbs();
+        self.registry.clear_frontends_and_lnbs();
         self.registry.clear_transient_objects();
         self.object_table.clear();
         self.capacity_ledger.clear();
@@ -3801,7 +3825,10 @@ impl TunerServiceRuntime {
         }
         let diagnostic_clear_result = diagnostic_clear_failures.into_result();
         self.callback_registry = RuntimeCallbackRegistry::default();
-        self.frontend_workers = FrontendWorkerRegistry::default();
+        self.frontend_workers =
+            crate::frontend_worker_txn::frontend_worker_registry_with_diagnostics(
+                self.frontend_worker_cleanup_diagnostics.clone(),
+            );
         self.frontend_current_max.clear();
         self.next_aidl_generation = 0;
         self.next_aidl_object_id = 0;
@@ -3813,10 +3840,6 @@ impl TunerServiceRuntime {
                 ));
         }
 
-        let mut physical_group_by_path: BTreeMap<PathBuf, (FrontendBackendKind, i32)> =
-            BTreeMap::new();
-        let mut px4_path_by_group: BTreeMap<i32, PathBuf> = BTreeMap::new();
-        let mut lnb_ids = LnbIdAllocator::default();
         for result in results {
             match result {
                 FrontendProbeOutcome::Available {
@@ -3824,42 +3847,11 @@ impl TunerServiceRuntime {
                     backend,
                     system,
                     path,
+                    lnb_physical_key,
                     lnb_profile,
                     satellite_power_topology,
                     capability,
                 } => {
-                    let path_group_mismatch = physical_group_by_path.get(&path).is_some_and(
-                        |(known_backend, known_group)| {
-                            *known_backend != backend
-                                || *known_group != capability.exclusive_group_id
-                        },
-                    );
-                    let px4_group_collision = backend == FrontendBackendKind::Px4CharDevice
-                        && px4_path_by_group
-                            .get(&capability.exclusive_group_id)
-                            .is_some_and(|known_path| known_path != &path);
-                    let satellite_power_is_consistent = match system {
-                        FrontendSystem::IsdbS => {
-                            satellite_power_topology != SatellitePowerTopology::UnknownOrDisabled
-                        }
-                        FrontendSystem::IsdbT => {
-                            satellite_power_topology == SatellitePowerTopology::UnknownOrDisabled
-                        }
-                        FrontendSystem::IsdbS3 | FrontendSystem::DvbS => false,
-                    };
-                    if !frontend_capability_is_consistent(backend, system, capability)
-                        || !satellite_power_is_consistent
-                        || path_group_mismatch
-                        || px4_group_collision
-                    {
-                        self.diagnostics
-                            .push(StartupDiagnosticRecord::capability_suppressed(
-                                backend,
-                                path,
-                                CapabilitySuppressionReason::InvalidCapabilityProfile,
-                            ));
-                        continue;
-                    }
                     let entry = FrontendRegistryEntry {
                         id,
                         backend,
@@ -3869,48 +3861,36 @@ impl TunerServiceRuntime {
                         satellite_power_topology,
                         capability,
                     };
-                    match self.registry.register_frontend(entry.clone()) {
-                        Ok(()) => {
-                            physical_group_by_path
-                                .insert(path.clone(), (backend, capability.exclusive_group_id));
-                            if backend == FrontendBackendKind::Px4CharDevice {
-                                px4_path_by_group
-                                    .insert(capability.exclusive_group_id, path.clone());
-                            }
-                            if entry.lnb_profile != Some(LnbRegistryProfile::NoPower)
-                                && entry.lnb_profile.is_some()
-                            {
-                                let Some(lnb_id) = lnb_ids.allocate() else {
-                                    self.diagnostics.push(
-                                        StartupDiagnosticRecord::capability_suppressed(
-                                            backend,
-                                            path.clone(),
-                                            CapabilitySuppressionReason::RuntimeCapacityExhausted,
-                                        ),
-                                    );
-                                    continue;
-                                };
-                                if let Some(lnb_entry) =
-                                    default_lnb_entry_for_frontend(&entry, lnb_id)
-                                {
-                                    if let Err(RegistryCommitError::DuplicateLnbId { .. }) =
-                                        self.registry.register_lnb(lnb_entry)
-                                    {
-                                        self.diagnostics.push(
-                                            StartupDiagnosticRecord::duplicate_lnb_id(
-                                                backend,
-                                                path.clone(),
-                                            ),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(RegistryCommitError::DuplicateFrontendId { .. }) => {
+                    // 必要なLNBの検証・採番・確定が済んだ候補だけをfrontend選抜に含める。
+                    match self
+                        .registry
+                        .register_probe_candidate(entry, lnb_physical_key)
+                    {
+                        Ok(()) => {}
+                        Err(
+                            RegistryCommitError::InvalidFrontendCapability { .. }
+                            | RegistryCommitError::InvalidFrontendLnbProfile { .. },
+                        ) => {
                             self.diagnostics
-                                .push(StartupDiagnosticRecord::duplicate_frontend_id(
-                                    backend, path,
+                                .push(StartupDiagnosticRecord::capability_suppressed(
+                                    backend,
+                                    path,
+                                    CapabilitySuppressionReason::InvalidCapabilityProfile,
                                 ));
+                        }
+                        Err(RegistryCommitError::RuntimeIdExhausted {
+                            kind: RuntimeRegistryKind::Lnb,
+                        }) => {
+                            self.diagnostics
+                                .push(StartupDiagnosticRecord::capability_suppressed(
+                                    backend,
+                                    path,
+                                    CapabilitySuppressionReason::RuntimeCapacityExhausted,
+                                ));
+                        }
+                        Err(RegistryCommitError::DuplicateLnbId { .. }) => {
+                            self.diagnostics
+                                .push(StartupDiagnosticRecord::duplicate_lnb_id(backend, path));
                         }
                         Err(_) => {
                             self.diagnostics
@@ -3960,77 +3940,47 @@ impl TunerServiceRuntime {
         }
 
         let probed_ids = self.registry.frontend_ids();
-        let composition = CapabilitySnapshot::compose_for_frontends(
-            &probed_ids.iter().map(|id| id.0).collect::<Vec<_>>(),
-        );
+        let composition = CapabilitySnapshot::compose_for_frontends(&probed_ids);
         let (snapshot, retained_ids) = match composition {
             Ok(composition) => composition,
             Err(error) => {
                 self.state = ServiceState::Degraded;
-                let result = match diagnostic_clear_result {
-                    Ok(()) => Err(error),
-                    Err(cleanup) => Err(compose_primary_cleanup_failure(
-                        "起動能力の構成と診断初期化が失敗しました",
-                        error,
-                        cleanup,
-                    )),
-                };
+                let result = fail_after_cleanup(
+                    "起動能力の構成と診断初期化が失敗しました",
+                    error,
+                    diagnostic_clear_result,
+                );
                 return (ServiceBootOutcome::Degraded, result);
             }
         };
-        let entries = probed_ids
-            .iter()
-            .filter_map(|id| self.registry.frontend(*id).cloned())
-            .collect::<Vec<_>>();
-        let lnbs = self
-            .registry
-            .lnb_ids()
-            .iter()
-            .filter_map(|id| self.registry.lnb(*id))
-            .filter(|entry| retained_ids.contains(&entry.owner_frontend_id.0))
-            .cloned()
-            .collect::<Vec<_>>();
-        let commit_error = |message| {
-            let primary = HalError::internal(HalInternalKind::InvariantViolation, message);
-            match diagnostic_clear_result.clone() {
-                Ok(()) => primary,
-                Err(cleanup) => compose_primary_cleanup_failure(
-                    "起動能力の確定と診断初期化が失敗しました",
-                    primary,
-                    cleanup,
-                ),
+        if retained_ids != probed_ids {
+            for id in probed_ids {
+                if !retained_ids.contains(&id) {
+                    if let Some(entry) = self.registry.frontend(id) {
+                        self.diagnostics
+                            .push(StartupDiagnosticRecord::capability_suppressed(
+                                entry.backend,
+                                entry.device_path.clone(),
+                                CapabilitySuppressionReason::RuntimeCapacityExhausted,
+                            ));
+                    }
+                }
             }
-        };
-        let mut registry = RuntimeRegistry::default();
-        for entry in entries {
-            if !retained_ids.contains(&entry.id.0) {
-                self.diagnostics
-                    .push(StartupDiagnosticRecord::capability_suppressed(
-                        entry.backend,
-                        entry.device_path,
-                        CapabilitySuppressionReason::RuntimeCapacityExhausted,
-                    ));
-                continue;
-            }
-            // この集合はprobe登録時にID一意性を検証済み。snapshot公開前に新registryへ一括移す。
-            if registry.register_frontend(entry).is_err() {
-                self.state = ServiceState::Degraded;
-                return (
-                    ServiceBootOutcome::Degraded,
-                    Err(commit_error("選択済みfrontendを確定できません")),
-                );
-            }
+            self.registry = match self.registry.selected_probe_registry(&retained_ids) {
+                Ok(registry) => registry,
+                Err(primary) => {
+                    self.state = ServiceState::Degraded;
+                    return (
+                        ServiceBootOutcome::Degraded,
+                        fail_after_cleanup(
+                            "起動能力の確定と診断初期化が失敗しました",
+                            primary,
+                            diagnostic_clear_result,
+                        ),
+                    );
+                }
+            };
         }
-        for lnb_entry in lnbs {
-            if registry.register_lnb(lnb_entry).is_err() {
-                self.state = ServiceState::Degraded;
-                return (
-                    ServiceBootOutcome::Degraded,
-                    Err(commit_error("選択済みLNBを確定できません")),
-                );
-            }
-        }
-        self.registry = registry;
         self.capability_snapshot = snapshot;
 
         for system in [
@@ -4087,7 +4037,8 @@ impl TunerServiceRuntime {
         Ok(AidlObjectId(next))
     }
 
-    pub fn register_aidl_object_for_runtime(
+    #[cfg(any(test, feature = "aidl-service-test-support"))]
+    pub(crate) fn register_aidl_object_for_runtime(
         &mut self,
         object_kind: AidlObjectKind,
         object_id: AidlObjectId,
@@ -4109,14 +4060,23 @@ impl TunerServiceRuntime {
         Ok(entry)
     }
 
-    pub fn register_aidl_object_for_runtime_auto_generation(
+    pub(crate) fn unregister_aidl_object_after_registration_failure(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Result<RuntimeObjectEntry, RuntimeObjectTableError> {
+        self.object_table.remove(object_id, generation)
+    }
+
+    #[cfg(feature = "aidl-service-test-support")]
+    pub fn register_aidl_object_for_runtime_for_test(
         &mut self,
         object_kind: AidlObjectKind,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
         public_runtime_id: i64,
         owner: RuntimeOwnerRelation,
-    ) -> Result<crate::object_table::RuntimeObjectEntry, RuntimeObjectTableError> {
-        let object_id = self.allocate_aidl_object_id()?;
-        let generation = self.allocate_aidl_generation()?;
+    ) -> Result<RuntimeObjectEntry, RuntimeObjectTableError> {
         self.register_aidl_object_for_runtime(
             object_kind,
             object_id,
@@ -4126,12 +4086,13 @@ impl TunerServiceRuntime {
         )
     }
 
-    pub fn unregister_aidl_object_after_registration_failure(
+    #[cfg(feature = "aidl-service-test-support")]
+    pub fn unregister_aidl_object_after_registration_failure_for_test(
         &mut self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
     ) -> Result<RuntimeObjectEntry, RuntimeObjectTableError> {
-        self.object_table.remove(object_id, generation)
+        self.unregister_aidl_object_after_registration_failure(object_id, generation)
     }
 
     fn public_runtime_unregister_id(entry: &RuntimeObjectEntry) -> Result<i32, HalError> {
@@ -4235,10 +4196,13 @@ impl TunerServiceRuntime {
     ) -> Result<(), HalError> {
         let id = Self::public_runtime_unregister_id(entry)?;
         let removed = match entry.object_kind {
-            AidlObjectKind::Demux => self.unregister_demux_runtime(id)?.is_some(),
-            AidlObjectKind::Filter => self.unregister_filter_runtime(id)?.is_some(),
-            AidlObjectKind::Dvr => self.unregister_dvr_runtime(id)?.is_some(),
-            AidlObjectKind::Descrambler => self.unregister_descrambler_runtime(id)?.is_some(),
+            AidlObjectKind::Demux => self.transact_unregister_demux_runtime(id)?.is_some(),
+            AidlObjectKind::Filter => self.transact_unregister_filter_runtime(id)?.is_some(),
+            AidlObjectKind::Dvr => self.transact_unregister_dvr_runtime(id)?.is_some(),
+            AidlObjectKind::Descrambler => self
+                .descrambler_session_cleanup_txn()
+                .unregister_runtime(id)?
+                .is_some(),
             _ => {
                 return Err(HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -4259,7 +4223,7 @@ impl TunerServiceRuntime {
         }
     }
 
-    pub fn unregister_public_runtime_for_closed_aidl_entry(
+    pub(crate) fn unregister_public_runtime_for_closed_aidl_entry(
         &mut self,
         entry: &RuntimeObjectEntry,
     ) -> Result<(), HalError> {
@@ -4270,7 +4234,7 @@ impl TunerServiceRuntime {
         )
     }
 
-    pub fn unregister_public_runtime_for_drop_leak_aidl_entry(
+    pub(crate) fn unregister_public_runtime_for_drop_leak_aidl_entry(
         &mut self,
         entry: &RuntimeObjectEntry,
     ) -> Result<(), HalError> {

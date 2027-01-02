@@ -32,74 +32,65 @@ impl TunerServiceRuntime {
             .execute(self)
     }
 
-    pub(crate) fn reset_bound_demuxes_for_frontend_tune_start(
+    // 境界確定済みの先頭部分は再照合せず、失敗した対象から末尾までを呼出元へ返す。
+    pub(crate) fn reset_bound_demuxes_for_frontend_tune_start<'a>(
         &mut self,
-        frontend_id: i32,
-    ) -> Result<Vec<StreamBoundaryReport>, HalError> {
-        let frontend_key = FrontendRuntimeId(frontend_id);
-        if self.registry.frontend(frontend_key).is_none() {
-            return Err(HalError::Unsupported(
-                "frontend id is not available for tune boundary reset",
-            ));
-        }
-        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_key);
-        let mut reports = Vec::with_capacity(demux_ids.len());
-        for demux_id in demux_ids {
+        mut remaining: &'a [DemuxRuntimeId],
+    ) -> Result<(), (HalError, &'a [DemuxRuntimeId])> {
+        while let Some((&demux_id, rest)) = remaining.split_first() {
             let Some(demux_runtime) = self.registry.demux_runtime_mut(demux_id) else {
-                return Err(HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "bound demux runtime is missing during tune boundary reset",
+                return Err((
+                    HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "bound demux runtime is missing during tune boundary reset",
+                    ),
+                    remaining,
                 ));
             };
-            reports.push(
-                demux_runtime
-                    .apply_stream_boundary_from_typed_request(
-                        maleicacid_tuner_hal2_demux::DemuxStreamBoundaryRequest::new(
-                            PipelineBoundaryReason::TuneStart,
-                        ),
-                    )
-                    .map_err(demux_runtime_error_to_hal)?,
-            );
+            demux_runtime
+                .apply_stream_boundary_from_typed_request(
+                    maleicacid_tuner_hal2_demux::DemuxStreamBoundaryRequest::new(
+                        PipelineBoundaryReason::TuneStart,
+                    ),
+                )
+                .map_err(|error| (demux_runtime_error_to_hal(error), remaining))?;
+            remaining = rest;
         }
-        Ok(reports)
+        Ok(())
     }
 
     pub(super) fn reset_and_unbind_bound_demuxes_for_frontend(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         reason: PipelineBoundaryReason,
-    ) -> Result<Vec<StreamBoundaryReport>, HalError> {
-        let frontend_key = FrontendRuntimeId(frontend_id);
-        if self.registry.frontend(frontend_key).is_none() {
+    ) -> Result<(), HalError> {
+        if self.registry.frontend(frontend_id).is_none() {
             return Err(HalError::Unsupported(
                 "frontend id is not available for demux unbind",
             ));
         }
-        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_key);
-        let mut reports = Vec::with_capacity(demux_ids.len());
+        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_id);
         for demux_id in demux_ids {
-            reports.push(
-                super::demux_filter_dvr_ops::DemuxFrontendSourceTxn::unbind(
-                    demux_id.0,
-                    frontend_id,
-                    reason,
-                )
-                .execute(self)?,
-            );
+            super::demux_filter_dvr_ops::DemuxFrontendSourceTxn::unbind(
+                demux_id,
+                frontend_id,
+                reason,
+            )
+            .execute(self)?;
         }
-        Ok(reports)
+        Ok(())
     }
 
     pub(crate) fn push_frontend_ts_packet_to_bound_demuxes(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         packet: &[u8; TS_PACKET_SIZE],
         packet_keys: &DescramblerPacketKeys,
     ) -> Result<Vec<PipelineReport>, HalError> {
         let demux_ids = self.query().frontend_demux_delivery_targets(frontend_id)?;
         let frontend_generation = self
             .registry
-            .frontend_runtime(FrontendRuntimeId(frontend_id))
+            .frontend_runtime(frontend_id)
             .map(|runtime| runtime.generation())
             .ok_or_else(|| {
                 HalError::invalid_state(

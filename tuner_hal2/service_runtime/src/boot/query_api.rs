@@ -1,16 +1,18 @@
 use super::{
-    AidlObjectGeneration, AidlObjectId, AidlObjectKind, DemuxRuntimeId, DemuxRuntimeRollbackToken,
-    DvrRuntimeId, FilterOpenType, FilterRuntimeId, FrontendLiveReaderDescriptor, FrontendRuntimeId,
-    FrontendRuntimeSnapshot, HalError, HalInternalKind, HalInvalidArgumentKind,
-    HalInvalidStateKind, LnbRuntimeId, RuntimeObjectTable, RuntimeObjectTableError,
-    RuntimeOwnerRelation, RuntimeRegistry, TunerServiceRuntime,
+    AidlObjectGeneration, AidlObjectId, AidlObjectKind, DemuxRuntimeId, DvrRuntimeId,
+    FilterOpenType, FilterRuntimeId, FrontendLiveReaderDescriptor, FrontendRuntimeId, HalError,
+    HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind, LnbRuntimeId, RuntimeObjectTable,
+    RuntimeObjectTableError, RuntimeOwnerRelation, RuntimeRegistry, TunerServiceRuntime,
 };
 use crate::object_method_use_case::ObjectFrontendStatusSnapshot;
+#[cfg(test)]
 use maleicacid_tuner_hal2_demux::{
-    DemuxRuntimeRollbackTokenPrepareRequest, DvrKind, DvrRuntimeState, DvrStatusEvent,
-    FilterRuntimeState, QueueDescriptorExportPlan as DemuxQueueDescriptorExportPlan,
-    QueueDescriptorExportTarget, QueueDescriptorQueryError, QueueDescriptorSnapshot,
-    QueueRuntimeError,
+    DemuxRuntimeRollbackToken, DemuxRuntimeRollbackTokenPrepareRequest,
+};
+use maleicacid_tuner_hal2_demux::{
+    DemuxStreamGeneration, DvrKind, DvrRuntimeState, DvrStatusEvent, FilterRuntimeState,
+    QueueDescriptorExportPlan as DemuxQueueDescriptorExportPlan, QueueDescriptorExportTarget,
+    QueueDescriptorQueryError, QueueDescriptorSnapshot, QueueRuntimeError,
 };
 
 #[derive(Debug)]
@@ -115,7 +117,7 @@ impl RuntimeObjectQueryError {
         }
     }
 
-    fn into_hal_for_object_method(self) -> HalError {
+    pub(crate) fn into_hal_for_object_method(self) -> HalError {
         match self {
             Self::DuplicateObjectId => HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
@@ -188,6 +190,17 @@ pub(crate) struct RuntimeObjectPublicEntry {
 }
 
 impl RuntimeObjectPublicEntry {
+    pub(crate) fn from_checked_entry(
+        entry: &crate::RuntimeObjectEntry,
+    ) -> Result<Self, RuntimeObjectQueryError> {
+        let public_id = i32::try_from(entry.ledger_id.0)
+            .map_err(|_| RuntimeObjectQueryError::PublicIdOutOfRange)?;
+        Ok(Self {
+            public_id,
+            owner: entry.owner,
+        })
+    }
+
     pub(crate) fn public_id(&self) -> i32 {
         self.public_id
     }
@@ -208,6 +221,23 @@ pub struct DvrStatusPollSnapshot {
     pub is_playback: bool,
 }
 
+// 公開IDが再利用されても、別のオブジェクト寿命のストリーム世代を比較しない。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BoundDemuxGeneration {
+    pub(crate) demux_id: DemuxRuntimeId,
+    pub(crate) object_id: AidlObjectId,
+    pub(crate) object_generation: AidlObjectGeneration,
+    pub(crate) stream_generation: DemuxStreamGeneration,
+}
+
+impl BoundDemuxGeneration {
+    pub(crate) fn same_lifetime(self, other: Self) -> bool {
+        self.demux_id == other.demux_id
+            && self.object_id == other.object_id
+            && self.object_generation == other.object_generation
+    }
+}
+
 pub(crate) struct RuntimeQuery<'a> {
     registry: &'a RuntimeRegistry,
     object_table: &'a RuntimeObjectTable,
@@ -221,12 +251,12 @@ impl TunerServiceRuntime {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_bound_demux_runtime_rollback_tokens(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<(DemuxRuntimeId, DemuxRuntimeRollbackToken)>, HalError> {
-        let frontend_key = FrontendRuntimeId(frontend_id);
-        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_key);
+        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_id);
         let mut tokens = Vec::with_capacity(demux_ids.len());
         for demux_id in demux_ids {
             let demux = self.registry.demux_runtime_mut(demux_id).ok_or_else(|| {
@@ -247,42 +277,6 @@ impl TunerServiceRuntime {
         Ok(tokens)
     }
 
-    pub(crate) fn frontend_entry(&self, id: i32) -> Option<crate::registry::FrontendRegistryEntry> {
-        self.query().frontend_entry(id)
-    }
-
-    pub(crate) fn frontend_entry_for_aidl_object(
-        &self,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-    ) -> Result<crate::registry::FrontendRegistryEntry, HalError> {
-        self.query()
-            .frontend_entry_for_aidl_object(object_id, generation)
-    }
-
-    pub(crate) fn has_demux_id(&self, id: i32) -> bool {
-        self.query().has_demux_id(id)
-    }
-
-    pub(crate) fn has_lnb_id(&self, id: i32) -> bool {
-        self.query().has_lnb_id(id)
-    }
-
-    pub(crate) fn lnb_for_frontend_id(
-        &self,
-        frontend_id: i32,
-    ) -> Option<crate::registry::LnbRegistryEntry> {
-        self.query().lnb_for_frontend_id(frontend_id)
-    }
-
-    pub(crate) fn filter_open_type(&self, filter_id: i32) -> Option<FilterOpenType> {
-        self.query().filter_open_type(filter_id)
-    }
-
-    pub(crate) fn filter_runtime_state(&self, filter_id: i32) -> Option<FilterRuntimeState> {
-        self.query().filter_runtime_state(filter_id)
-    }
-
     pub fn dvr_status_poll_snapshot_for_aidl_object(
         &self,
         object_id: AidlObjectId,
@@ -299,46 +293,6 @@ impl TunerServiceRuntime {
     ) -> Result<DvrStatusPollSnapshot, HalError> {
         self.query()
             .dvr_status_metadata_snapshot_for_aidl_object(object_id, generation)
-    }
-
-    pub(crate) fn public_entry_for_aidl_object(
-        &self,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-        expected_kind: AidlObjectKind,
-    ) -> Result<RuntimeObjectPublicEntry, RuntimeObjectQueryError> {
-        self.query()
-            .public_entry_for_aidl_object(object_id, generation, expected_kind)
-    }
-
-    pub(crate) fn public_runtime_id_for_aidl_object(
-        &self,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-        expected_kind: AidlObjectKind,
-    ) -> Result<i32, RuntimeObjectQueryError> {
-        self.public_entry_for_aidl_object(object_id, generation, expected_kind)
-            .map(|entry| entry.public_id())
-    }
-
-    pub(crate) fn public_runtime_id_for_object_method(
-        &self,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-        expected_kind: AidlObjectKind,
-    ) -> Result<i32, HalError> {
-        self.public_runtime_id_for_aidl_object(object_id, generation, expected_kind)
-            .map_err(RuntimeObjectQueryError::into_hal_for_object_method)
-    }
-
-    pub(crate) fn public_entry_for_object_method(
-        &self,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-        expected_kind: AidlObjectKind,
-    ) -> Result<RuntimeObjectPublicEntry, HalError> {
-        self.public_entry_for_aidl_object(object_id, generation, expected_kind)
-            .map_err(RuntimeObjectQueryError::into_hal_for_object_method)
     }
 }
 
@@ -532,12 +486,7 @@ impl<'a> RuntimeQuery<'a> {
             .object_table
             .entry_for_kind(object_id, generation, expected_kind)
             .map_err(RuntimeObjectQueryError::from_object_table_error)?;
-        let public_id = i32::try_from(entry.ledger_id.0)
-            .map_err(|_| RuntimeObjectQueryError::PublicIdOutOfRange)?;
-        Ok(RuntimeObjectPublicEntry {
-            public_id,
-            owner: entry.owner,
-        })
+        RuntimeObjectPublicEntry::from_checked_entry(entry)
     }
 
     pub(crate) fn public_runtime_id_for_aidl_object(
@@ -578,51 +527,56 @@ impl<'a> RuntimeQuery<'a> {
             .collect()
     }
 
-    pub(crate) fn frontend_entry(&self, id: i32) -> Option<crate::registry::FrontendRegistryEntry> {
-        self.registry.frontend(FrontendRuntimeId(id)).cloned()
+    pub(crate) fn frontend_entry(
+        &self,
+        id: FrontendRuntimeId,
+    ) -> Option<&'a crate::registry::FrontendRegistryEntry> {
+        self.registry.frontend(id)
     }
 
     pub(crate) fn frontend_entry_for_aidl_object(
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-    ) -> Result<crate::registry::FrontendRegistryEntry, HalError> {
+    ) -> Result<&'a crate::registry::FrontendRegistryEntry, HalError> {
         let public_id = self
             .public_runtime_id_for_aidl_object(object_id, generation, AidlObjectKind::Frontend)
             .map_err(RuntimeObjectQueryError::into_hal_for_object_method)?;
-        self.frontend_entry(public_id)
-            .ok_or_else(|| HalError::Unsupported("frontend runtime entry is not available"))
+        self.frontend_entry_for_public_id(FrontendRuntimeId(public_id))
+    }
+
+    pub(crate) fn frontend_entry_for_public_id(
+        &self,
+        id: FrontendRuntimeId,
+    ) -> Result<&'a crate::registry::FrontendRegistryEntry, HalError> {
+        self.frontend_entry(id).ok_or(HalError::Unsupported(
+            "frontend runtime entry is not available",
+        ))
     }
 
     pub(crate) fn frontend_status_query_for_aidl_object(
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-    ) -> Result<ObjectFrontendStatusSnapshot, HalError> {
+    ) -> Result<(ObjectFrontendStatusSnapshot, Option<&'a [i32]>, bool), HalError> {
         let entry = self.frontend_entry_for_aidl_object(object_id, generation)?;
-        let runtime = self
-            .registry
-            .frontend_runtime(FrontendRuntimeId(entry.id.0))
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        let snapshot = runtime.snapshot();
+        let runtime = self.frontend_runtime(entry.id)?;
         let lnb_voltage = self
             .registry
-            .lnb_for_frontend(FrontendRuntimeId(entry.id.0))
-            .and_then(|lnb| self.registry.lnb_runtime(lnb.id))
-            .map(|lnb| lnb.backend_committed_state().voltage);
-        Ok(ObjectFrontendStatusSnapshot {
-            backend: entry.backend,
-            system: entry.system,
-            lnb_profile: entry.lnb_profile,
-            runtime_state: snapshot.state,
-            signal_state: snapshot.signal_state,
-            lnb_voltage,
-        })
+            .lnb_for_frontend(entry.id)
+            .and_then(|lnb| self.registry.lnb_committed_rail_voltage(lnb.id));
+        Ok((
+            ObjectFrontendStatusSnapshot {
+                backend: entry.backend,
+                system: entry.system,
+                lnb_profile: entry.lnb_profile,
+                runtime_state: runtime.state(),
+                signal_state: runtime.signal_state(),
+                lnb_voltage,
+            },
+            runtime.stream_id_list(),
+            runtime.stream_id_list_pending(),
+        ))
     }
 
     pub(crate) fn has_demux_id(&self, id: i32) -> bool {
@@ -637,81 +591,121 @@ impl<'a> RuntimeQuery<'a> {
         self.registry.lnb(LnbRuntimeId(id)).is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn lnb_id_by_name(&self, name: &str) -> Option<i32> {
-        self.registry.lnb_by_name(name).map(|entry| entry.id.0)
-    }
-
     pub(crate) fn lnb_for_frontend_id(
         &self,
-        frontend_id: i32,
-    ) -> Option<crate::registry::LnbRegistryEntry> {
-        self.registry
-            .lnb_for_frontend(FrontendRuntimeId(frontend_id))
-            .cloned()
+        frontend_id: FrontendRuntimeId,
+    ) -> Option<&'a crate::registry::LnbRegistryEntry> {
+        self.registry.lnb_for_frontend(frontend_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn frontend_runtime_snapshot(
         &self,
         frontend_id: i32,
-    ) -> Result<FrontendRuntimeSnapshot, HalError> {
-        let runtime = self
-            .registry
-            .frontend_runtime(crate::registry::FrontendRuntimeId(frontend_id))
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        Ok(runtime.snapshot())
+    ) -> Result<maleicacid_tuner_hal2_device::FrontendRuntimeSnapshot, HalError> {
+        Ok(self
+            .frontend_runtime(FrontendRuntimeId(frontend_id))?
+            .snapshot())
+    }
+
+    pub(crate) fn frontend_runtime_generation(
+        &self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Result<u64, HalError> {
+        Ok(self.frontend_runtime(frontend_id)?.generation())
+    }
+
+    pub(crate) fn frontend_runtime(
+        &self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Result<&'a maleicacid_tuner_hal2_device::FrontendRuntime, HalError> {
+        self.registry.frontend_runtime(frontend_id).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend runtime is missing for advertised frontend",
+            )
+        })
+    }
+
+    pub(crate) fn bound_demux_ids_for_replacement(
+        &self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Result<Vec<DemuxRuntimeId>, HalError> {
+        self.registry
+            .iter_frontend_bound_demux_ids(frontend_id)
+            .map(|id| {
+                if self.registry.demux_runtime(id).is_none() {
+                    return Err(HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "bound demux runtime is missing during tune replacement",
+                    ));
+                }
+                Ok(id)
+            })
+            .collect()
+    }
+
+    pub(crate) fn iter_bound_demux_runtime_generations(
+        &self,
+        frontend_id: FrontendRuntimeId,
+    ) -> impl Iterator<Item = Result<BoundDemuxGeneration, HalError>> + 'a {
+        let registry = self.registry;
+        let object_table = self.object_table;
+        registry
+            .iter_frontend_bound_demux_ids(frontend_id)
+            .map(move |demux_id| {
+                let demux = registry.demux_runtime(demux_id).ok_or_else(|| {
+                    HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "bound demux runtime is missing while reading stream generation",
+                    )
+                })?;
+                let object = object_table
+                    .active_entry_for_runtime(
+                        AidlObjectKind::Demux,
+                        maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(demux_id.0)),
+                    )
+                    .ok_or_else(|| {
+                        HalError::invalid_state(
+                            HalInvalidStateKind::InvalidLifecycle,
+                            "bound demux public object is missing while reading stream generation",
+                        )
+                    })?;
+                Ok(BoundDemuxGeneration {
+                    demux_id,
+                    object_id: object.object_id(),
+                    object_generation: object.generation(),
+                    stream_generation: DemuxStreamGeneration(demux.generation()),
+                })
+            })
     }
 
     pub(crate) fn bound_demux_runtime_generations(
         &self,
-        frontend_id: i32,
-    ) -> Result<Vec<(DemuxRuntimeId, u64)>, HalError> {
-        let frontend_key = FrontendRuntimeId(frontend_id);
-        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_key);
-        let mut generations = Vec::with_capacity(demux_ids.len());
-        for demux_id in demux_ids {
-            let demux = self.registry.demux_runtime(demux_id).ok_or_else(|| {
-                HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "bound demux runtime is missing while reading tune rollback generation",
-                )
-            })?;
-            generations.push((demux_id, demux.snapshot().generation()));
-        }
-        Ok(generations)
+        frontend_id: FrontendRuntimeId,
+    ) -> Result<Vec<BoundDemuxGeneration>, HalError> {
+        self.iter_bound_demux_runtime_generations(frontend_id)
+            .collect()
     }
 
     pub(crate) fn frontend_live_reader_descriptor_for_live_pump(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Option<FrontendLiveReaderDescriptor>, HalError> {
-        let frontend_key = crate::registry::FrontendRuntimeId(frontend_id);
-        if self.registry.frontend(frontend_key).is_none() {
+        if self.registry.frontend(frontend_id).is_none() {
             return Err(HalError::Unsupported(
                 "frontend id is not available for live pump",
             ));
         }
         if self
             .registry
-            .frontend_bound_demux_ids(frontend_key)
-            .is_empty()
+            .iter_frontend_bound_demux_ids(frontend_id)
+            .next()
+            .is_none()
         {
             return Ok(None);
         }
-        let runtime = self
-            .registry
-            .frontend_runtime(frontend_key)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.frontend_runtime(frontend_id)?;
         runtime
             .live_reader_descriptor()
             .cloned()
@@ -857,14 +851,13 @@ impl<'a> RuntimeQuery<'a> {
 
     pub(crate) fn frontend_demux_delivery_targets(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<DemuxRuntimeId>, HalError> {
-        let frontend_key = FrontendRuntimeId(frontend_id);
-        if self.registry.frontend(frontend_key).is_none() {
+        if self.registry.frontend(frontend_id).is_none() {
             return Err(HalError::Unsupported(
                 "frontend id is not available for live TS delivery",
             ));
         }
-        Ok(self.registry.frontend_bound_demux_ids(frontend_key))
+        Ok(self.registry.frontend_bound_demux_ids(frontend_id))
     }
 }

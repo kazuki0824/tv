@@ -60,20 +60,18 @@ use maleicacid_tuner_hal2_binder_adapter::{
     FilterSetDataSourceRequest,
 };
 use maleicacid_tuner_hal2_common::{
-    fail_after_cleanup, FrontendBackendKind, FrontendSystem, HalError, HalInternalKind,
-    HalInvalidArgumentKind,
+    FrontendBackendKind, FrontendSystem, HalError, HalInternalKind, HalInvalidArgumentKind,
 };
 use maleicacid_tuner_hal2_demux::QueueDescriptorSnapshot;
 use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
 use maleicacid_tuner_hal2_service_runtime::{
     apply_lnb_satellite_position_object_use_case, apply_lnb_tone_object_use_case,
-    apply_lnb_voltage_object_use_case, close_lnb_after_root_open_rollback_use_case,
-    lnb_profile_supports_voltage_status, send_lnb_diseqc_object_use_case,
-    set_frontend_lnb_object_use_case, FrontendTuneScanTxn, ObjectFrontendStatusReadinessValue,
-    ObjectFrontendStatusType, ObjectFrontendStatusValue, ObjectQueryRequest, ObjectQueryResponse,
-    RootCommandRequest, RootDemuxCapabilitiesSnapshot, RootDemuxInfoSnapshot,
-    RootFrontendInfoSnapshot, RootQueryRequest, RootQueryResponse, RuntimeObjectEntry,
-    TunerServiceRuntime,
+    apply_lnb_voltage_object_use_case, lnb_profile_supports_voltage_status,
+    send_lnb_diseqc_object_use_case, set_frontend_lnb_object_use_case, FrontendTuneScanTxn,
+    ObjectFrontendStatusReadinessValue, ObjectFrontendStatusType, ObjectFrontendStatusValue,
+    ObjectQueryRequest, ObjectQueryResponse, RootCommandRequest, RootDemuxCapabilitiesSnapshot,
+    RootDemuxInfoSnapshot, RootFrontendInfoSnapshot, RootOpenRequest, RootQueryRequest,
+    RootQueryResponse, RuntimeObjectEntry, TunerServiceRuntime,
 };
 
 use crate::child_object_open::{
@@ -111,8 +109,6 @@ mod filter_methods;
 mod frontend_methods;
 mod lnb_methods;
 mod support;
-
-use self::support::public_api_call;
 
 type TunerQueueDesc = CommonMqDescriptor<i8, CommonSynchronizedReadWrite>;
 type TunerNativeHandle = CommonNativeHandle;
@@ -176,14 +172,6 @@ fn frontend_system_from_type(frontend_type: FrontendType) -> Result<FrontendSyst
     }
 }
 
-fn finish_hal_cleanup_after_primary<T>(
-    context: &'static str,
-    primary: HalError,
-    cleanup: Result<(), HalError>,
-) -> BinderResult<T> {
-    fail_after_cleanup(context, primary, cleanup).map_err(status_from_hal_error)
-}
-
 fn tuner_queue_desc_from_snapshot(snapshot: QueueDescriptorSnapshot) -> TunerQueueDesc {
     let (grantors, fds, ints, quantum, flags) = snapshot.into_parts();
     let mut desc = TunerQueueDesc::default();
@@ -235,140 +223,26 @@ impl TunerAidlService {
         self.context.lock_runtime()
     }
 
-    fn handle_from_runtime_entry(entry: RuntimeObjectEntry) -> AidlObjectHandle {
+    fn handle_from_runtime_entry(entry: &RuntimeObjectEntry) -> AidlObjectHandle {
         AidlObjectHandle::new(entry.object_kind(), entry.object_id(), entry.generation())
     }
 
-    fn rollback_root_object_entry_after_aidl_failure_hal(
+    fn open_root_handle(
         &self,
-        entry: RuntimeObjectEntry,
-        unregister_runtime: bool,
-    ) -> Result<(), HalError> {
-        let runtime = self.context.runtime();
-        let lnb_cleanup_id = {
-            let mut guard =
-                maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::lock_shared(
-                    runtime.as_ref(),
-                    "service runtime lock poisoned",
-                )?;
-            guard
-                .root_open_txn()
-                .rollback_root_object_entry_after_aidl_failure(entry, unregister_runtime)?
-        };
-        match lnb_cleanup_id {
-            Some(lnb_id) => close_lnb_after_root_open_rollback_use_case(runtime, lnb_id),
-            None => Ok(()),
-        }
+        request: RootOpenRequest,
+    ) -> Result<(AidlObjectHandle, i32), HalError> {
+        let (entry, public_id) = TunerServiceRuntime::lock_shared(
+            self.context.runtime().as_ref(),
+            "ルートオブジェクトopen",
+        )?
+        .root_open_txn()
+        .open_root_object(request)?;
+        Ok((Self::handle_from_runtime_entry(&entry), public_id))
     }
 
-    fn frontend_object_from_entry(
-        &self,
-        entry: RuntimeObjectEntry,
-    ) -> BinderResult<Strong<dyn IFrontend>> {
-        if i32::try_from(entry.public_runtime_id().0).is_err() {
-            return finish_hal_cleanup_after_primary(
-                "frontend root object runtime id conversion rollback failed",
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime id is outside i32 range",
-                ),
-                self.rollback_root_object_entry_after_aidl_failure_hal(entry.clone(), false),
-            );
-        }
-        let handle = Self::handle_from_runtime_entry(entry.clone());
-        match FrontendAidlObject::new(handle, self.context.clone()) {
-            Ok(object) => Ok(BnFrontend::new_binder(object, BinderFeatures::default())),
-            Err(_) => finish_hal_cleanup_after_primary(
-                "frontend root object construction rollback failed",
-                HalError::internal(HalInternalKind::InvariantViolation, "object kind mismatch"),
-                self.rollback_root_object_entry_after_aidl_failure_hal(entry, false),
-            ),
-        }
-    }
-
-    fn demux_object_from_entry(
-        &self,
-        entry: RuntimeObjectEntry,
-        unregister_runtime_on_failure: bool,
-    ) -> BinderResult<(Strong<dyn IDemux>, i32)> {
-        let public_id = match i32::try_from(entry.public_runtime_id().0) {
-            Ok(public_id) => public_id,
-            Err(_) => {
-                return finish_hal_cleanup_after_primary(
-                    "demux root object runtime id conversion rollback failed",
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "demux runtime id is outside i32 range",
-                    ),
-                    self.rollback_root_object_entry_after_aidl_failure_hal(
-                        entry.clone(),
-                        unregister_runtime_on_failure,
-                    ),
-                );
-            }
-        };
-        let handle = Self::handle_from_runtime_entry(entry.clone());
-        match DemuxAidlObject::new(handle, self.context.clone()) {
-            Ok(object) => Ok((
-                BnDemux::new_binder(object, BinderFeatures::default()),
-                public_id,
-            )),
-            Err(_) => finish_hal_cleanup_after_primary(
-                "demux root object construction rollback failed",
-                HalError::internal(HalInternalKind::InvariantViolation, "object kind mismatch"),
-                self.rollback_root_object_entry_after_aidl_failure_hal(
-                    entry,
-                    unregister_runtime_on_failure,
-                ),
-            ),
-        }
-    }
-
-    fn descrambler_object_from_entry(
-        &self,
-        entry: RuntimeObjectEntry,
-    ) -> BinderResult<Strong<dyn IDescrambler>> {
-        if i32::try_from(entry.public_runtime_id().0).is_err() {
-            return finish_hal_cleanup_after_primary(
-                "descrambler root object runtime id conversion rollback failed",
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "descrambler runtime id is outside i32 range",
-                ),
-                self.rollback_root_object_entry_after_aidl_failure_hal(entry.clone(), true),
-            );
-        }
-        let handle = Self::handle_from_runtime_entry(entry.clone());
-        match DescramblerAidlObject::new(handle, self.context.clone()) {
-            Ok(object) => Ok(BnDescrambler::new_binder(object, BinderFeatures::default())),
-            Err(_) => finish_hal_cleanup_after_primary(
-                "descrambler root object construction rollback failed",
-                HalError::internal(HalInternalKind::InvariantViolation, "object kind mismatch"),
-                self.rollback_root_object_entry_after_aidl_failure_hal(entry, true),
-            ),
-        }
-    }
-
-    fn lnb_object_from_entry(&self, entry: RuntimeObjectEntry) -> BinderResult<Strong<dyn ILnb>> {
-        if i32::try_from(entry.public_runtime_id().0).is_err() {
-            return finish_hal_cleanup_after_primary(
-                "LNB root object runtime id conversion rollback failed",
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "LNB runtime id is outside i32 range",
-                ),
-                self.rollback_root_object_entry_after_aidl_failure_hal(entry.clone(), false),
-            );
-        }
-        let handle = Self::handle_from_runtime_entry(entry.clone());
-        match LnbAidlObject::new(handle, self.context.clone()) {
-            Ok(object) => Ok(BnLnb::new_binder(object, BinderFeatures::default())),
-            Err(_) => finish_hal_cleanup_after_primary(
-                "LNB root object construction rollback failed",
-                HalError::internal(HalInternalKind::InvariantViolation, "object kind mismatch"),
-                self.rollback_root_object_entry_after_aidl_failure_hal(entry, false),
-            ),
-        }
+    fn lnb_object_from_handle(&self, handle: AidlObjectHandle) -> Strong<dyn ILnb> {
+        let object = LnbAidlObject::from_root_open(handle, self.context.clone());
+        BnLnb::new_binder(object, BinderFeatures::default())
     }
 }
 
@@ -499,37 +373,27 @@ impl ITuner for TunerAidlService {
     }
 
     fn openFrontendById(&self, frontend_id: i32) -> BinderResult<Strong<dyn IFrontend>> {
-        let open_result = self
-            .lock_runtime()?
-            .root_open_txn()
-            .open_frontend_root_object_for_id(
-                frontend_id,
-                public_api_call(AidlObjectKind::Tuner, AidlApi::TunerOpenFrontendById, None),
-            );
-        let entry = match open_result {
-            Ok(entry) => entry,
+        let open_result = self.open_root_handle(RootOpenRequest::FrontendById(frontend_id));
+        let (handle, _) = match open_result {
+            Ok(prepared) => prepared,
             Err(error) => {
                 log::error!("openFrontendById failed: frontend_id={frontend_id} error={error:?}");
                 return Err(status_from_hal_error(error));
             }
         };
-        self.frontend_object_from_entry(entry)
+        let object = FrontendAidlObject::from_root_open(handle, self.context.clone());
+        Ok(BnFrontend::new_binder(object, BinderFeatures::default()))
     }
 
     fn openDemux(&self, demux_id: &mut Vec<i32>) -> BinderResult<Strong<dyn IDemux>> {
         demux_id.clear();
-        let entry = self
-            .lock_runtime()?
-            .root_open_txn()
-            .open_demux_root_object(public_api_call(
-                AidlObjectKind::Tuner,
-                AidlApi::TunerOpenDemux,
-                None,
-            ))
+        let (handle, id) = self
+            .open_root_handle(RootOpenRequest::Demux)
             .map_err(status_from_hal_error)?;
-        let (object, id) = self.demux_object_from_entry(entry, true)?;
+        let object = DemuxAidlObject::from_root_open(handle, self.context.clone());
+        let binder = BnDemux::new_binder(object, BinderFeatures::default());
         demux_id.push(id);
-        Ok(object)
+        Ok(binder)
     }
 
     fn getDemuxCaps(&self) -> BinderResult<DemuxCapabilities> {
@@ -548,16 +412,11 @@ impl ITuner for TunerAidlService {
     }
 
     fn openDescrambler(&self) -> BinderResult<Strong<dyn IDescrambler>> {
-        let entry = self
-            .lock_runtime()?
-            .root_open_txn()
-            .open_descrambler_root_object(public_api_call(
-                AidlObjectKind::Tuner,
-                AidlApi::TunerOpenDescrambler,
-                None,
-            ))
+        let (handle, _) = self
+            .open_root_handle(RootOpenRequest::Descrambler)
             .map_err(status_from_hal_error)?;
-        self.descrambler_object_from_entry(entry)
+        let object = DescramblerAidlObject::from_root_open(handle, self.context.clone());
+        Ok(BnDescrambler::new_binder(object, BinderFeatures::default()))
     }
 
     fn getFrontendInfo(&self, frontend_id: i32) -> BinderResult<FrontendInfo> {
@@ -592,12 +451,9 @@ impl ITuner for TunerAidlService {
         let entry = self
             .lock_runtime()?
             .root_open_txn()
-            .open_lnb_root_object_for_id(
-                lnb_id,
-                public_api_call(AidlObjectKind::Tuner, AidlApi::TunerOpenLnbById, None),
-            )
+            .open_lnb_root_object_for_id(lnb_id)
             .map_err(status_from_hal_error)?;
-        self.lnb_object_from_entry(entry)
+        Ok(self.lnb_object_from_handle(Self::handle_from_runtime_entry(&entry)))
     }
 
     fn openLnbByName(
@@ -609,12 +465,9 @@ impl ITuner for TunerAidlService {
         let (id, entry) = self
             .lock_runtime()?
             .root_open_txn()
-            .open_lnb_root_object_by_name(
-                lnb_name,
-                public_api_call(AidlObjectKind::Tuner, AidlApi::TunerOpenLnbByName, None),
-            )
+            .open_lnb_root_object_by_name(lnb_name)
             .map_err(status_from_hal_error)?;
-        let object = self.lnb_object_from_entry(entry)?;
+        let object = self.lnb_object_from_handle(Self::handle_from_runtime_entry(&entry));
         lnb_id.push(id);
         Ok(object)
     }
@@ -682,16 +535,11 @@ impl ITuner for TunerAidlService {
     }
 
     fn openDemuxById(&self, demux_id: i32) -> BinderResult<Strong<dyn IDemux>> {
-        let entry = self
-            .lock_runtime()?
-            .root_open_txn()
-            .open_demux_root_object_by_id(
-                demux_id,
-                public_api_call(AidlObjectKind::Tuner, AidlApi::TunerOpenDemuxById, None),
-            )
+        let (handle, _) = self
+            .open_root_handle(RootOpenRequest::DemuxById(demux_id))
             .map_err(status_from_hal_error)?;
-        self.demux_object_from_entry(entry, false)
-            .map(|(object, _id)| object)
+        let object = DemuxAidlObject::from_root_open(handle, self.context.clone());
+        Ok(BnDemux::new_binder(object, BinderFeatures::default()))
     }
 
     fn getDemuxInfo(&self, demux_id: i32) -> BinderResult<DemuxInfo> {
@@ -713,8 +561,146 @@ impl ITuner for TunerAidlService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::runtime_with_frontend_7;
     use maleicacid_tuner_hal2_domain_request::{DvrOpenKind, OpenDvrRequest};
     use maleicacid_tuner_hal2_service_runtime::{ObjectMethodUseCase, RuntimeOwnerRelation};
+
+    #[test]
+    fn known_lnb_voltage_enums_use_physical_lifetime_before_profile_rejection() {
+        use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::Result::Result as TunerResult;
+        use maleicacid_tuner_hal2_common::LnbPhysicalRailKey;
+        use maleicacid_tuner_hal2_service_runtime::{
+            FrontendCapabilitySnapshot, FrontendProbeOutcome, FrontendRuntimeId,
+            FrontendScalarCapability, LnbBackendFailureClass, LnbRegistryProfile,
+            RuntimeObjectLifecycleSnapshot, SatellitePowerTopology, ServiceBootOutcome,
+            StartupDiagnosticRecord,
+        };
+
+        let directory =
+            std::env::temp_dir().join(format!("tuner-lnb-voltage-enums-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let device_path = directory.join("frontend0");
+        // 実機を使わずopenは成立し、機器ioctlだけが失敗する制御nodeを用意する。
+        std::fs::File::create(&device_path).unwrap();
+        let unsupported_voltages = [
+            LnbVoltage::VOLTAGE_5V,
+            LnbVoltage::VOLTAGE_12V,
+            LnbVoltage::VOLTAGE_13V,
+            LnbVoltage::VOLTAGE_14V,
+            LnbVoltage::VOLTAGE_18V,
+            LnbVoltage::VOLTAGE_19V,
+        ];
+
+        for (backend, profile, id, group) in [
+            (
+                FrontendBackendKind::LinuxDvb,
+                LnbRegistryProfile::EarthPt1FixedLnb,
+                2_000_001,
+                0x2000_0000,
+            ),
+            (
+                FrontendBackendKind::Px4CharDevice,
+                LnbRegistryProfile::Px4Device15VOnly,
+                1_010_001,
+                0x1000_0000,
+            ),
+        ] {
+            let mut runtime = TunerServiceRuntime::new();
+            assert_eq!(
+                runtime.boot_from_probe_results([FrontendProbeOutcome::Available {
+                    id: FrontendRuntimeId(id),
+                    backend,
+                    system: FrontendSystem::IsdbS,
+                    path: device_path.clone(),
+                    lnb_physical_key: LnbPhysicalRailKey::new(backend, device_path.clone()),
+                    lnb_profile: Some(profile),
+                    satellite_power_topology: SatellitePowerTopology::InternalFixed15V,
+                    capability: FrontendCapabilitySnapshot {
+                        scalar: FrontendScalarCapability {
+                            min_frequency_hz: 1_049_480_000,
+                            max_frequency_hz: 2_053_000_000,
+                            min_symbol_rate: 28_860_000,
+                            max_symbol_rate: 28_860_000,
+                            acquire_range_hz: 0,
+                        },
+                        exclusive_group_id: group,
+                        isdbt_segment: None,
+                    },
+                }]),
+                ServiceBootOutcome::Ready
+            );
+            let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(runtime);
+            let lnb_ids = service.getLnbIds().unwrap();
+            assert_eq!(lnb_ids.len(), 1);
+            let lnb = service.openLnbById(lnb_ids[0]).unwrap();
+            for voltage in unsupported_voltages {
+                assert_eq!(
+                    lnb.setVoltage(voltage)
+                        .unwrap_err()
+                        .service_specific_error(),
+                    TunerResult::UNAVAILABLE.0
+                );
+            }
+            assert_eq!(
+                lnb.setVoltage(LnbVoltage(99))
+                    .unwrap_err()
+                    .service_specific_error(),
+                TunerResult::INVALID_ARGUMENT.0
+            );
+            // 公開15Vの実適用失敗で物理状態だけを隔離し、公開ILnbはLiveを保持する。
+            assert_eq!(
+                lnb.setVoltage(LnbVoltage::VOLTAGE_15V)
+                    .unwrap_err()
+                    .service_specific_error(),
+                TunerResult::UNKNOWN_ERROR.0
+            );
+            let (objects_before, diagnostics_before) = {
+                let runtime = service.lock_runtime().unwrap();
+                (
+                    runtime.runtime_object_diagnostic_snapshots(),
+                    runtime.startup_diagnostic_snapshot(),
+                )
+            };
+            assert_eq!(objects_before.len(), 1);
+            assert_eq!(
+                objects_before[0].lifecycle(),
+                RuntimeObjectLifecycleSnapshot::Live
+            );
+            assert!(diagnostics_before
+                .records()
+                .iter()
+                .any(|diagnostic| matches!(
+                    diagnostic,
+                    StartupDiagnosticRecord::LnbBackendFailure { record }
+                        if record.class == LnbBackendFailureClass::Indeterminate
+                            && record.lnb_id == lnb_ids[0]
+                )));
+            for voltage in unsupported_voltages.into_iter().chain([
+                LnbVoltage::NONE,
+                LnbVoltage::VOLTAGE_11V,
+                LnbVoltage::VOLTAGE_15V,
+            ]) {
+                assert_eq!(
+                    lnb.setVoltage(voltage)
+                        .unwrap_err()
+                        .service_specific_error(),
+                    TunerResult::INVALID_STATE.0
+                );
+            }
+            let runtime = service.lock_runtime().unwrap();
+            assert_eq!(
+                runtime.runtime_object_diagnostic_snapshots(),
+                objects_before
+            );
+            let diagnostics_after = runtime.startup_diagnostic_snapshot();
+            assert_eq!(diagnostics_after.records(), diagnostics_before.records());
+            assert_eq!(
+                diagnostics_after.dropped_count(),
+                diagnostics_before.dropped_count()
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn binder_dump_writes_the_canonical_snapshot_after_unlocking() {
@@ -747,6 +733,7 @@ mod tests {
                 backend: FrontendBackendKind::Px4CharDevice,
                 system: FrontendSystem::IsdbT,
                 path: "/dev/null".into(),
+                lnb_physical_key: None,
                 lnb_profile: None,
                 satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                 capability: FrontendCapabilitySnapshot {
@@ -784,34 +771,7 @@ mod tests {
 
     #[test]
     fn demux_frontend_bind_rejection_does_not_prevent_a_later_valid_bind() {
-        use maleicacid_tuner_hal2_service_runtime::{
-            FrontendCapabilitySnapshot, FrontendProbeOutcome, FrontendRuntimeId,
-            FrontendScalarCapability, SatellitePowerTopology, ServiceBootOutcome,
-        };
-
-        let mut runtime = TunerServiceRuntime::new();
-        assert_eq!(
-            runtime.boot_from_probe_results([FrontendProbeOutcome::Available {
-                id: FrontendRuntimeId(7),
-                backend: FrontendBackendKind::Px4CharDevice,
-                system: FrontendSystem::IsdbT,
-                path: "/dev/null".into(),
-                lnb_profile: None,
-                satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                capability: FrontendCapabilitySnapshot {
-                    scalar: FrontendScalarCapability {
-                        min_frequency_hz: 473_142_857,
-                        max_frequency_hz: 473_142_857,
-                        min_symbol_rate: 0,
-                        max_symbol_rate: 0,
-                        acquire_range_hz: 0,
-                    },
-                    exclusive_group_id: 7,
-                    isdbt_segment: None,
-                },
-            }]),
-            ServiceBootOutcome::Ready
-        );
+        let runtime = runtime_with_frontend_7();
         let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(runtime);
         let _frontend = service.openFrontendById(7).expect("Frontendを開く");
         let mut demux_ids = Vec::new();
@@ -843,9 +803,8 @@ mod tests {
         };
         use maleicacid_tuner_hal2_device::FrontendLivePacketSink;
         use maleicacid_tuner_hal2_service_runtime::{
-            FilterEventDeliverySnapshot, FilterEventDispatcher, FrontendCapabilitySnapshot,
-            FrontendDemuxPacketSink, FrontendProbeOutcome, FrontendRuntimeId,
-            FrontendScalarCapability, SatellitePowerTopology, ServiceBootOutcome,
+            FilterEventDeliverySnapshot, FilterEventDispatcher, FrontendDemuxPacketSink,
+            FrontendRuntimeId,
         };
         use std::sync::{Arc, Mutex};
 
@@ -874,29 +833,7 @@ mod tests {
             }
         }
 
-        let mut runtime = TunerServiceRuntime::new();
-        assert_eq!(
-            runtime.boot_from_probe_results([FrontendProbeOutcome::Available {
-                id: FrontendRuntimeId(7),
-                backend: FrontendBackendKind::Px4CharDevice,
-                system: FrontendSystem::IsdbT,
-                path: "/dev/null".into(),
-                lnb_profile: None,
-                satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                capability: FrontendCapabilitySnapshot {
-                    scalar: FrontendScalarCapability {
-                        min_frequency_hz: 473_142_857,
-                        max_frequency_hz: 473_142_857,
-                        min_symbol_rate: 0,
-                        max_symbol_rate: 0,
-                        acquire_range_hz: 0,
-                    },
-                    exclusive_group_id: 7,
-                    isdbt_segment: None,
-                },
-            }]),
-            ServiceBootOutcome::Ready
-        );
+        let runtime = runtime_with_frontend_7();
         let service = TunerAidlService::new(runtime).expect("Filter dispatcherの登録に成功する");
         let _frontend = service.openFrontendById(7).expect("Frontendを開く");
         let mut demux_ids = Vec::new();
@@ -928,7 +865,7 @@ mod tests {
         // productionの同一診断ownerを通じて累積値を更新する。
         let mut sink = FrontendDemuxPacketSink::new(
             service.context.runtime(),
-            7,
+            FrontendRuntimeId(7),
             0,
             Arc::new(DiscardFilterEvents),
         );
@@ -980,8 +917,11 @@ mod tests {
                 HalError::cleanup_failed("rollback", "queue解放失敗"),
             );
             let runtime = TunerServiceRuntime::new();
-            let target =
-                FrontendWorkerCleanupTarget::object(7, AidlObjectId(17), AidlObjectGeneration(2));
+            let target = FrontendWorkerCleanupTarget::object(
+                maleicacid_tuner_hal2_service_runtime::FrontendRuntimeId(7),
+                AidlObjectId(17),
+                AidlObjectGeneration(2),
+            );
             let mut report = FrontendWorkerCleanupExecutionReport::new();
             report.push(FrontendWorkerCleanupStepOutcome::WorkerTerminal {
                 target,
@@ -1111,36 +1051,117 @@ mod tests {
     }
 
     #[test]
-    fn dropped_frontend_object_releases_lease_for_reopen() {
-        use maleicacid_tuner_hal2_service_runtime::{
-            FrontendCapabilitySnapshot, FrontendProbeOutcome, FrontendRuntimeId,
-            FrontendScalarCapability, SatellitePowerTopology, ServiceBootOutcome,
+    fn root_handle_open_close_reopens_all_public_root_kinds() {
+        let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(
+            runtime_with_frontend_7(),
+        );
+
+        // 実際のAIDL公開入口で各種別の確定とclose後の再openを確認する。
+        for _ in 0..2 {
+            for request in [
+                RootOpenRequest::FrontendById(7),
+                RootOpenRequest::Demux,
+                RootOpenRequest::DemuxById(2),
+                RootOpenRequest::Descrambler,
+            ] {
+                match request {
+                    RootOpenRequest::FrontendById(id) => {
+                        service.openFrontendById(id).unwrap().close().unwrap()
+                    }
+                    RootOpenRequest::Demux => {
+                        let mut ids = Vec::new();
+                        let object = service.openDemux(&mut ids).unwrap();
+                        assert_eq!(ids, vec![1]);
+                        object.close().unwrap();
+                    }
+                    RootOpenRequest::DemuxById(id) => {
+                        service.openDemuxById(id).unwrap().close().unwrap()
+                    }
+                    RootOpenRequest::Descrambler => {
+                        service.openDescrambler().unwrap().close().unwrap()
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn root_demux_open_by_id_and_automatic_open_preserve_exclusivity() {
+        use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::Result::Result as TunerResult;
+        use std::sync::Barrier;
+
+        let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(
+            runtime_with_frontend_7(),
+        );
+        let published_ids = service.getDemuxIds().unwrap();
+        assert!(published_ids.contains(&1) && published_ids.contains(&2));
+        let assert_unavailable = |result: BinderResult<Strong<dyn IDemux>>| {
+            assert_eq!(
+                result
+                    .err()
+                    .expect("使用中のIDは再openできない")
+                    .service_specific_error(),
+                TunerResult::UNAVAILABLE.0
+            );
         };
 
-        let mut runtime = TunerServiceRuntime::new();
-        assert_eq!(
-            runtime.boot_from_probe_results([FrontendProbeOutcome::Available {
-                id: FrontendRuntimeId(7),
-                backend: FrontendBackendKind::Px4CharDevice,
-                system: FrontendSystem::IsdbT,
-                path: "/dev/null".into(),
-                lnb_profile: None,
-                satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                capability: FrontendCapabilitySnapshot {
-                    scalar: FrontendScalarCapability {
-                        min_frequency_hz: 473_142_857,
-                        max_frequency_hz: 473_142_857,
-                        min_symbol_rate: 0,
-                        max_symbol_rate: 0,
-                        acquire_range_hz: 0,
-                    },
-                    exclusive_group_id: 7,
-                    isdbt_segment: None,
-                },
-            }]),
-            ServiceBootOutcome::Ready
+        // 自動選択が返す先頭IDではなく、明示的に別のIDを先に確保する。
+        let explicit = service.openDemuxById(2).unwrap();
+        let mut ids = Vec::new();
+        let automatic = service.openDemux(&mut ids).unwrap();
+        assert_eq!(ids, vec![1]);
+        assert_unavailable(service.openDemuxById(2));
+        assert_unavailable(service.openDemuxById(1));
+        explicit.close().unwrap();
+
+        // 同じサービスの同じ空きIDを二つの呼出しが競合して確保する。
+        // 成功objectは両方の戻り値が得られるまで保持し、途中で枠を解放しない。
+        let start = Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                start.wait();
+                service
+                    .openDemuxById(2)
+                    .map_err(|error| error.service_specific_error())
+            });
+            let second = scope.spawn(|| {
+                start.wait();
+                service
+                    .openDemuxById(2)
+                    .map_err(|error| error.service_specific_error())
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let winner = match (first, second) {
+            (Ok(winner), Err(error)) | (Err(error), Ok(winner)) => {
+                assert_eq!(error, TunerResult::UNAVAILABLE.0);
+                winner
+            }
+            _ => panic!("競合した二つのopenのうち一方だけが成功する"),
+        };
+        assert_unavailable(service.openDemuxById(2));
+        assert_unavailable(service.openDemuxById(1));
+
+        // ID2を閉じて再確保しても、先に開いたID1の枠は保持される。
+        winner.close().unwrap();
+        let reopened = service.openDemuxById(2).unwrap();
+        assert_unavailable(service.openDemuxById(1));
+
+        // 逆にID1を閉じて自動再openしても、ID2の枠が消えない。
+        automatic.close().unwrap();
+        ids.clear();
+        let automatic = service.openDemux(&mut ids).unwrap();
+        assert_eq!(ids, vec![1]);
+        assert_unavailable(service.openDemuxById(2));
+        reopened.close().unwrap();
+        automatic.close().unwrap();
+    }
+
+    #[test]
+    fn dropped_frontend_object_releases_lease_for_reopen() {
+        let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(
+            runtime_with_frontend_7(),
         );
-        let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(runtime);
 
         let first = service.openFrontendById(7).expect("最初のopenが成功する");
         assert!(service.openFrontendById(7).is_err());
@@ -1177,7 +1198,7 @@ mod tests {
         {
             let mut runtime = service.lock_runtime().unwrap();
             runtime
-                .register_aidl_object_for_runtime(
+                .register_aidl_object_for_runtime_for_test(
                     AidlObjectKind::Filter,
                     AidlObjectId(10),
                     AidlObjectGeneration(1),
@@ -1203,7 +1224,7 @@ mod tests {
         {
             let mut runtime = service.lock_runtime().unwrap();
             runtime
-                .register_aidl_object_for_runtime(
+                .register_aidl_object_for_runtime_for_test(
                     AidlObjectKind::Filter,
                     AidlObjectId(11),
                     AidlObjectGeneration(1),
@@ -1227,11 +1248,8 @@ mod tests {
             let mut guard = runtime.lock().unwrap();
             guard
                 .root_open_txn()
-                .open_demux_root_object(public_api_call(
-                    AidlObjectKind::Tuner,
-                    AidlApi::TunerOpenDemux,
-                    None,
-                ))
+                .open_root_object(RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .unwrap()
         };
         let dvr_open = ObjectMethodUseCase::execute_after_live(
@@ -1263,6 +1281,11 @@ mod tests {
             dvr_open.runtime_entry.object_id(),
             dvr_open.runtime_entry.generation(),
         );
+        runtime
+            .lock()
+            .unwrap()
+            .commit_prepared_child_object(handle.object_id(), handle.generation())
+            .unwrap();
         let dvr = DvrAidlObject::new(handle, service.context.clone()).unwrap();
 
         assert!(dvr.close().is_ok());

@@ -1,4 +1,5 @@
 use maleicacid_tuner_hal2_common::{PoisonTrackedMutex, RuntimeLockKind};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -210,12 +211,15 @@ impl PacketDeliveryFailureTotals {
     }
 }
 
-fn saturating_increment_atomic_u64(counter: &AtomicU64, owner: &'static str) {
+pub(crate) fn saturating_increment_atomic_u64(counter: &AtomicU64, owner: &'static str) {
     let previous = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_add(1))
     });
     if matches!(previous, Ok(value) if value >= u64::MAX - 1) {
-        eprintln!("diagnostic_counter_saturated counter=record_failure_count owner={owner} instance={counter:p}");
+        let _diagnostic_result = writeln!(
+            std::io::stderr(),
+            "diagnostic_counter_saturated counter=record_failure_count owner={owner} instance={counter:p}"
+        );
     }
 }
 
@@ -253,7 +257,8 @@ impl<T> BoundedDiagnosticStore<T> {
 
     fn increment_dropped_count(&mut self) {
         if self.dropped_count >= u64::MAX - 1 {
-            eprintln!(
+            let _diagnostic_result = writeln!(
+                std::io::stderr(),
                 "diagnostic_counter_saturated counter=dropped_count owner={} instance={:p}",
                 std::any::type_name::<Self>(),
                 self,
@@ -1919,6 +1924,24 @@ impl DemuxTransactionDiagnosticRecord {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn assert_test_survives_stderr_failure(module: &str, test: &str) {
+    let module = module.split_once("::").unwrap().1;
+    let test_name = format!("{module}::{test}");
+    let stderr = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test_name, "--nocapture"])
+        .stderr(stderr)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{test_name}: {stdout}");
+    assert!(stdout.contains("1 passed"), "{test_name}: {stdout}");
+}
+
 #[cfg(test)]
 mod counter_saturation_tests {
     use super::*;
@@ -1944,6 +1967,15 @@ mod counter_saturation_tests {
                 assert_eq!(records.as_slice(), &[2, 3]);
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drop_count_saturation_survives_stderr_failure() {
+        assert_test_survives_stderr_failure(
+            module_path!(),
+            "saturated_drop_count_does_not_stop_record_replacement",
+        );
     }
 
     #[test]
@@ -2000,26 +2032,42 @@ mod counter_saturation_tests {
 mod backend_observation_tests {
     use super::*;
     use maleicacid_tuner_hal2_device::{
-        BackendTuneRollbackFailure, BackendTuneRollbackStep, BackendTuneStep,
+        BackendTuneRollbackFailure, BackendTuneRollbackStep, BackendTuneStep, FrontendControlFd,
     };
 
     #[test]
     fn observation_retains_frontend_reports_io_failure_and_loss_counters() {
-        use maleicacid_tuner_hal2_common::{FrontendDevicePath, HalErrorDetail};
-        use maleicacid_tuner_hal2_device::{
-            FrontendLivePumpReport, FrontendLiveReaderDescriptor, FrontendWorkerKind,
+        use maleicacid_tuner_hal2_common::{
+            FrontendDevicePath, FrontendIsdbtPartialReceptionRequirement, FrontendSystem,
+            FrontendTuneRequest, HalErrorDetail,
         };
-        let mut frontend =
-            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::LinuxDvb, None);
+        use maleicacid_tuner_hal2_device::{FrontendLivePumpReport, FrontendLiveReaderDescriptor};
+        let mut frontend = FrontendRuntime::new_with_frontend_control_fd(
+            7,
+            FrontendControlFd::new(
+                FrontendBackendKind::LinuxDvb,
+                FrontendDevicePath::new("/dev/dvb/adapter0/frontend0"),
+            ),
+        );
         frontend.fence_for_worker_replacement(1).unwrap();
         frontend
-            .install_live_reader_for_fenced_worker_generation(
+            .commit_tune_after_fence(
                 1,
                 FrontendLiveReaderDescriptor::dvb_dvr_device(
                     7,
                     FrontendDevicePath::new("/dev/dvb/adapter0/dvr0"),
                 ),
-                FrontendWorkerKind::Tune,
+                FrontendTuneRequest {
+                    system: FrontendSystem::IsdbT,
+                    frequency: 473_142_857,
+                    end_frequency: None,
+                    stream_id: None,
+                    stream_id_kind: None,
+                    bandwidth_hz: Some(6_000_000),
+                    symbol_rate: None,
+                    isdbt_layer_settings: Vec::new(),
+                    partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+                },
             )
             .unwrap();
         let report = FrontendLivePumpReport {
@@ -2081,7 +2129,13 @@ mod backend_observation_tests {
                 "/dev/dvb/adapter0/frontend0",
             ),
         ] {
-            let mut frontend = FrontendRuntime::new_with_px4_control_fd(7, backend, None);
+            let mut frontend = FrontendRuntime::new_with_frontend_control_fd(
+                7,
+                FrontendControlFd::new(
+                    backend,
+                    maleicacid_tuner_hal2_common::FrontendDevicePath::new(path),
+                ),
+            );
             let generation = frontend.generation();
             let primary = HalError::IoctlFailed {
                 backend: name,

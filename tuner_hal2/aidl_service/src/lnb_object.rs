@@ -2,7 +2,7 @@ use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::ILnbCallback:
 use binder::{Interface, Result as BinderResult, Strong};
 use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
 
-use crate::object_handle::{AidlObjectHandle, AidlObjectHandleError, AidlObjectKind};
+use crate::object_handle::AidlObjectHandle;
 use crate::object_runtime::{
     drop_leak_object_from_drop, execute_callback_unregistration_runtime_use_case,
     execute_lnb_callback_registration_runtime_use_case,
@@ -17,12 +17,11 @@ pub struct LnbAidlObject {
 impl Interface for LnbAidlObject {}
 
 impl LnbAidlObject {
-    pub fn new(
+    pub(crate) fn from_root_open(
         handle: AidlObjectHandle,
         context: SharedAidlServiceContext,
-    ) -> Result<Self, AidlObjectHandleError> {
-        handle.ensure_kind(AidlObjectKind::Lnb)?;
-        Ok(Self { handle, context })
+    ) -> Self {
+        Self { handle, context }
     }
 
     pub const fn handle(&self) -> AidlObjectHandle {

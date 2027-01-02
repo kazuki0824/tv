@@ -15,17 +15,18 @@ use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
 use maleicacid_tuner_hal2_service_runtime::CallbackRegistrationArtifactOutcome;
 use maleicacid_tuner_hal2_service_runtime::{
     close_lnb_explicit_after_object_close_begin_use_case, close_object_use_case,
-    finish_object_close_use_case, CallbackArtifactCleanupResult,
-    CallbackArtifactRuntimeSplitDiagnosticRecord, CallbackArtifactRuntimeSplitOutcome,
-    CallbackArtifactRuntimeSplitPhase, CloseCleanupAttemptCompletion,
-    FrontendWorkerTerminationUseCase, ObjectArtifactCleanupCommand, ObjectArtifactCleanupExecutor,
-    ObjectCleanupDiagnosticRecord, ObjectCleanupExecutionReport, ObjectCloseCleanupAttempt,
-    ObjectCloseCleanupFailure, ObjectCloseRuntimeExecutor, ObjectCloseTxn,
-    ObjectDomainCleanupCommand, ObjectDomainCleanupExecutor, ObjectMethodExecutionToken,
-    ObjectMethodUseCase, ObjectMethodUseCaseBuildError, ObjectQueryRequest, ObjectQueryResponse,
-    ObjectRuntimeCleanupCommand, OwnerCallbackCleanupArtifactCommand,
-    OwnerCallbackCleanupUseCaseOutcome, TunerServiceRuntime,
+    finish_object_close_use_case, record_lnb_drop_leak_after_domain_cleanup_command,
+    CallbackArtifactCleanupResult, CallbackArtifactRuntimeSplitDiagnosticRecord,
+    CallbackArtifactRuntimeSplitOutcome, CallbackArtifactRuntimeSplitPhase,
+    CloseCleanupAttemptCompletion, FrontendWorkerTerminationUseCase, ObjectArtifactCleanupCommand,
+    ObjectArtifactCleanupExecutor, ObjectCleanupDiagnosticRecord, ObjectCleanupExecutionReport,
+    ObjectCloseCleanupAttempt, ObjectCloseCleanupFailure, ObjectCloseRuntimeExecutor,
+    ObjectCloseTxn, ObjectDomainCleanupCommand, ObjectDomainCleanupExecutor,
+    ObjectMethodExecutionToken, ObjectMethodUseCase, ObjectMethodUseCaseBuildError,
+    ObjectQueryRequest, ObjectQueryResponse, ObjectRuntimeCleanupCommand,
+    OwnerCallbackCleanupArtifactCommand, OwnerCallbackCleanupUseCaseOutcome, TunerServiceRuntime,
 };
+use std::time::{Duration, Instant};
 
 use crate::callback_store::PreparedCallbackArtifactToken;
 use crate::dvr_callback_delivery::finish_dvr_status_notifier_cleanup;
@@ -828,11 +829,15 @@ impl<'a> ObjectCloseRuntimeExecutor for AidlObjectCloseRuntimeExecutor<'a> {
 
 struct AidlObjectArtifactCleanupExecutor<'a> {
     context: &'a SharedAidlServiceContext,
+    dvr_wait_deadline: Option<Instant>,
 }
 
 impl<'a> AidlObjectArtifactCleanupExecutor<'a> {
-    fn new(context: &'a SharedAidlServiceContext) -> Self {
-        Self { context }
+    fn new(context: &'a SharedAidlServiceContext, dvr_wait_deadline: Option<Instant>) -> Self {
+        Self {
+            context,
+            dvr_wait_deadline,
+        }
     }
 }
 
@@ -853,20 +858,6 @@ impl<'a> AidlObjectDomainCleanupExecutor<'a> {
         )?
         .cleanup_result
     }
-
-    fn cleanup_lnb(&self, command: ObjectDomainCleanupCommand) -> Result<(), HalError> {
-        close_lnb_explicit_after_object_close_begin_use_case(
-            self.context.runtime(),
-            command.object_id(),
-            command.generation(),
-        )
-    }
-
-    fn record_lnb_drop_leak(&self, command: ObjectDomainCleanupCommand) -> Result<(), HalError> {
-        let runtime = self.context.runtime();
-        let mut guard = lock_runtime(&runtime)?;
-        guard.record_lnb_drop_leak_after_domain_cleanup_command(command)
-    }
 }
 
 impl<'a> ObjectDomainCleanupExecutor for AidlObjectDomainCleanupExecutor<'a> {
@@ -878,43 +869,29 @@ impl<'a> ObjectDomainCleanupExecutor for AidlObjectDomainCleanupExecutor<'a> {
     }
 
     fn execute_lnb_cleanup(&mut self, command: ObjectDomainCleanupCommand) -> Result<(), HalError> {
-        self.cleanup_lnb(command)
+        close_lnb_explicit_after_object_close_begin_use_case(self.context.runtime(), command)
     }
 
     fn execute_lnb_drop_leak_record(
         &mut self,
         command: ObjectDomainCleanupCommand,
     ) -> Result<(), HalError> {
-        self.record_lnb_drop_leak(command)
+        record_lnb_drop_leak_after_domain_cleanup_command(self.context.runtime(), command)
     }
 }
 
-fn handle_from_artifact_cleanup_command(
-    command: &ObjectArtifactCleanupCommand,
-) -> AidlObjectHandle {
-    AidlObjectHandle::new(
-        command.object_kind(),
-        command.object_id(),
-        command.generation(),
-    )
-}
-
-impl<'a> AidlObjectArtifactCleanupExecutor<'a> {
-    fn execute_callback_cleanup_command(
-        &self,
+impl<'a> ObjectArtifactCleanupExecutor for AidlObjectArtifactCleanupExecutor<'a> {
+    fn execute_callback_cleanup(
+        &mut self,
         command: ObjectArtifactCleanupCommand,
     ) -> Result<(), ObjectCloseCleanupFailure> {
         let step = command.step();
-        let owner_command = command.owner_callback_cleanup_command().copied().ok_or_else(|| {
-            ObjectCloseCleanupFailure::new(
-                step,
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "callback artifact cleanup command missing service_runtime owner callback command",
-                ),
-            )
-        })?;
         let runtime = self.context.runtime();
+        let owner_command = {
+            let guard = lock_runtime(&runtime)
+                .map_err(|error| ObjectCloseCleanupFailure::new(step, error))?;
+            command.owner_callback_cleanup_command(&guard)?
+        };
         let artifact_result = self
             .context
             .clear_owner_callback_artifacts_bridge(&owner_command);
@@ -932,32 +909,9 @@ impl<'a> AidlObjectArtifactCleanupExecutor<'a> {
             }
         };
         guard
-            .finish_object_close_callback_cleanup_outcome(owner_command, artifact_result)
+            .finish_object_close_callback_cleanup_outcome(command, artifact_result)
             .map(|_| ())
             .map_err(|error| ObjectCloseCleanupFailure::new(step, error))
-    }
-}
-
-impl<'a> ObjectArtifactCleanupExecutor for AidlObjectArtifactCleanupExecutor<'a> {
-    fn execute_owner_callback_cleanup(
-        &mut self,
-        command: ObjectArtifactCleanupCommand,
-    ) -> Result<(), ObjectCloseCleanupFailure> {
-        self.execute_callback_cleanup_command(command)
-    }
-
-    fn execute_descendant_callback_cleanup(
-        &mut self,
-        command: ObjectArtifactCleanupCommand,
-    ) -> Result<(), ObjectCloseCleanupFailure> {
-        self.execute_callback_cleanup_command(command)
-    }
-
-    fn execute_lnb_owner_loss_callback_cleanup(
-        &mut self,
-        command: ObjectArtifactCleanupCommand,
-    ) -> Result<(), ObjectCloseCleanupFailure> {
-        self.execute_callback_cleanup_command(command)
     }
 
     fn execute_dvr_status_notifier_cleanup(
@@ -965,8 +919,7 @@ impl<'a> ObjectArtifactCleanupExecutor for AidlObjectArtifactCleanupExecutor<'a>
         command: ObjectArtifactCleanupCommand,
     ) -> Result<(), ObjectCloseCleanupFailure> {
         let step = command.step();
-        let handle = handle_from_artifact_cleanup_command(&command);
-        finish_dvr_status_notifier_cleanup(self.context, handle)
+        finish_dvr_status_notifier_cleanup(self.context, &command, self.dvr_wait_deadline)
             .map_err(|error| ObjectCloseCleanupFailure::new(step, error))
     }
 }
@@ -974,10 +927,11 @@ impl<'a> ObjectArtifactCleanupExecutor for AidlObjectArtifactCleanupExecutor<'a>
 fn execute_close_cleanup_plan_with_executor(
     context: &SharedAidlServiceContext,
     attempt: ObjectCloseCleanupAttempt,
+    dvr_wait_deadline: Option<Instant>,
 ) -> (CloseCleanupAttemptCompletion, ObjectCleanupExecutionReport) {
     let mut runtime_executor = AidlObjectCloseRuntimeExecutor::new(context);
     let mut domain_executor = AidlObjectDomainCleanupExecutor::new(context);
-    let mut artifact_executor = AidlObjectArtifactCleanupExecutor::new(context);
+    let mut artifact_executor = AidlObjectArtifactCleanupExecutor::new(context, dvr_wait_deadline);
     attempt.execute_cleanup_report_with_executor(
         &mut runtime_executor,
         &mut domain_executor,
@@ -1009,10 +963,8 @@ fn finish_object_close_plan(
     completion: CloseCleanupAttemptCompletion,
     cleanup_report: ObjectCleanupExecutionReport,
 ) -> Result<(), HalError> {
-    let cleanup_result = cleanup_report.clone().into_result();
-    let public_error = cleanup_result
-        .clone()
-        .err()
+    let public_error = cleanup_report
+        .first_error()
         .map(ObjectCloseCleanupFailure::into_error);
     let record_result =
         context.record_object_cleanup_diagnostic_fallback(ObjectCleanupDiagnosticRecord::close(
@@ -1023,19 +975,22 @@ fn finish_object_close_plan(
         ));
     let runtime = context.runtime();
     let finish_result = match lock_runtime(&runtime) {
-        Ok(mut guard) => finish_object_close_use_case(&mut guard, completion, cleanup_result),
+        Ok(mut guard) => finish_object_close_use_case(&mut guard, completion).map_err(|error| {
+            use maleicacid_tuner_hal2_service_runtime::ObjectCleanupFinishError;
+            match error {
+                ObjectCleanupFinishError::WrongOwner { error, .. } => {
+                    guard.mark_service_critical();
+                    error
+                }
+                ObjectCleanupFinishError::Failed(error) => error,
+            }
+        }),
         Err(error) => Err(error),
     };
-    match (finish_result, record_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Err(primary), Err(cleanup)) => Err(compose_primary_cleanup_failure(
-            "object close diagnostic record failed after finish failure",
-            primary,
-            cleanup,
-        )),
+    if let Err(error) = record_result {
+        log::error!("object closeの診断記録に失敗しました: handle={handle:?} error={error:?}");
     }
-    .map_err(|error| log_close_hal_error(handle, "finish", error))
+    finish_result.map_err(|error| log_close_hal_error(handle, "finish", error))
 }
 
 mod drop_leak;
@@ -1052,8 +1007,8 @@ pub fn close_object_after_close_preflight(
     if object_close_is_idempotent_complete(context, handle)? {
         return Ok(());
     }
-    let result =
-        execute_close_after_preflight_once(context, handle, method).map_err(status_from_hal_error);
+    let result = execute_close_after_preflight_once(context, handle, method, true)
+        .map_err(status_from_hal_error);
     if result.is_err() && object_close_is_idempotent_complete(context, handle)? {
         return Ok(());
     }
@@ -1090,18 +1045,36 @@ fn execute_close_after_preflight_once(
     context: &SharedAidlServiceContext,
     handle: AidlObjectHandle,
     method: AidlMethodCall,
+    wait_for_dvr: bool,
 ) -> Result<(), HalError> {
-    let close_plan = {
+    let (close_plan, dvr_wait_deadline) = {
         let runtime = context.runtime();
         let mut guard = lock_runtime(&runtime)?;
-        close_object_use_case(
+        let deadline = if wait_for_dvr {
+            Some(
+                Instant::now()
+                    .checked_add(Duration::from_millis(
+                        guard.capability_snapshot().worker_reaper_deadline_ms,
+                    ))
+                    .ok_or_else(|| {
+                        HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "DVR通知worker回収期限が上限を超えました",
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
+        let plan = close_object_use_case(
             &mut guard,
             handle.object_id(),
             handle.generation(),
             handle.object_kind(),
             method,
         )
-        .map_err(|error| log_close_hal_error(handle, "begin-close", error))?
+        .map_err(|error| log_close_hal_error(handle, "begin-close", error))?;
+        (plan, deadline)
     };
     let cleanup_attempt = {
         let runtime = context.runtime();
@@ -1111,7 +1084,7 @@ fn execute_close_after_preflight_once(
             .map_err(|error| log_close_hal_error(handle, "begin-cleanup", error))?
     };
     let (completion, cleanup_report) =
-        execute_close_cleanup_plan_with_executor(context, cleanup_attempt);
+        execute_close_cleanup_plan_with_executor(context, cleanup_attempt, dvr_wait_deadline);
     finish_object_close_plan(context, handle, completion, cleanup_report)
 }
 
@@ -1120,11 +1093,12 @@ pub(crate) fn retry_cleanup_from_reaper(
     handle: AidlObjectHandle,
     method: AidlMethodCall,
 ) -> Result<(), HalError> {
-    execute_close_after_preflight_once(context, handle, method)
+    execute_close_after_preflight_once(context, handle, method, false)
 }
 
 #[cfg(test)]
 mod tests {
+    use maleicacid_tuner_hal2_service_runtime::RootOpenRequest;
     use std::sync::{Arc, Mutex};
 
     use super::drop_leak::drop_leak_object;
@@ -1177,13 +1151,11 @@ mod tests {
                 let mut guard = runtime.lock().unwrap();
                 let entry = guard
                     .root_open_txn()
-                    .open_demux_root_object(AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenDemux,
-                    })
+                    .open_root_object(RootOpenRequest::Demux)
+                    .map(|(entry, _)| entry)
                     .unwrap();
                 guard
-                    .unregister_aidl_object_after_registration_failure(
+                    .unregister_aidl_object_after_registration_failure_for_test(
                         entry.object_id(),
                         entry.generation(),
                     )
@@ -1195,10 +1167,8 @@ mod tests {
                     let mut guard = runtime.lock().unwrap();
                     guard
                         .root_open_txn()
-                        .open_demux_root_object(AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenDemux,
-                        })
+                        .open_root_object(RootOpenRequest::Demux)
+                        .map(|(entry, _)| entry)
                         .unwrap()
                 };
                 let runtime_open = ObjectMethodUseCase::execute_after_live(
@@ -1233,13 +1203,19 @@ mod tests {
                 .unwrap();
                 let mut guard = runtime.lock().unwrap();
                 guard
-                    .unregister_aidl_object_after_registration_failure(
+                    .commit_prepared_child_object(
                         runtime_open.runtime_entry.object_id(),
                         runtime_open.runtime_entry.generation(),
                     )
                     .unwrap();
                 guard
-                    .register_aidl_object_for_runtime(
+                    .unregister_aidl_object_after_registration_failure_for_test(
+                        runtime_open.runtime_entry.object_id(),
+                        runtime_open.runtime_entry.generation(),
+                    )
+                    .unwrap();
+                guard
+                    .register_aidl_object_for_runtime_for_test(
                         kind,
                         object_id,
                         generation,
@@ -1258,10 +1234,8 @@ mod tests {
                     let mut guard = runtime.lock().unwrap();
                     guard
                         .root_open_txn()
-                        .open_demux_root_object(AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenDemux,
-                        })
+                        .open_root_object(RootOpenRequest::Demux)
+                        .map(|(entry, _)| entry)
                         .unwrap()
                 };
                 let runtime_open = ObjectMethodUseCase::execute_after_live(
@@ -1290,13 +1264,19 @@ mod tests {
                 .unwrap();
                 let mut guard = runtime.lock().unwrap();
                 guard
-                    .unregister_aidl_object_after_registration_failure(
+                    .commit_prepared_child_object(
                         runtime_open.runtime_entry.object_id(),
                         runtime_open.runtime_entry.generation(),
                     )
                     .unwrap();
                 guard
-                    .register_aidl_object_for_runtime(
+                    .unregister_aidl_object_after_registration_failure_for_test(
+                        runtime_open.runtime_entry.object_id(),
+                        runtime_open.runtime_entry.generation(),
+                    )
+                    .unwrap();
+                guard
+                    .register_aidl_object_for_runtime_for_test(
                         kind,
                         object_id,
                         generation,
@@ -1314,13 +1294,11 @@ mod tests {
                 let mut guard = runtime.lock().unwrap();
                 let entry = guard
                     .root_open_txn()
-                    .open_descrambler_root_object(AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenDescrambler,
-                    })
+                    .open_root_object(RootOpenRequest::Descrambler)
+                    .map(|(entry, _)| entry)
                     .unwrap();
                 guard
-                    .unregister_aidl_object_after_registration_failure(
+                    .unregister_aidl_object_after_registration_failure_for_test(
                         entry.object_id(),
                         entry.generation(),
                     )
@@ -1333,7 +1311,7 @@ mod tests {
         };
         let mut guard = runtime.lock().unwrap();
         guard
-            .register_aidl_object_for_runtime(
+            .register_aidl_object_for_runtime_for_test(
                 kind,
                 object_id,
                 generation,
@@ -1343,6 +1321,34 @@ mod tests {
             .unwrap();
         drop(guard);
         runtime
+    }
+
+    #[test]
+    fn shared_runtime_with_live_object_remaps_published_child() {
+        use maleicacid_tuner_hal2_service_runtime::RuntimeObjectLifecycleSnapshot;
+
+        for kind in [AidlObjectKind::Filter, AidlObjectKind::Dvr] {
+            let object_id = AidlObjectId(91_080);
+            let generation = AidlObjectGeneration(2);
+            let runtime = shared_runtime_with_live_object(kind, object_id, generation, 91_080);
+            let snapshots = runtime
+                .lock()
+                .unwrap()
+                .runtime_object_diagnostic_snapshots();
+            assert_eq!(snapshots.len(), 2);
+            let child = snapshots
+                .iter()
+                .find(|snapshot| snapshot.object_kind() == kind)
+                .unwrap();
+            assert_eq!(child.object_id(), object_id);
+            assert_eq!(child.generation(), generation);
+            assert_eq!(child.lifecycle(), RuntimeObjectLifecycleSnapshot::Live);
+            assert_ne!(child.public_runtime_id().0, 91_080);
+            assert!(snapshots.iter().any(|snapshot| {
+                snapshot.object_kind() == AidlObjectKind::Demux
+                    && snapshot.lifecycle() == RuntimeObjectLifecycleSnapshot::Live
+            }));
+        }
     }
 
     fn shared_runtime_with_object_table_only(
@@ -1355,7 +1361,7 @@ mod tests {
         runtime
             .lock()
             .unwrap()
-            .register_aidl_object_for_runtime(
+            .register_aidl_object_for_runtime_for_test(
                 kind,
                 object_id,
                 generation,
@@ -1513,7 +1519,7 @@ mod tests {
         {
             let mut guard = runtime.lock().unwrap();
             guard
-                .register_aidl_object_for_runtime(
+                .register_aidl_object_for_runtime_for_test(
                     AidlObjectKind::Demux,
                     demux_handle.object_id(),
                     demux_handle.generation(),
@@ -1522,7 +1528,7 @@ mod tests {
                 )
                 .unwrap();
             guard
-                .register_aidl_object_for_runtime(
+                .register_aidl_object_for_runtime_for_test(
                     AidlObjectKind::Filter,
                     filter_handle.object_id(),
                     filter_handle.generation(),
