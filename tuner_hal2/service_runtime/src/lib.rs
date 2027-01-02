@@ -3964,6 +3964,50 @@ mod tests {
         }
     }
 
+    fn allocate_configured_pes_filter(
+        runtime: &mut TunerServiceRuntime,
+        demux_id: crate::registry::DemuxRuntimeId,
+        pid: i32,
+    ) -> crate::registry::FilterRegistryEntry {
+        let filter = runtime
+            .transact_allocate_filter_runtime(demux_id.0)
+            .unwrap();
+        runtime
+            .register_demux_filter_runtime(
+                demux_id.0,
+                filter.id.0,
+                &configured_pes_filter_request(),
+            )
+            .unwrap();
+        runtime
+            .transact_configure_filter_runtime_request(
+                filter.id.0,
+                configured_pes_filter_config(pid),
+            )
+            .unwrap();
+        filter
+    }
+
+    fn allocate_descrambler_with_pid_200(
+        runtime: &mut TunerServiceRuntime,
+        demux_id: crate::registry::DemuxRuntimeId,
+        filter_id: crate::registry::FilterRuntimeId,
+    ) -> crate::registry::DescramblerRegistryEntry {
+        let descrambler = runtime
+            .descrambler_mutation_context()
+            .allocate_descrambler_runtime()
+            .unwrap();
+        runtime
+            .descrambler_mutation_context()
+            .set_descrambler_demux_source(descrambler.id.0, demux_id.0)
+            .unwrap();
+        runtime
+            .descrambler_pid_txn()
+            .add_non_null_source(descrambler.id, 200, filter_id)
+            .unwrap();
+        descrambler
+    }
+
     fn assert_product_profile_opens_filter_through_demux_use_case(open_type: FilterOpenType) {
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         let demux_entry = {
@@ -4329,35 +4373,9 @@ mod tests {
     fn descrambler_key_clear_without_key_keeps_bound_demux_and_pid_claims() {
         let mut runtime = TunerServiceRuntime::new();
         let demux = runtime.transact_allocate_demux_runtime().unwrap();
-        let filter = runtime
-            .transact_allocate_filter_runtime(demux.id.0)
-            .unwrap();
-        runtime
-            .register_demux_filter_runtime(
-                demux.id.0,
-                filter.id.0,
-                &configured_pes_filter_request(),
-            )
-            .unwrap();
-        runtime
-            .transact_configure_filter_runtime_request(
-                filter.id.0,
-                configured_pes_filter_config(200),
-            )
-            .unwrap();
+        let filter = allocate_configured_pes_filter(&mut runtime, demux.id, 200);
 
-        let descrambler = runtime
-            .descrambler_mutation_context()
-            .allocate_descrambler_runtime()
-            .unwrap();
-        runtime
-            .descrambler_mutation_context()
-            .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
-            .unwrap();
-        runtime
-            .descrambler_pid_txn()
-            .add_non_null_source(descrambler.id, 200, filter.id)
-            .unwrap();
+        let descrambler = allocate_descrambler_with_pid_200(&mut runtime, demux.id, filter.id);
 
         runtime
             .set_descrambler_key_token(descrambler.id.0, &[0x00])
@@ -4550,22 +4568,7 @@ mod tests {
         use maleicacid_tuner_hal2_common::{HalInvalidArgumentKind, HalInvalidStateKind};
         let mut runtime = TunerServiceRuntime::new();
         let demux = runtime.transact_allocate_demux_runtime().unwrap();
-        let filter = runtime
-            .transact_allocate_filter_runtime(demux.id.0)
-            .unwrap();
-        runtime
-            .register_demux_filter_runtime(
-                demux.id.0,
-                filter.id.0,
-                &configured_pes_filter_request(),
-            )
-            .unwrap();
-        runtime
-            .transact_configure_filter_runtime_request(
-                filter.id.0,
-                configured_pes_filter_config(0x1fff),
-            )
-            .unwrap();
+        let filter = allocate_configured_pes_filter(&mut runtime, demux.id, 0x1fff);
         for bound in [false, true] {
             let descrambler = runtime
                 .descrambler_mutation_context()
@@ -4640,22 +4643,7 @@ mod tests {
         let mut runtime = TunerServiceRuntime::new();
         let owner_demux = runtime.transact_allocate_demux_runtime().unwrap();
         let other_demux = runtime.transact_allocate_demux_runtime().unwrap();
-        let filter = runtime
-            .transact_allocate_filter_runtime(other_demux.id.0)
-            .unwrap();
-        runtime
-            .register_demux_filter_runtime(
-                other_demux.id.0,
-                filter.id.0,
-                &configured_pes_filter_request(),
-            )
-            .unwrap();
-        runtime
-            .transact_configure_filter_runtime_request(
-                filter.id.0,
-                configured_pes_filter_config(200),
-            )
-            .unwrap();
+        let filter = allocate_configured_pes_filter(&mut runtime, other_demux.id, 200);
 
         let descrambler = runtime
             .descrambler_mutation_context()
@@ -4689,22 +4677,7 @@ mod tests {
     fn descrambler_add_pid_rejects_pid_claimed_by_other_session() {
         let mut runtime = TunerServiceRuntime::new();
         let demux = runtime.transact_allocate_demux_runtime().unwrap();
-        let filter = runtime
-            .transact_allocate_filter_runtime(demux.id.0)
-            .unwrap();
-        runtime
-            .register_demux_filter_runtime(
-                demux.id.0,
-                filter.id.0,
-                &configured_pes_filter_request(),
-            )
-            .unwrap();
-        runtime
-            .transact_configure_filter_runtime_request(
-                filter.id.0,
-                configured_pes_filter_config(200),
-            )
-            .unwrap();
+        let filter = allocate_configured_pes_filter(&mut runtime, demux.id, 200);
 
         let first = runtime
             .descrambler_mutation_context()
@@ -4861,34 +4834,8 @@ mod tests {
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
-        let filter = runtime
-            .transact_allocate_filter_runtime(demux.id.0)
-            .unwrap();
-        runtime
-            .register_demux_filter_runtime(
-                demux.id.0,
-                filter.id.0,
-                &configured_pes_filter_request(),
-            )
-            .unwrap();
-        runtime
-            .transact_configure_filter_runtime_request(
-                filter.id.0,
-                configured_pes_filter_config(200),
-            )
-            .unwrap();
-        let descrambler = runtime
-            .descrambler_mutation_context()
-            .allocate_descrambler_runtime()
-            .unwrap();
-        runtime
-            .descrambler_mutation_context()
-            .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
-            .unwrap();
-        runtime
-            .descrambler_pid_txn()
-            .add_non_null_source(descrambler.id, 200, filter.id)
-            .unwrap();
+        let filter = allocate_configured_pes_filter(&mut runtime, demux.id, 200);
+        allocate_descrambler_with_pid_200(&mut runtime, demux.id, filter.id);
 
         runtime
             .push_frontend_ts_packet_to_bound_demuxes(
@@ -4930,34 +4877,8 @@ mod tests {
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
-        let filter = runtime
-            .transact_allocate_filter_runtime(demux.id.0)
-            .unwrap();
-        runtime
-            .register_demux_filter_runtime(
-                demux.id.0,
-                filter.id.0,
-                &configured_pes_filter_request(),
-            )
-            .unwrap();
-        runtime
-            .transact_configure_filter_runtime_request(
-                filter.id.0,
-                configured_pes_filter_config(200),
-            )
-            .unwrap();
-        let descrambler = runtime
-            .descrambler_mutation_context()
-            .allocate_descrambler_runtime()
-            .unwrap();
-        runtime
-            .descrambler_mutation_context()
-            .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
-            .unwrap();
-        runtime
-            .descrambler_pid_txn()
-            .add_non_null_source(descrambler.id, 200, filter.id)
-            .unwrap();
+        let filter = allocate_configured_pes_filter(&mut runtime, demux.id, 200);
+        allocate_descrambler_with_pid_200(&mut runtime, demux.id, filter.id);
         // 同一設定はNoopなので、PIDを保ったままPES条件を変えて世代を進める。
         let before = runtime
             .registry()
@@ -5050,34 +4971,8 @@ mod tests {
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
-        let filter = runtime
-            .transact_allocate_filter_runtime(demux.id.0)
-            .unwrap();
-        runtime
-            .register_demux_filter_runtime(
-                demux.id.0,
-                filter.id.0,
-                &configured_pes_filter_request(),
-            )
-            .unwrap();
-        runtime
-            .transact_configure_filter_runtime_request(
-                filter.id.0,
-                configured_pes_filter_config(200),
-            )
-            .unwrap();
-        let descrambler = runtime
-            .descrambler_mutation_context()
-            .allocate_descrambler_runtime()
-            .unwrap();
-        runtime
-            .descrambler_mutation_context()
-            .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
-            .unwrap();
-        runtime
-            .descrambler_pid_txn()
-            .add_non_null_source(descrambler.id, 200, filter.id)
-            .unwrap();
+        let filter = allocate_configured_pes_filter(&mut runtime, demux.id, 200);
+        allocate_descrambler_with_pid_200(&mut runtime, demux.id, filter.id);
         runtime
             .transact_configure_filter_runtime_request(
                 filter.id.0,
@@ -5118,22 +5013,7 @@ mod tests {
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
-        let filter = runtime
-            .transact_allocate_filter_runtime(demux.id.0)
-            .unwrap();
-        runtime
-            .register_demux_filter_runtime(
-                demux.id.0,
-                filter.id.0,
-                &configured_pes_filter_request(),
-            )
-            .unwrap();
-        runtime
-            .transact_configure_filter_runtime_request(
-                filter.id.0,
-                configured_pes_filter_config(200),
-            )
-            .unwrap();
+        let filter = allocate_configured_pes_filter(&mut runtime, demux.id, 200);
         runtime.transact_start_filter_runtime(filter.id.0).unwrap();
 
         let key_slot = DescramblerKeySlot::empty()
@@ -5148,18 +5028,7 @@ mod tests {
                 Arc::new(SharedTestKeyReference(Mutex::new(Some(key_slot.clone())))),
             )
             .unwrap();
-        let descrambler = runtime
-            .descrambler_mutation_context()
-            .allocate_descrambler_runtime()
-            .unwrap();
-        runtime
-            .descrambler_mutation_context()
-            .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
-            .unwrap();
-        runtime
-            .descrambler_pid_txn()
-            .add_non_null_source(descrambler.id, 200, filter.id)
-            .unwrap();
+        let descrambler = allocate_descrambler_with_pid_200(&mut runtime, demux.id, filter.id);
         runtime
             .set_descrambler_key_token(descrambler.id.0, &token_bytes)
             .unwrap();
@@ -5490,22 +5359,7 @@ mod tests {
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
-        let filter = runtime
-            .transact_allocate_filter_runtime(demux.id.0)
-            .unwrap();
-        runtime
-            .register_demux_filter_runtime(
-                demux.id.0,
-                filter.id.0,
-                &configured_pes_filter_request(),
-            )
-            .unwrap();
-        runtime
-            .transact_configure_filter_runtime_request(
-                filter.id.0,
-                configured_pes_filter_config(200),
-            )
-            .unwrap();
+        let filter = allocate_configured_pes_filter(&mut runtime, demux.id, 200);
         runtime.transact_start_filter_runtime(filter.id.0).unwrap();
 
         let current_key_slot = DescramblerKeySlot::empty()
@@ -5520,18 +5374,7 @@ mod tests {
             .registry_mut_for_test()
             .publish_descrambler_key_resolution(token, reference.clone())
             .unwrap();
-        let descrambler = runtime
-            .descrambler_mutation_context()
-            .allocate_descrambler_runtime()
-            .unwrap();
-        runtime
-            .descrambler_mutation_context()
-            .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
-            .unwrap();
-        runtime
-            .descrambler_pid_txn()
-            .add_non_null_source(descrambler.id, 200, filter.id)
-            .unwrap();
+        let descrambler = allocate_descrambler_with_pid_200(&mut runtime, demux.id, filter.id);
         runtime
             .set_descrambler_key_token(descrambler.id.0, &token_bytes)
             .unwrap();
@@ -5589,34 +5432,8 @@ mod tests {
     fn demux_owner_loss_cleans_bound_descrambler_session() {
         let mut runtime = TunerServiceRuntime::new();
         let demux = runtime.transact_allocate_demux_runtime().unwrap();
-        let filter = runtime
-            .transact_allocate_filter_runtime(demux.id.0)
-            .unwrap();
-        runtime
-            .register_demux_filter_runtime(
-                demux.id.0,
-                filter.id.0,
-                &configured_pes_filter_request(),
-            )
-            .unwrap();
-        runtime
-            .transact_configure_filter_runtime_request(
-                filter.id.0,
-                configured_pes_filter_config(200),
-            )
-            .unwrap();
-        let descrambler = runtime
-            .descrambler_mutation_context()
-            .allocate_descrambler_runtime()
-            .unwrap();
-        runtime
-            .descrambler_mutation_context()
-            .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
-            .unwrap();
-        runtime
-            .descrambler_pid_txn()
-            .add_non_null_source(descrambler.id, 200, filter.id)
-            .unwrap();
+        let filter = allocate_configured_pes_filter(&mut runtime, demux.id, 200);
+        let descrambler = allocate_descrambler_with_pid_200(&mut runtime, demux.id, filter.id);
 
         assert!(runtime
             .transact_unregister_demux_runtime(demux.id.0)
@@ -5636,35 +5453,9 @@ mod tests {
     fn descrambler_remove_pid_rejects_stale_source_filter_generation() {
         let mut runtime = TunerServiceRuntime::new();
         let demux = runtime.transact_allocate_demux_runtime().unwrap();
-        let filter = runtime
-            .transact_allocate_filter_runtime(demux.id.0)
-            .unwrap();
-        runtime
-            .register_demux_filter_runtime(
-                demux.id.0,
-                filter.id.0,
-                &configured_pes_filter_request(),
-            )
-            .unwrap();
-        runtime
-            .transact_configure_filter_runtime_request(
-                filter.id.0,
-                configured_pes_filter_config(200),
-            )
-            .unwrap();
+        let filter = allocate_configured_pes_filter(&mut runtime, demux.id, 200);
 
-        let descrambler = runtime
-            .descrambler_mutation_context()
-            .allocate_descrambler_runtime()
-            .unwrap();
-        runtime
-            .descrambler_mutation_context()
-            .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
-            .unwrap();
-        runtime
-            .descrambler_pid_txn()
-            .add_non_null_source(descrambler.id, 200, filter.id)
-            .unwrap();
+        let descrambler = allocate_descrambler_with_pid_200(&mut runtime, demux.id, filter.id);
         // 同一設定はNoopなので、PIDを保ったままPES条件を変えて世代を進める。
         let before = runtime
             .registry()
