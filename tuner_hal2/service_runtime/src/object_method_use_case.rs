@@ -1162,17 +1162,36 @@ mod execution_token_tests {
                 .set_descrambler_demux_source(descrambler_id, demux_id)
                 .unwrap();
         }
-        let pid = DescramblerPidClaim::from_demux_input(200).unwrap().pid();
-        let has_claim = || {
-            shared
-                .lock()
-                .unwrap()
+        let (demux_generation, expected_claim) = {
+            let runtime = shared.lock().unwrap();
+            let demux_runtime = runtime
+                .registry()
+                .demux_runtime(crate::registry::DemuxRuntimeId(demux_id))
+                .unwrap();
+            (
+                demux_runtime.generation(),
+                DescramblerPidClaim::from_source_filter(
+                    200,
+                    filter_id,
+                    demux_runtime.filter_snapshot(filter_id).unwrap().generation,
+                )
+                .unwrap(),
+            )
+        };
+        let resolved_claims = || {
+            let runtime = shared.lock().unwrap();
+            let descrambler_runtime = runtime
                 .registry()
                 .descrambler_runtime(crate::registry::DescramblerRuntimeId(descrambler_id))
-                .unwrap()
-                .has_pid_claim(pid)
+                .unwrap();
+            (
+                descrambler_runtime.has_pid_claim(expected_claim.pid()),
+                descrambler_runtime
+                    .resolved_claim_set_for_demux(demux_id, demux_generation, |_| None)
+                    .map(|claim_set| claim_set.into_parts().0),
+            )
         };
-        assert!(!has_claim());
+        assert_eq!(resolved_claims(), (false, None));
         for add in [true, false] {
             ObjectMethodUseCase::execute_after_live(
                 &shared,
@@ -1212,7 +1231,12 @@ mod execution_token_tests {
                 },
             )
             .unwrap();
-            assert_eq!(has_claim(), add);
+            let (has_claim, claims) = resolved_claims();
+            assert_eq!(has_claim, add);
+            assert_eq!(
+                claims.as_deref(),
+                add.then_some(std::slice::from_ref(&expected_claim)),
+            );
         }
     }
 }

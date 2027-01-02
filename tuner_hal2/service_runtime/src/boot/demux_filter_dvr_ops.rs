@@ -521,22 +521,6 @@ impl TunerServiceRuntime {
     ) -> Result<(), HalError> {
         self.transact_configure_dvr_runtime_request(dvr_id, request)
     }
-
-    pub(crate) fn attach_dvr_filter(
-        &mut self,
-        dvr_id: DvrRuntimeId,
-        filter_id: FilterRuntimeId,
-    ) -> Result<(), HalError> {
-        self.transact_attach_dvr_filter(dvr_id, filter_id)
-    }
-
-    pub(crate) fn detach_dvr_filter(
-        &mut self,
-        dvr_id: DvrRuntimeId,
-        filter_id: FilterRuntimeId,
-    ) -> Result<(), HalError> {
-        self.transact_detach_dvr_filter(dvr_id, filter_id)
-    }
 }
 
 /// child objectのallocation、registration、rollbackを所有するcall-local owner。
@@ -1049,7 +1033,7 @@ impl TunerServiceRuntime {
             filter_generation,
             dispatch,
         )?;
-        self.attach_dvr_filter(dvr_id, filter_id)
+        self.transact_attach_dvr_filter(dvr_id, filter_id)
     }
 
     pub fn detach_dvr_filter_for_object(
@@ -1067,7 +1051,7 @@ impl TunerServiceRuntime {
             filter_generation,
             dispatch,
         )?;
-        self.detach_dvr_filter(dvr_id, filter_id)
+        self.transact_detach_dvr_filter(dvr_id, filter_id)
     }
 
     pub fn stop_dvr_for_object(
