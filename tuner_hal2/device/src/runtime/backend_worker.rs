@@ -3555,6 +3555,96 @@ mod tests {
     }
 
     #[test]
+    fn submit_until_and_cleanup_wait_for_native_tls_teardown() {
+        use std::cell::RefCell;
+        struct Teardown(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for Teardown {
+            fn drop(&mut self) {
+                if self.0.send(()).is_ok() {
+                    let _ = self.1.recv();
+                }
+            }
+        }
+        thread_local! {
+            static TEARDOWN: RefCell<Option<Teardown>> = const { RefCell::new(None) };
+        }
+        for failed in [false, true] {
+            for poll in [false, true] {
+                let backend = FrontendBackendKind::LinuxDvb;
+                let control = FrontendControlFd::new(backend, FrontendDevicePath::new("/dev/null"));
+                let expected = FrontendBackendSubmitFailure {
+                    generation: 103,
+                    error: HalError::Unsupported("submit failure before TLS teardown"),
+                    rollback_succeeded: true,
+                    step: Some(BackendTuneStep::ApplyChannel),
+                    rollback_failure: None,
+                };
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let worker_control = control.clone();
+                let failure = expected.clone();
+                let ticket = FrontendBackendSubmitTicket::start_with(103, move || {
+                    TEARDOWN
+                        .with(|slot| *slot.borrow_mut() = Some(Teardown(entered_tx, release_rx)));
+                    if failed {
+                        Err(failure)
+                    } else {
+                        Ok(FrontendBackendSession::open_session_for_test(
+                            backend,
+                            &worker_control,
+                            File::open("/dev/null").unwrap(),
+                        )
+                        .unwrap())
+                    }
+                })
+                .unwrap();
+                let (returned_tx, returned_rx) = mpsc::channel();
+                let submit = thread::spawn(move || {
+                    returned_tx
+                        .send(ticket.wait_until(Instant::now() + Duration::from_millis(100)))
+                        .unwrap();
+                });
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let returned = returned_rx.recv_timeout(Duration::from_millis(500));
+                let Ok(FrontendBackendSubmitWait::TimedOut(mut pending)) = returned else {
+                    // 負試験でもnative joinを解放し、永久待機させない。
+                    release_tx.send(()).unwrap();
+                    let _ = submit.join();
+                    panic!("TLS破棄中のsubmit_untilが期限付き回収票を返しませんでした");
+                };
+                submit.join().unwrap();
+                assert_eq!(control.has_active_worker().unwrap(), !failed);
+                let (observed_tx, observed_rx) = mpsc::channel();
+                let collector = thread::spawn(move || {
+                    let not_complete = pending.try_complete_cleanup().is_none();
+                    let not_finished = !pending
+                        .wait_until_cleanup(Some(Instant::now() + Duration::from_millis(20)))
+                        .unwrap();
+                    observed_tx.send(not_complete && not_finished).unwrap();
+                    assert!(pending
+                        .wait_until_cleanup(Some(Instant::now() + Duration::from_secs(2)))
+                        .unwrap());
+                    if poll {
+                        pending.try_complete_cleanup().expect("native join完了済み")
+                    } else {
+                        pending.complete_cleanup()
+                    }
+                });
+                let observed = observed_rx.recv_timeout(Duration::from_millis(500));
+                release_tx.send(()).unwrap();
+                let result = collector.join().unwrap();
+                assert_eq!(observed, Ok(true));
+                if failed {
+                    assert_eq!(result.unwrap_err(), expected);
+                } else {
+                    assert!(result.is_ok());
+                }
+                assert!(!control.has_active_worker().unwrap());
+            }
+        }
+    }
+
+    #[test]
     fn delayed_submit_keeps_primary_and_rollback_failure_in_both_cleanup_paths() {
         for poll in [false, true] {
             let (release, wait) = mpsc::sync_channel(1);

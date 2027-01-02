@@ -22,6 +22,16 @@ fn owner_failure_to_hal(error: WorkerRuntimeOwnerFailure, name: &'static str) ->
                 format!("{name}: thread join failed"),
             );
         }
+        WorkerRuntimeOwnerFailure::JoinObserverStartFailure { errno } => {
+            return HalError::Io {
+                backend: name,
+                operation: "物理join実行thread生成",
+                path: None,
+                errno,
+                detail: HalErrorDetail::new("join observer could not start"),
+            };
+        }
+        WorkerRuntimeOwnerFailure::JoinObserverHandoffFailure => "physical join handoff failed",
         WorkerRuntimeOwnerFailure::ResultLockPoison => {
             return HalError::WorkerLockPoisoned {
                 owner: name,
@@ -89,8 +99,8 @@ where
         Ok(Self { owner, name })
     }
 
-    pub(crate) fn is_thread_finished(&self) -> bool {
-        self.owner.is_thread_finished()
+    pub(crate) fn is_body_finished(&self) -> bool {
+        self.owner.is_body_finished()
     }
 
     pub(crate) fn request_stop(&self) {

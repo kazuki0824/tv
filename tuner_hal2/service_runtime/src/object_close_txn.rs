@@ -2184,6 +2184,10 @@ pub struct DvrNotifierWorker {
 }
 
 impl DvrNotifierWorker {
+    pub fn is_body_finished(&self) -> bool {
+        self.worker.is_body_finished()
+    }
+
     pub fn is_finished(&self) -> bool {
         self.worker.is_finished()
     }

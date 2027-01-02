@@ -7,6 +7,8 @@ const WORKER_REAPER_WAIT_POLL_MS: u64 = 10;
 pub enum WorkerRuntimeOwnerFailure {
     ThreadPanic,
     JoinFailure,
+    JoinObserverStartFailure { errno: Option<i32> },
+    JoinObserverHandoffFailure,
     ResultLockPoison,
     CompletionLockPoison,
     MissingReport,
@@ -20,6 +22,15 @@ impl WorkerRuntimeOwnerFailure {
             Self::ThreadPanic | Self::JoinFailure => {
                 return WorkerTerminalResult::PanicOrJoinFailure;
             }
+            Self::JoinObserverStartFailure { errno } => HalError::Io {
+                backend: owner,
+                operation: "物理join実行thread生成",
+                path: None,
+                errno,
+                detail: maleicacid_tuner_hal2_common::HalErrorDetail::new(
+                    "join observer could not start",
+                ),
+            },
             Self::ResultLockPoison => HalError::WorkerLockPoisoned {
                 owner,
                 lock: WorkerLockKind::Result,
@@ -28,7 +39,9 @@ impl WorkerRuntimeOwnerFailure {
                 owner,
                 lock: WorkerLockKind::Completion,
             },
-            Self::MissingReport | Self::ResultAlreadyCollected => HalError::internal(
+            Self::MissingReport
+            | Self::ResultAlreadyCollected
+            | Self::JoinObserverHandoffFailure => HalError::internal(
                 HalInternalKind::InvariantViolation,
                 format!("{owner}: {self:?}"),
             ),
@@ -239,13 +252,23 @@ impl<T> WorkerCleanupAuthority<T> {
     }
 }
 
+// 本体結果の通知とnative joinの完了は別の事実。TLS破棄中もReady/Joiningを維持する。
+enum WorkerJoinState {
+    Ready {
+        handle: std::thread::JoinHandle<()>,
+        pending_failure: Option<WorkerRuntimeOwnerFailure>,
+    },
+    Joining,
+    Joined(Result<(), WorkerRuntimeOwnerFailure>),
+}
+
 /// `WorkerRuntime`だけが発行するopaqueな物理result/join権限。
 /// 独自generation、retry policy、reaper registry、domain stateは所有しない。
 pub struct WorkerHandle<T, E> {
     result: std::sync::Arc<std::sync::Mutex<Option<Result<T, E>>>>,
     owner_failure: std::sync::Arc<std::sync::Mutex<Option<WorkerRuntimeOwnerFailure>>>,
     completion: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-    join: Option<std::thread::JoinHandle<()>>,
+    join: std::sync::Arc<(std::sync::Mutex<WorkerJoinState>, std::sync::Condvar)>,
     collected: bool,
     context: WorkerContext,
 }
@@ -259,13 +282,14 @@ impl<T, E> WorkerHandle<T, E> {
         T: Send + 'static,
         E: Send + 'static,
     {
-        Self::start_with_context(name, run, WorkerContext::new())
+        Self::start_with_context(name, run, WorkerContext::new(), || {})
     }
 
     fn start_with_context(
         name: String,
         run: impl FnOnce(WorkerContext) -> Result<T, E> + Send + 'static,
         context: WorkerContext,
+        body_completion_signal: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<Self>
     where
         T: Send + 'static,
@@ -313,15 +337,99 @@ impl<T, E> WorkerHandle<T, E> {
                     wake.notify_all();
                 }
             }
+            body_completion_signal();
         })?;
         Ok(Self {
             result,
             owner_failure,
             completion,
-            join: Some(join),
+            join: std::sync::Arc::new((
+                std::sync::Mutex::new(WorkerJoinState::Ready {
+                    handle: join,
+                    pending_failure: None,
+                }),
+                std::sync::Condvar::new(),
+            )),
             collected: false,
             context,
         })
+    }
+
+    // Native joinは期限付き呼出し・pollのlaneと分離する。追加するのは一つの既存
+    // handleに従属する一回限りのjoin実行だけであり、独立した回収義務を作らない。
+    // spawn失敗時にnative handleを失わないよう、起動成功後にchannelで移管する。
+    fn start_join_observer(
+        &self,
+        state: &mut WorkerJoinState,
+    ) -> Result<(), WorkerRuntimeOwnerFailure> {
+        if !matches!(state, WorkerJoinState::Ready { .. }) {
+            return Ok(());
+        }
+        let target = std::sync::Arc::clone(&self.join);
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<std::thread::JoinHandle<()>>(1);
+        let observer = std::thread::Builder::new()
+            .name("worker-physical-join".into())
+            .spawn(move || {
+                let Ok(handle) = receiver.recv() else { return };
+                let result = handle
+                    .join()
+                    .map_err(|_| WorkerRuntimeOwnerFailure::JoinFailure);
+                let (state, wake) = &*target;
+                if let Ok(mut state) = state.lock() {
+                    *state = WorkerJoinState::Joined(result);
+                }
+                wake.notify_all();
+            })
+            .map_err(
+                |error| WorkerRuntimeOwnerFailure::JoinObserverStartFailure {
+                    errno: error.raw_os_error(),
+                },
+            );
+        let observer = match observer {
+            Ok(observer) => observer,
+            Err(error) => {
+                if let WorkerJoinState::Ready {
+                    pending_failure, ..
+                } = state
+                {
+                    *pending_failure = Some(error);
+                }
+                return Err(error);
+            }
+        };
+        drop(observer);
+        let WorkerJoinState::Ready { handle, .. } =
+            std::mem::replace(state, WorkerJoinState::Joining)
+        else {
+            return Err(WorkerRuntimeOwnerFailure::ResultAlreadyCollected);
+        };
+        if let Err(error) = sender.send(handle) {
+            let failure = WorkerRuntimeOwnerFailure::JoinObserverHandoffFailure;
+            *state = WorkerJoinState::Ready {
+                handle: error.0,
+                pending_failure: Some(failure),
+            };
+            return Err(failure);
+        }
+        Ok(())
+    }
+
+    fn poll_joined(
+        &self,
+    ) -> Result<Option<Result<(), WorkerRuntimeOwnerFailure>>, WorkerRuntimeOwnerFailure> {
+        let mut state = self
+            .join
+            .0
+            .lock()
+            .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
+        // is_finishedはjoinを試行する契機にだけ利用する。TLS破棄完了の証拠ではない。
+        if matches!(&*state, WorkerJoinState::Ready { handle, .. } if handle.is_finished()) {
+            self.start_join_observer(&mut state)?;
+        }
+        match *state {
+            WorkerJoinState::Joined(result) => Ok(Some(result)),
+            _ => Ok(None),
+        }
     }
 
     pub fn collect_if_finished(&mut self) -> WorkerRuntimePoll<T, E> {
@@ -341,10 +449,19 @@ impl<T, E> WorkerHandle<T, E> {
         if !completed {
             return WorkerRuntimePoll::Running;
         }
-        if let Some(handle) = self.join.take() {
-            if handle.join().is_err() {
+        match self.poll_joined() {
+            Ok(None)
+            | Err(
+                WorkerRuntimeOwnerFailure::JoinObserverStartFailure { .. }
+                | WorkerRuntimeOwnerFailure::JoinObserverHandoffFailure,
+            ) => {
+                // 起動不能時も回収権限を消費しない。期限付き待機が起動失敗を返す。
+                return WorkerRuntimePoll::Running;
+            }
+            Ok(Some(Ok(()))) => {}
+            Ok(Some(Err(error))) | Err(error) => {
                 self.collected = true;
-                return WorkerRuntimePoll::OwnerFailure(WorkerRuntimeOwnerFailure::JoinFailure);
+                return WorkerRuntimePoll::OwnerFailure(error);
             }
         }
         self.collected = true;
@@ -359,19 +476,47 @@ impl<T, E> WorkerHandle<T, E> {
             return Err(WorkerRuntimeOwnerFailure::ResultAlreadyCollected);
         }
         self.collected = true;
-        if let Some(handle) = self.join.take() {
-            if handle.join().is_err() {
-                return Err(WorkerRuntimeOwnerFailure::JoinFailure);
+        {
+            let (state, wake) = &*self.join;
+            let mut state = state
+                .lock()
+                .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
+            loop {
+                match &*state {
+                    WorkerJoinState::Joined(result) => {
+                        (*result)?;
+                        break;
+                    }
+                    WorkerJoinState::Ready { .. } => {
+                        let WorkerJoinState::Ready { handle, .. } =
+                            std::mem::replace(&mut *state, WorkerJoinState::Joining)
+                        else {
+                            return Err(WorkerRuntimeOwnerFailure::ResultAlreadyCollected);
+                        };
+                        drop(state);
+                        handle
+                            .join()
+                            .map_err(|_| WorkerRuntimeOwnerFailure::JoinFailure)?;
+                        break;
+                    }
+                    WorkerJoinState::Joining => {
+                        state = wake
+                            .wait(state)
+                            .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
+                    }
+                }
             }
         }
         self.take_result()
     }
 
+    pub fn is_body_finished(&self) -> bool {
+        // 汚染も正常な実行中と扱わず、回収経路の型付き失敗へ進める。
+        self.completion.0.lock().map(|value| *value).unwrap_or(true)
+    }
+
     pub fn is_thread_finished(&self) -> bool {
-        self.join
-            .as_ref()
-            .map(|handle| handle.is_finished())
-            .unwrap_or(true)
+        matches!(self.poll_joined(), Ok(Some(_)))
     }
 
     pub fn request_stop(&self) {
@@ -392,12 +537,48 @@ impl<T, E> WorkerHandle<T, E> {
         &self,
         deadline: Option<std::time::Instant>,
     ) -> Result<bool, WorkerRuntimeOwnerFailure> {
-        let (completed, wake) = &*self.completion;
-        let mut completed = completed
+        {
+            let (completed, wake) = &*self.completion;
+            let mut completed = completed
+                .lock()
+                .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
+            while !*completed {
+                match deadline {
+                    Some(deadline) => {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            return Ok(false);
+                        }
+                        let (next, _) = wake
+                            .wait_timeout(completed, deadline.saturating_duration_since(now))
+                            .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
+                        completed = next;
+                    }
+                    None => {
+                        completed = wake
+                            .wait(completed)
+                            .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
+                    }
+                }
+            }
+        }
+        let (state, wake) = &*self.join;
+        let mut state = state
             .lock()
             .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
+        if let WorkerJoinState::Ready {
+            pending_failure, ..
+        } = &mut *state
+        {
+            // 非blocking照会で起動失敗してもnative handleは維持し、その型付き原因を
+            // 次の有界待機で返す。別の試行が成功済みなら旧失敗を持ち越さない。
+            if let Some(error) = pending_failure.take() {
+                return Err(error);
+            }
+        }
+        self.start_join_observer(&mut state)?;
         loop {
-            if *completed {
+            if let WorkerJoinState::Joined(_) = *state {
                 return Ok(true);
             }
             match deadline {
@@ -406,17 +587,14 @@ impl<T, E> WorkerHandle<T, E> {
                     if now >= deadline {
                         return Ok(false);
                     }
-                    let (next, timeout) = wake
-                        .wait_timeout(completed, deadline.saturating_duration_since(now))
+                    let (next, _) = wake
+                        .wait_timeout(state, deadline.saturating_duration_since(now))
                         .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
-                    completed = next;
-                    if timeout.timed_out() && !*completed {
-                        return Ok(false);
-                    }
+                    state = next;
                 }
                 None => {
-                    completed = wake
-                        .wait(completed)
+                    state = wake
+                        .wait(state)
                         .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
                 }
             }
@@ -450,11 +628,7 @@ pub enum WorkerTerminalResult<T> {
 
 impl<T, E> Drop for WorkerHandle<T, E> {
     fn drop(&mut self) {
-        if self
-            .join
-            .as_ref()
-            .is_some_and(|thread| !thread.is_finished())
-        {
+        if !self.completion.0.lock().is_ok_and(|completed| *completed) {
             self.request_stop();
         }
     }
@@ -605,6 +779,13 @@ impl<T> WorkerRuntime<T> {
     pub const fn generation(&self) -> u64 {
         self.generation
     }
+    pub fn is_body_finished(&self) -> bool {
+        self.handle
+            .as_ref()
+            .map(|handle| handle.is_body_finished())
+            .unwrap_or(true)
+    }
+
     pub fn is_finished(&self) -> bool {
         self.handle
             .as_ref()
@@ -1072,7 +1253,8 @@ impl WorkerRuntime<()> {
             generation,
             WorkerContext::new(),
             worker,
-            move |_| completion_signal(),
+            |_| {},
+            completion_signal,
         )
     }
 
@@ -1097,6 +1279,7 @@ impl WorkerRuntime<()> {
             WorkerContext::new(),
             worker,
             terminal_observer,
+            || {},
         )
     }
 
@@ -1107,6 +1290,7 @@ impl WorkerRuntime<()> {
         context: WorkerContext,
         worker: F,
         terminal_observer: C,
+        body_completion_signal: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<WorkerRuntime<T>>
     where
         T: Send + 'static,
@@ -1133,6 +1317,7 @@ impl WorkerRuntime<()> {
                 Ok::<_, ()>(terminal)
             },
             context,
+            body_completion_signal,
         )?;
         Ok(WorkerRuntime {
             owner_id,
@@ -1744,6 +1929,17 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
     {
         use maleicacid_tuner_hal2_common::{HalError, HalInternalKind};
         {
+            let worker = self.worker.lock().map_err(HalError::LockPoisoned)?;
+            if matches!(&*worker, SupervisorWorkerState::Running(worker) if worker.is_body_finished())
+                || matches!(&*worker, SupervisorWorkerState::Finished(_))
+            {
+                return Err(HalError::cleanup_failed(
+                    "監督ワーカー",
+                    "監督ワーカーは処理を終了しています",
+                ));
+            }
+        }
+        {
             let mut state = self.lock_supervisor_state()?;
             if state
                 .active
@@ -1972,6 +2168,14 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
                         .saturating_sub(reaping.supervisor_transferred_at().elapsed())
                 })
                 .min();
+            // 本体完了通知はnative joinより前に届く。回収義務が残る間だけ
+            // 既存の有界監視周期で物理join完了を再観測する。
+            let next_wait = if state.reaping.is_empty() {
+                next_wait
+            } else {
+                let poll = std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS);
+                Some(next_wait.map_or(poll, |wait| wait.min(poll)))
+            };
             return Ok((
                 None,
                 next_wait.and_then(|wait| std::time::Instant::now().checked_add(wait)),
@@ -2002,6 +2206,7 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
             self.worker_context.clone(),
             run,
             terminal_observer,
+            || {},
         )
         .map_err(|error| HalError::Io {
             backend: name,
@@ -2457,51 +2662,82 @@ mod tests {
 
     #[test]
     fn published_completion_is_joined_before_collection_reports_completed() {
-        use super::{WorkerContext, WorkerHandle, WorkerRuntimePoll};
-        use std::sync::{mpsc, Arc, Condvar, Mutex};
-        use std::time::Duration;
+        use super::{WorkerRuntime, WorkerRuntimePoll};
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
 
-        let result = Arc::new(Mutex::new(Some(Ok::<u32, ()>(7))));
-        let owner_failure = Arc::new(Mutex::new(None));
-        let completion = Arc::new((Mutex::new(true), Condvar::new()));
-        let (release_tx, release_rx) = mpsc::channel();
-        let join = std::thread::spawn(move || {
-            release_rx.recv().unwrap();
-        });
-        let handle = WorkerHandle {
-            result,
-            owner_failure,
-            completion,
-            join: Some(join),
-            collected: false,
-            context: WorkerContext::new(),
-        };
-
-        let (poll_tx, poll_rx) = mpsc::channel();
-        let collector = std::thread::spawn(move || {
-            let mut handle = handle;
-            let observed = match handle.collect_if_finished() {
-                WorkerRuntimePoll::Running => 0,
-                WorkerRuntimePoll::Completed(Ok(7)) => 1,
-                WorkerRuntimePoll::Completed(Ok(_))
-                | WorkerRuntimePoll::Completed(Err(_))
-                | WorkerRuntimePoll::OwnerFailure(_) => 2,
-            };
-            poll_tx.send(observed).unwrap();
-        });
-
-        match poll_rx.recv_timeout(Duration::from_millis(50)) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Ok(0) => panic!("完了公開後の回収が物理スレッド終了前にRunningへ戻りました"),
-            Ok(_) => panic!("物理スレッド終了前に回収結果が確定しました"),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                panic!("回収スレッドが結果を返さず終了しました")
+        struct TlsBlocker(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for TlsBlocker {
+            fn drop(&mut self) {
+                if self.0.send(()).is_ok() {
+                    let _ = self.1.recv();
+                }
             }
         }
-
-        release_tx.send(()).unwrap();
-        assert_eq!(poll_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
-        collector.join().unwrap();
+        thread_local! {
+            static TLS_BLOCKER: RefCell<Option<TlsBlocker>> = const { RefCell::new(None) };
+        }
+        for wait_first in [false, true] {
+            for fail in [false, true] {
+                let (started_tx, started_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let mut owner =
+                    WorkerRuntime::spawn_handle("tls-physical-join".into(), move || {
+                        TLS_BLOCKER.with(|slot| {
+                            *slot.borrow_mut() = Some(TlsBlocker(started_tx, release_rx))
+                        });
+                        if fail {
+                            Err(23u32)
+                        } else {
+                            Ok(7u32)
+                        }
+                    })
+                    .unwrap();
+                started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert!(owner.is_body_finished());
+                // 本体終了後なので、is_finishedだけではTLS破棄の阻止を検出できない。
+                {
+                    let state = owner.join.0.lock().unwrap();
+                    assert!(
+                        matches!(&*state, super::WorkerJoinState::Ready { handle, .. } if handle.is_finished())
+                    );
+                }
+                // 旧コードのjoinを試す負試験でもTLS破棄が永久に止まらないよう、
+                // 独立threadへownerを移し、こちらがreleaseの権限を保つ。
+                let (pending_tx, pending_rx) = mpsc::channel();
+                let collector = std::thread::spawn(move || {
+                    let deadline = Some(Instant::now() + Duration::from_millis(20));
+                    let pending = if wait_first {
+                        !owner.wait_until_finished(deadline).unwrap()
+                            && matches!(owner.collect_if_finished(), WorkerRuntimePoll::Running)
+                    } else {
+                        matches!(owner.collect_if_finished(), WorkerRuntimePoll::Running)
+                            && !owner.wait_until_finished(deadline).unwrap()
+                    };
+                    pending_tx
+                        .send(pending && !owner.is_thread_finished())
+                        .unwrap();
+                    assert!(owner
+                        .wait_until_finished(Some(Instant::now() + Duration::from_secs(2)))
+                        .unwrap());
+                    let outcome = if fail { Err(23) } else { Ok(7) };
+                    assert!(
+                        matches!(owner.collect_if_finished(), WorkerRuntimePoll::Completed(actual) if actual == outcome)
+                    );
+                    assert!(matches!(
+                        owner.collect_if_finished(),
+                        WorkerRuntimePoll::OwnerFailure(
+                            super::WorkerRuntimeOwnerFailure::ResultAlreadyCollected
+                        )
+                    ));
+                });
+                let pending = pending_rx.recv_timeout(Duration::from_millis(500));
+                release_tx.send(()).unwrap();
+                assert_eq!(pending, Ok(true));
+                collector.join().unwrap();
+            }
+        }
     }
 
     #[test]

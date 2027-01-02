@@ -60,7 +60,7 @@ struct DvrStatusNotifierReaperJob {
 
 impl WorkerRuntimeSupervisorActiveEntry for DvrStatusNotifier {
     fn supervisor_is_finished(&self) -> bool {
-        self.worker.is_finished()
+        self.worker.is_body_finished()
     }
 
     fn supervisor_request_stop(&self) {

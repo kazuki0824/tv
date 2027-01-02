@@ -1131,7 +1131,7 @@ impl FrontendWorkerSlot {
     fn is_running(&self) -> bool {
         self.thread_result
             .as_ref()
-            .is_some_and(|owner| !owner.is_thread_finished())
+            .is_some_and(|owner| !owner.is_body_finished())
     }
 
     fn completed_result(&mut self) -> Option<(FrontendWorkerCompletion, WorkerExit)> {
