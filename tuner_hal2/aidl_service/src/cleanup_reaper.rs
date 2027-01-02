@@ -1748,6 +1748,142 @@ mod tests {
     }
 
     #[test]
+    fn admission_monitor_confirms_unverified_dvr_stop_after_reservation_return() {
+        use crate::dvr_callback_delivery::tests::prepare_unconfirmed_stop_for_test;
+        use maleicacid_tuner_hal2_domain_request::DvrOpenKind;
+        use maleicacid_tuner_hal2_service_runtime::{TunerServiceRuntime, WorkerRuntime};
+        use std::sync::{mpsc, Mutex};
+
+        for kind in [DvrOpenKind::Playback, DvrOpenKind::Record] {
+            for parent in [false, true] {
+                // 予約なし・同世代の予約・別ownerで容量満杯・実開始中を区別する。
+                for (reservation_owner_is_target, start_pending) in [
+                    (None, false),
+                    (Some(true), false),
+                    (Some(false), false),
+                    (None, true),
+                ] {
+                    let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                    let mut snapshot = runtime.lock().unwrap().capability_snapshot();
+                    snapshot.cleanup_reaper_capacity = 1;
+                    snapshot.cleanup_terminal_deadline_ms = 20;
+                    snapshot.cleanup_retry_schedule_ms = [0, 5, 10, 20];
+                    let queue = Arc::new(CleanupReaperQueue::from_snapshot(snapshot));
+                    let context =
+                        AidlServiceContext::from_shared_runtime_with_cleanup_reaper_for_test(
+                            Arc::clone(&runtime),
+                            Some(Arc::clone(&queue)),
+                        );
+                    let (target, stopped, finish, held_start) =
+                        prepare_unconfirmed_stop_for_test(&context, kind, parent, start_pending);
+                    // 受付監督が物理cleanupを再投入した場合は実laneへの到達を記録する。
+                    let (job_started, duplicate_job) = mpsc::channel();
+                    let weak = Arc::downgrade(&context);
+                    let policy = queue.policy;
+                    let runner = Arc::new(move |job: CleanupJob, pending, worker| {
+                        let _ = job_started.send(());
+                        run_cleanup_job(weak.clone(), policy, job, pending, worker);
+                    });
+                    let reaper =
+                        WorkerRuntime::start_reaper_queue(1, "停止受付再確認", runner).unwrap();
+                    let unrelated = AidlObjectHandle::new(
+                        AidlObjectKind::Demux,
+                        AidlObjectId(99990),
+                        AidlObjectGeneration(1),
+                    );
+                    let reserved_handle = reservation_owner_is_target.map(|same_owner| {
+                        if same_owner {
+                            target
+                        } else {
+                            unrelated
+                        }
+                    });
+                    let mut reservation = reserved_handle.map(|handle| {
+                        let job = CleanupJob {
+                            handle,
+                            registered_at: Instant::now(),
+                            execution_started_at: None,
+                        };
+                        reaper
+                            .reserve_pending([(CleanupJobKey::from_handle(handle), job)])
+                            .unwrap()
+                    });
+                    queue.install(reaper.clone()).unwrap();
+                    let (notice, observed_grace) = mpsc::sync_channel(1);
+                    queue.admission_grace_notice.set(notice).unwrap();
+                    // 通常の受付入口で実監督を起動し、以後の停止照会は試験から行わない。
+                    context.enqueue_cleanup_retry(target).unwrap();
+                    if reserved_handle == Some(target) || held_start.is_some() {
+                        // 旧期限経過後の2回の走査で保留中の要求消去・早期停止を検出する。
+                        for _ in 0..2 {
+                            observed_grace.recv_timeout(Duration::from_secs(2)).unwrap();
+                        }
+                        assert_eq!(
+                            queue.has_pending(target).unwrap(),
+                            reserved_handle == Some(target)
+                        );
+                        assert!(recovery_requested(&context, target));
+                        assert_eq!(
+                            context.cleanup_retry_disposition(target).unwrap(),
+                            AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation
+                        );
+                        assert_eq!(stopped.try_recv(), Err(mpsc::TryRecvError::Empty));
+                        if let Some(reservation) = reservation.take() {
+                            reaper.release_reservation(reservation).unwrap();
+                        }
+                        if let Some(held_start) = held_start {
+                            // 実受付監督が開始中にも停止要求を保持したことを実起動結果で確認する。
+                            held_start.release();
+                        }
+                    }
+                    // 予約返却後は追加の受付要求・明示wake・停止照会なしで停止する。
+                    stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let wait_until = |condition: &dyn Fn() -> bool| {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !condition() {
+                            assert!(Instant::now() < deadline, "受付監督が進行しません");
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    };
+                    wait_until(&|| {
+                        context.cleanup_retry_disposition(target).unwrap()
+                            == AidlObjectCleanupDisposition::QuarantineSupervised
+                            && !recovery_requested(&context, target)
+                    });
+                    assert!(!queue.has_pending(target).unwrap());
+                    assert_eq!(duplicate_job.try_recv(), Err(mpsc::TryRecvError::Empty));
+                    // 実workerの終了票が来るまでClosedにはならない。
+                    finish.send(()).unwrap();
+                    wait_until(&|| {
+                        context.cleanup_retry_disposition(target).unwrap()
+                            == AidlObjectCleanupDisposition::Closed
+                    });
+                    assert!(!recovery_requested(&context, target));
+                    if let Some(reservation) = reservation {
+                        assert!(queue.has_pending(unrelated).unwrap());
+                        reaper.release_reservation(reservation).unwrap();
+                    }
+                    assert_eq!(duplicate_job.try_recv(), Err(mpsc::TryRecvError::Empty));
+                    assert!(
+                        !runtime
+                            .lock()
+                            .unwrap()
+                            .failure_state()
+                            .snapshot()
+                            .service_critical
+                    );
+                    assert!(runtime
+                        .lock()
+                        .unwrap()
+                        .root_open_txn()
+                        .open_root_object(RootOpenRequest::Demux)
+                        .is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pending_quarantine_report_does_not_stop_the_service() {
         use maleicacid_tuner_hal2_service_runtime::{
             quarantine_object_drop_leak_use_case, TunerServiceRuntime, WorkerRuntime,

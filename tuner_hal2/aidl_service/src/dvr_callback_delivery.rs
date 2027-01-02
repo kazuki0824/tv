@@ -1397,7 +1397,7 @@ pub fn stop_all_dvr_status_notifiers(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::{
         IDvrCallback::{BnDvrCallback, IDvrCallback},
@@ -2161,6 +2161,135 @@ mod tests {
             }
             (self.operation)()
         }
+    }
+
+    pub(crate) struct HeldNotifierStart {
+        resume: std::sync::mpsc::Sender<()>,
+        worker: std::thread::JoinHandle<WorkerRuntimeSupervisorStartDisposition>,
+    }
+
+    impl HeldNotifierStart {
+        pub(crate) fn release(self) {
+            self.resume.send(()).unwrap();
+            assert_eq!(
+                self.worker.join().unwrap(),
+                WorkerRuntimeSupervisorStartDisposition::ReapingPending
+            );
+        }
+    }
+
+    // 物理隔離報告までを実登録・実workerで準備し、受付監督試験へ渡す。
+    pub(crate) fn prepare_unconfirmed_stop_for_test(
+        context: &SharedAidlServiceContext,
+        kind: DvrOpenKind,
+        parent: bool,
+        start_pending: bool,
+    ) -> (
+        AidlObjectHandle,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+        Option<HeldNotifierStart>,
+    ) {
+        use std::sync::mpsc;
+        let runtime = context.runtime();
+        let entry = runtime
+            .lock()
+            .unwrap()
+            .root_open_txn()
+            .open_root_object(RootOpenRequest::Demux)
+            .unwrap()
+            .0;
+        let demux =
+            AidlObjectHandle::new(AidlObjectKind::Demux, entry.object_id(), entry.generation());
+        let dvr = open_dvr_for_test(&runtime, demux, kind);
+        let target = if parent { demux } else { dvr };
+        let supervisor = context.dvr_status_notifier_supervisor();
+        let weak = Arc::downgrade(&supervisor);
+        let (stopped, observed_stop) = mpsc::channel();
+        let (release, finish) = mpsc::channel();
+        let worker = DvrNotifierStart::register(
+            &mut runtime.lock().unwrap(),
+            dvr.object_id(),
+            dvr.generation(),
+        )
+        .unwrap()
+        .spawn(
+            "受付監督の停止受付再確認".into(),
+            move |control| {
+                while !control.stop_requested() {
+                    control.wait_until(None);
+                }
+                // 実停止要求を観測しても、試験側が許可するまで実join票を発行しない。
+                if stopped.send(()).is_ok() {
+                    let _ = finish.recv_timeout(Duration::from_secs(5));
+                }
+                Ok(())
+            },
+            move || {
+                if let Some(supervisor) = weak.upgrade() {
+                    supervisor.runtime.notify_worker();
+                }
+            },
+        )
+        .unwrap();
+        let (entered, start_entered) = mpsc::channel();
+        let (resume, start_resume) = mpsc::channel();
+        let startup = std::thread::spawn(move || {
+            supervisor
+                .runtime
+                .start_supervised(
+                    DvrStatusNotifierKey::new(dvr),
+                    TestNotifierStart {
+                        operation: move || Ok(DvrStatusNotifier { worker }),
+                        pause: Some((entered, start_resume)),
+                    },
+                )
+                .unwrap()
+        });
+        start_entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        let held_start = if start_pending {
+            Some(HeldNotifierStart {
+                resume,
+                worker: startup,
+            })
+        } else {
+            resume.send(()).unwrap();
+            assert_eq!(
+                startup.join().unwrap(),
+                WorkerRuntimeSupervisorStartDisposition::Started
+            );
+            None
+        };
+        let maleicacid_tuner_hal2_service_runtime::ObjectDropLeakQuarantineStart::Prepared(plan) =
+            quarantine_object_drop_leak_use_case(
+                &mut runtime.lock().unwrap(),
+                target.object_id(),
+                target.generation(),
+            )
+            .unwrap()
+        else {
+            panic!("隔離planを準備できません");
+        };
+        let report = plan.execute_terminalization_report_with_executor(
+            &mut RuntimeExecutor(&runtime),
+            &mut NoDomainCleanup,
+            &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
+                // 初回の停止受付だけを競合として注入し、物理隔離は正規の計画を実行する。
+                finish_dvr_status_notifier_cleanup_with(&runtime, &command, None, || Ok(None))
+                    .map_err(|error| ObjectCloseCleanupFailure::new(command.step(), error))
+            }),
+        );
+        let (result, diagnostic) = report.finish(&mut runtime.lock().unwrap());
+        assert!(matches!(result, Ok(true)));
+        assert!(matches!(
+            diagnostic.first_error().unwrap().into_error(),
+            HalError::Busy { .. }
+        ));
+        assert_eq!(
+            context.cleanup_retry_disposition(target).unwrap(),
+            AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation
+        );
+        (target, observed_stop, release, held_start)
     }
 
     #[test]
