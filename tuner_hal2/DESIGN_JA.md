@@ -282,6 +282,8 @@ AIDL cleanup reaperの容量満杯時、`aidl_service/src/cleanup_reaper.rs::Cle
 
 期限付き回収待機で予約・監督・runtimeの状態ロックを待たない。競合を未完確定・汚染と区別し、既存の絶対期限と回収再照会周期で再照会する。Frontendの予約解放後のruntime再取得にも同じ期限を引き継ぐ。物理回収pollは本体完了・join状態を取得待ちせず照会するため、監督が他の票を継続して処理できる。期限後も既存の回収所有権、実完了結果および型付き汚染診断を維持する。
 
+有界な物理join待機の通知先は既存join状態に一つだけ登録し、実join結果の発行時に既存WorkerWakeで通知する。登録・照会競合時は既存の再照会周期、期限判定は同一の絶対期限を用いる。通知先は待機終了時に失効させ、別の回収義務・queue・timerを所有しない。監督のactive走査でも本体完了ロックを待たず、既存の回収と汚染分類へ接続する。
+
 ワーカー管理部の失敗から`HalError`への型付き変換は`control/src/lib.rs::WorkerRuntimeOwnerFailure::into_hal`に集約する。終端への接続は`into_terminal_result`でpanic／joinの分類を維持し、それ以外を同じ変換へ委ねる。device adapterはその終端種別を保持して渡し、診断分類は既存の`WorkerFailureClassifier`へ接続する。
 
 論理契約は`../TUNER_HAL_DESIGN_JA.md`の「0-S-1. 設計原則」、0-S-3Bの`WorkerRuntime`および`WorkerFailureClassifier`、「診断可観測性の固定」を正とする。型付き情報の伝達、ロック操作、回収ワーカーの接続手順は`CODE_CONVENTION.md`の§1・§2・§12・§13を参照する。

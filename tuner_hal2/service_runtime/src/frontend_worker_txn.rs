@@ -10106,6 +10106,102 @@ mod scan_contract_tests {
     }
 
     #[test]
+    fn frontend_close_and_replacement_receive_join_before_deadline() {
+        use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
+        use crate::tests::start_frontend_worker_fixture;
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for replacement in [false, true] {
+                let frontend_id = 1_000_015;
+                let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                let (object_id, object_generation) =
+                    open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
+                runtime
+                    .lock()
+                    .unwrap()
+                    .set_worker_reaper_deadline_for_test(100);
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                start_frontend_worker_fixture(
+                    &mut runtime.lock().unwrap(),
+                    frontend_id,
+                    kind,
+                    0,
+                    move |_| {
+                        TEARDOWN.with(|slot| {
+                            *slot.borrow_mut() = Some(Teardown(entered_tx, release_rx))
+                        });
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
+                let caller_runtime = runtime.clone();
+                let (started_tx, started_rx) = mpsc::channel();
+                let caller = std::thread::spawn(move || {
+                    started_tx.send(Instant::now()).unwrap();
+                    if replacement {
+                        let request = FrontendTuneRequest {
+                            system: FrontendSystem::IsdbT,
+                            frequency: 473_142_857,
+                            end_frequency: None,
+                            stream_id: None,
+                            stream_id_kind: None,
+                            bandwidth_hz: Some(6_000_000),
+                            symbol_rate: None,
+                            isdbt_layer_settings: Vec::new(),
+                            partial_reception:
+                                FrontendIsdbtPartialReceptionRequirement::Unspecified,
+                        };
+                        let result = match kind {
+                            FrontendWorkerKind::Tune => begin_frontend_tune(
+                                &caller_runtime,
+                                object_id,
+                                object_generation,
+                                request,
+                                Arc::new(|_, _, _| Ok(())),
+                            ),
+                            FrontendWorkerKind::Scan => begin_auto_scan_for_test(
+                                &caller_runtime,
+                                object_id,
+                                object_generation,
+                                request,
+                                Arc::new(|_, _, _| Ok(())),
+                            ),
+                        };
+                        // /dev/nullの実backend失敗と旧workerの回収期限失敗を区別する。
+                        assert!(
+                            !matches!(
+                                result,
+                                Err(ObjectMethodUseCaseBuildError::Runtime(
+                                    HalError::CleanupFailed { .. }
+                                ))
+                            ),
+                            "{kind:?}: 期限内の旧worker物理回収を受理できませんでした"
+                        );
+                    } else {
+                        close_frontend_workers_and_live_data(
+                            caller_runtime,
+                            FrontendRuntimeId(frontend_id),
+                            FrontendWorkerCancelReason::FrontendClosing,
+                        )
+                        .unwrap();
+                    }
+                });
+                let started = started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let release_at = started + Duration::from_millis(70);
+                std::thread::sleep(release_at.saturating_duration_since(Instant::now()));
+                release_tx.send(()).unwrap();
+                caller.join().unwrap();
+                assert!(!reaper
+                    .has_pending_frontend(FrontendRuntimeId(frontend_id))
+                    .unwrap());
+            }
+        }
+    }
+
+    #[test]
     fn frontend_close_deadline_preserves_pending_worker_and_demux_binding() {
         let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let frontend_id = 1_000_006;
