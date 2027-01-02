@@ -1949,13 +1949,13 @@ impl RuntimeRegistry {
         &self,
         descrambler_id: DescramblerRuntimeId,
         pid: DescramblerPid,
-        source_filter_id: i32,
+        source_filter_id: FilterRuntimeId,
         source_generation: u64,
     ) -> bool {
         self.descrambler_runtimes
             .get(&descrambler_id)
             .is_some_and(|runtime| {
-                runtime.has_stale_source_generation(pid, source_filter_id, source_generation)
+                runtime.has_stale_source_generation(pid, source_filter_id.0, source_generation)
             })
     }
 
@@ -1963,17 +1963,15 @@ impl RuntimeRegistry {
         &self,
         expected_demux_id: i32,
         expected_demux_generation: u64,
-        source_filter_id: i32,
+        source_filter_id: FilterRuntimeId,
         pid: DescramblerPid,
     ) -> Result<u64, HalError> {
-        let filter_entry = self
-            .filter(FilterRuntimeId(source_filter_id))
-            .ok_or_else(|| {
-                HalError::invalid_argument(
-                    HalInvalidArgumentKind::NumericRange,
-                    "source filter registry entry is missing",
-                )
-            })?;
+        let filter_entry = self.filter(source_filter_id).ok_or_else(|| {
+            HalError::invalid_argument(
+                HalInvalidArgumentKind::NumericRange,
+                "source filter registry entry is missing",
+            )
+        })?;
         if filter_entry.owner_demux_id != expected_demux_id {
             return Err(HalError::invalid_argument(
                 HalInvalidArgumentKind::NumericRange,
@@ -1994,7 +1992,7 @@ impl RuntimeRegistry {
             ));
         }
         let source_snapshot = demux_runtime
-            .filter_snapshot(source_filter_id)
+            .filter_snapshot(source_filter_id.0)
             .map_err(|_| {
                 HalError::invalid_state(
                     HalInvalidStateKind::InvalidLifecycle,
@@ -2149,7 +2147,7 @@ impl RuntimeRegistry {
                 match self.validate_descrambler_source_filter(
                     demux_id,
                     demux_generation,
-                    source.filter_id(),
+                    FilterRuntimeId(source.filter_id()),
                     descrambler_pid,
                 ) {
                     Ok(generation) if generation == source.generation() => {

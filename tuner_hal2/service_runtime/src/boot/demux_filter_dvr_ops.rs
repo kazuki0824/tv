@@ -330,13 +330,13 @@ enum RecordDvrFilterRelationMutation {
 }
 
 pub(crate) struct RecordDvrFilterRelationTxn {
-    dvr_id: i32,
-    filter_id: i32,
+    dvr_id: DvrRuntimeId,
+    filter_id: FilterRuntimeId,
     mutation: RecordDvrFilterRelationMutation,
 }
 
 impl RecordDvrFilterRelationTxn {
-    pub(crate) const fn attach(dvr_id: i32, filter_id: i32) -> Self {
+    pub(crate) const fn attach(dvr_id: DvrRuntimeId, filter_id: FilterRuntimeId) -> Self {
         Self {
             dvr_id,
             filter_id,
@@ -344,7 +344,7 @@ impl RecordDvrFilterRelationTxn {
         }
     }
 
-    pub(crate) const fn detach(dvr_id: i32, filter_id: i32) -> Self {
+    pub(crate) const fn detach(dvr_id: DvrRuntimeId, filter_id: FilterRuntimeId) -> Self {
         Self {
             dvr_id,
             filter_id,
@@ -353,7 +353,7 @@ impl RecordDvrFilterRelationTxn {
     }
 
     pub(crate) fn execute(self, demux: &mut DemuxRuntime) -> Result<(), DemuxRuntimeError> {
-        let request = DvrFilterLinkRequest::new(self.dvr_id, self.filter_id);
+        let request = DvrFilterLinkRequest::new(self.dvr_id.0, self.filter_id.0);
         let prepared = match self.mutation {
             RecordDvrFilterRelationMutation::Attach => {
                 demux.prepare_attach_dvr_filter_from_typed_request(request)?
@@ -524,16 +524,16 @@ impl TunerServiceRuntime {
 
     pub(crate) fn attach_dvr_filter(
         &mut self,
-        dvr_id: i32,
-        filter_id: i32,
+        dvr_id: DvrRuntimeId,
+        filter_id: FilterRuntimeId,
     ) -> Result<(), HalError> {
         self.transact_attach_dvr_filter(dvr_id, filter_id)
     }
 
     pub(crate) fn detach_dvr_filter(
         &mut self,
-        dvr_id: i32,
-        filter_id: i32,
+        dvr_id: DvrRuntimeId,
+        filter_id: FilterRuntimeId,
     ) -> Result<(), HalError> {
         self.transact_detach_dvr_filter(dvr_id, filter_id)
     }
@@ -1015,14 +1015,14 @@ impl TunerServiceRuntime {
                 ))
             }
         };
-        self.query().public_runtime_id_for_object_method(
-            filter_demux_object_id,
-            filter_demux_generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
-        )?;
         if dvr_demux_object_id != filter_demux_object_id
             || dvr_demux_generation != filter_demux_generation
         {
+            self.query().public_runtime_id_for_object_method(
+                filter_demux_object_id,
+                filter_demux_generation,
+                maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
+            )?;
             return Err(HalError::invalid_argument(
                 maleicacid_tuner_hal2_common::HalInvalidArgumentKind::NumericRange,
                 "filter owner demux does not match DVR owner demux",
@@ -1049,7 +1049,7 @@ impl TunerServiceRuntime {
             filter_generation,
             dispatch,
         )?;
-        self.attach_dvr_filter(dvr_id.0, filter_id.0)
+        self.attach_dvr_filter(dvr_id, filter_id)
     }
 
     pub fn detach_dvr_filter_for_object(
@@ -1067,7 +1067,7 @@ impl TunerServiceRuntime {
             filter_generation,
             dispatch,
         )?;
-        self.detach_dvr_filter(dvr_id.0, filter_id.0)
+        self.detach_dvr_filter(dvr_id, filter_id)
     }
 
     pub fn stop_dvr_for_object(
@@ -1210,14 +1210,14 @@ impl TunerServiceRuntime {
                 ))
             }
         };
-        self.query().public_runtime_id_for_object_method(
-            source_demux_object_id,
-            source_demux_generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
-        )?;
         if sink_demux_object_id != source_demux_object_id
             || sink_demux_generation != source_demux_generation
         {
+            self.query().public_runtime_id_for_object_method(
+                source_demux_object_id,
+                source_demux_generation,
+                maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
+            )?;
             return Err(HalError::invalid_argument(
                 maleicacid_tuner_hal2_common::HalInvalidArgumentKind::NumericRange,
                 "source filter owner demux does not match sink filter owner demux",

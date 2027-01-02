@@ -2395,8 +2395,14 @@ mod tests {
         let demux = open_demux();
         let open_dvr =
             || crate::tests::open_committed_test_dvr(&runtime, &parent, DvrOpenKind::Record);
-        let open_filter =
-            || crate::tests::open_committed_test_ts_raw_filter(&runtime, &parent, false);
+        let open_filter = || {
+            crate::tests::open_committed_test_filter(
+                &runtime,
+                &parent,
+                maleicacid_tuner_hal2_demux::FilterOpenType::TsRaw,
+                false,
+            )
+        };
         let dvr = open_dvr();
         let filter = open_filter();
 
@@ -4183,7 +4189,12 @@ mod frontend_root_reopen_tests {
                             .unwrap()
                     };
                     let open_filter = |parent: &RuntimeObjectEntry| {
-                        crate::tests::open_committed_test_ts_raw_filter(&runtime, parent, true)
+                        crate::tests::open_committed_test_filter(
+                            &runtime,
+                            parent,
+                            maleicacid_tuner_hal2_demux::FilterOpenType::TsRaw,
+                            true,
+                        )
                     };
                     let parent = open_demux();
                     let filter = open_filter(&parent);

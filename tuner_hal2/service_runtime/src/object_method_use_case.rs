@@ -1014,6 +1014,207 @@ mod execution_token_tests {
             ));
         }
     }
+    #[test]
+    fn dvr_public_attach_and_detach_mutate_the_selected_record_filter_relation() {
+        use maleicacid_tuner_hal2_demux::FilterOpenType;
+        use maleicacid_tuner_hal2_domain_request::{
+            DvrConfigureKind, DvrConfigureRequest, DvrDataFormat, DvrFilterLinkRequest, DvrOpenKind,
+        };
+        let shared = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let (demux, demux_id) = shared
+            .lock()
+            .unwrap()
+            .root_open_txn()
+            .open_root_object(crate::RootOpenRequest::Demux)
+            .unwrap();
+        let dvr = crate::tests::open_committed_test_dvr(&shared, &demux, DvrOpenKind::Record);
+        // 対象と異なる公開IDを持つFilterを生成するため、最初のFilterを保持する。
+        crate::tests::open_committed_test_filter(&shared, &demux, FilterOpenType::TsRaw, false);
+        let filter = crate::tests::open_committed_test_filter(
+            &shared,
+            &demux,
+            FilterOpenType::TsRecord,
+            false,
+        );
+        let dvr_id = i32::try_from(dvr.public_runtime_id().0).unwrap();
+        let filter_id = i32::try_from(filter.public_runtime_id().0).unwrap();
+        assert_ne!(dvr_id, filter_id);
+        shared
+            .lock()
+            .unwrap()
+            .configure_dvr_runtime_request(
+                dvr_id,
+                DvrConfigureRequest {
+                    kind: DvrConfigureKind::Record,
+                    status_mask: 0,
+                    low_threshold_bytes: 0,
+                    high_threshold_bytes: 0,
+                    data_format: DvrDataFormat::Ts,
+                    packet_size: 188,
+                },
+            )
+            .unwrap();
+        let relation = || {
+            shared
+                .lock()
+                .unwrap()
+                .registry()
+                .demux_runtime(crate::registry::DemuxRuntimeId(demux_id))
+                .unwrap()
+                .dvr_snapshot(dvr_id)
+                .unwrap()
+                .attached_record_filters
+        };
+        assert!(relation().is_empty());
+        for attach in [true, false] {
+            let request = DvrFilterLinkRequest {
+                filter_id: filter.object_id().0,
+                filter_generation: filter.generation().0,
+            };
+            ObjectMethodUseCase::execute_after_live(
+                &shared,
+                dvr.object_id(),
+                dvr.generation(),
+                AidlObjectKind::Dvr,
+                || {
+                    Ok::<_, HalError>((
+                        if attach {
+                            AidlMethodCall::DvrAttachFilter(request)
+                        } else {
+                            AidlMethodCall::DvrDetachFilter(request)
+                        },
+                        (),
+                    ))
+                },
+                |runtime, token, ()| {
+                    if attach {
+                        runtime.attach_dvr_filter_for_object(
+                            dvr.object_id(),
+                            dvr.generation(),
+                            filter.object_id(),
+                            filter.generation(),
+                            token,
+                        )
+                    } else {
+                        runtime.detach_dvr_filter_for_object(
+                            dvr.object_id(),
+                            dvr.generation(),
+                            filter.object_id(),
+                            filter.generation(),
+                            token,
+                        )
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                relation(),
+                if attach {
+                    [filter_id].into_iter().collect()
+                } else {
+                    Default::default()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn descrambler_public_add_and_remove_mutate_the_selected_source_pid_claim() {
+        use maleicacid_tuner_hal2_demux::{
+            FilterConfig, FilterConfigKind, FilterOpenType, PesSettings,
+        };
+        use maleicacid_tuner_hal2_descrambler::DescramblerPidClaim;
+        let shared = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let (demux, demux_id) = shared
+            .lock()
+            .unwrap()
+            .root_open_txn()
+            .open_root_object(crate::RootOpenRequest::Demux)
+            .unwrap();
+        let (descrambler, descrambler_id) = shared
+            .lock()
+            .unwrap()
+            .root_open_txn()
+            .open_root_object(crate::RootOpenRequest::Descrambler)
+            .unwrap();
+        // 対象と異なる公開IDを持つFilterを生成するため、最初のFilterを保持する。
+        crate::tests::open_committed_test_filter(&shared, &demux, FilterOpenType::TsRaw, false);
+        let filter =
+            crate::tests::open_committed_test_filter(&shared, &demux, FilterOpenType::TsPes, false);
+        let filter_id = i32::try_from(filter.public_runtime_id().0).unwrap();
+        assert_ne!(descrambler_id, filter_id);
+        {
+            let mut runtime = shared.lock().unwrap();
+            runtime
+                .configure_filter_runtime_request(
+                    filter_id,
+                    FilterConfig {
+                        open_type: FilterOpenType::TsPes,
+                        tpid: 200,
+                        kind: FilterConfigKind::TsPes(PesSettings {
+                            stream_id: 0xffff,
+                            raw: false,
+                        }),
+                    },
+                )
+                .unwrap();
+            runtime
+                .set_descrambler_demux_source(descrambler_id, demux_id)
+                .unwrap();
+        }
+        let pid = DescramblerPidClaim::from_demux_input(200).unwrap().pid();
+        let has_claim = || {
+            shared
+                .lock()
+                .unwrap()
+                .registry()
+                .descrambler_runtime(crate::registry::DescramblerRuntimeId(descrambler_id))
+                .unwrap()
+                .has_pid_claim(pid)
+        };
+        assert!(!has_claim());
+        for add in [true, false] {
+            ObjectMethodUseCase::execute_after_live(
+                &shared,
+                descrambler.object_id(),
+                descrambler.generation(),
+                AidlObjectKind::Descrambler,
+                || {
+                    Ok::<_, HalError>((
+                        if add {
+                            AidlMethodCall::DescramblerAddPid(200)
+                        } else {
+                            AidlMethodCall::DescramblerRemovePid(200)
+                        },
+                        (),
+                    ))
+                },
+                |runtime, token, ()| {
+                    if add {
+                        runtime.add_descrambler_pid_for_object(
+                            descrambler.object_id(),
+                            descrambler.generation(),
+                            200,
+                            filter.object_id(),
+                            filter.generation(),
+                            token,
+                        )
+                    } else {
+                        runtime.remove_descrambler_pid_for_object(
+                            descrambler.object_id(),
+                            descrambler.generation(),
+                            200,
+                            filter.object_id(),
+                            filter.generation(),
+                            token,
+                        )
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(has_claim(), add);
+        }
+    }
 }
 
 #[cfg(test)]

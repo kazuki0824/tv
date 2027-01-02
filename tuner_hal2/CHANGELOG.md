@@ -1,3 +1,9 @@
+# 2027-01-02 DVR・Descramblerの関連ID照合（#346・#352）
+
+- DVR／Filter、Descrambler／source Filterの検証済みIDを既存型のまま関係変更と登録簿照合に渡し、整数化を下位DTO・診断等の境界に限定する。同一親Demuxの二重照合を除き、異親の失敗優先順位を保持する。
+- 異なる公開IDの実体を公開入口で登録し、Record DVRのattach/detachとDescramblerのPID追加/削除が実際に関係を変更することを検査する。ID入替えのコンパイル拒否と解除を追加に置換した負例の失敗を確認する。
+- 未実行検証：製品Soong、Android Binder、atest、実機VTS、実受信、loom。
+
 # 2027-01-02 待機後のFrontend照合の簡素化（#346・#352）
 
 - 外部join、reaper解放待機、給電準備後のロック再取得時に同じ公開オブジェクトを一度だけ照合する。寿命・公開ID・登録簿の失敗分類および呼出元の対象ID比較を維持する。

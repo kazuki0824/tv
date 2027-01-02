@@ -295,13 +295,14 @@ mod tests {
             .unwrap()
     }
 
-    pub(crate) fn open_committed_test_ts_raw_filter(
+    pub(crate) fn open_committed_test_filter(
         runtime: &Arc<Mutex<TunerServiceRuntime>>,
         parent: &RuntimeObjectEntry,
+        open_type: FilterOpenType,
         callback_present: bool,
     ) -> RuntimeObjectEntry {
         let request = OpenFilterRequest {
-            open_type: FilterOpenType::TsRaw,
+            open_type,
             buffer_size: 4096,
             callback_present,
         };
@@ -4049,9 +4050,7 @@ mod tests {
             )
             .unwrap();
 
-        let error = runtime
-            .attach_dvr_filter(dvr.id.0, filter.id.0)
-            .unwrap_err();
+        let error = runtime.attach_dvr_filter(dvr.id, filter.id).unwrap_err();
         assert!(matches!(error, HalError::InvalidArgument { .. }));
     }
 
@@ -4268,11 +4267,11 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            runtime.attach_dvr_filter(dvr.id.0, filter.id.0),
+            runtime.attach_dvr_filter(dvr.id, filter.id),
             Err(HalError::Unsupported(_))
         ));
         assert!(matches!(
-            runtime.detach_dvr_filter(dvr.id.0, filter.id.0),
+            runtime.detach_dvr_filter(dvr.id, filter.id),
             Err(HalError::Unsupported(_))
         ));
     }
@@ -4339,7 +4338,7 @@ mod tests {
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
-            .add_descrambler_pid_non_null_source(descrambler.id.0, 200, filter.id.0)
+            .add_descrambler_pid_non_null_source(descrambler.id, 200, filter.id)
             .unwrap();
 
         runtime
@@ -4534,7 +4533,7 @@ mod tests {
             .set_descrambler_demux_source(descrambler.id.0, owner_demux.id.0)
             .unwrap();
         let err = runtime
-            .add_descrambler_pid_non_null_source(descrambler.id.0, 200, filter.id.0)
+            .add_descrambler_pid_non_null_source(descrambler.id, 200, filter.id)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -4577,11 +4576,11 @@ mod tests {
             .set_descrambler_demux_source(second.id.0, demux.id.0)
             .unwrap();
         runtime
-            .add_descrambler_pid_non_null_source(first.id.0, 200, filter.id.0)
+            .add_descrambler_pid_non_null_source(first.id, 200, filter.id)
             .unwrap();
 
         let err = runtime
-            .add_descrambler_pid_non_null_source(second.id.0, 200, filter.id.0)
+            .add_descrambler_pid_non_null_source(second.id, 200, filter.id)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -4718,7 +4717,7 @@ mod tests {
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
-            .add_descrambler_pid_non_null_source(descrambler.id.0, 200, filter.id.0)
+            .add_descrambler_pid_non_null_source(descrambler.id, 200, filter.id)
             .unwrap();
 
         runtime
@@ -4777,7 +4776,7 @@ mod tests {
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
-            .add_descrambler_pid_non_null_source(descrambler.id.0, 200, filter.id.0)
+            .add_descrambler_pid_non_null_source(descrambler.id, 200, filter.id)
             .unwrap();
         // 同一設定はNoopなので、PIDを保ったままPES条件を変えて世代を進める。
         let before = runtime
@@ -4887,7 +4886,7 @@ mod tests {
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
-            .add_descrambler_pid_non_null_source(descrambler.id.0, 200, filter.id.0)
+            .add_descrambler_pid_non_null_source(descrambler.id, 200, filter.id)
             .unwrap();
         runtime
             .configure_filter_runtime_request(filter.id.0, configured_pes_filter_config(201))
@@ -4956,7 +4955,7 @@ mod tests {
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
-            .add_descrambler_pid_non_null_source(descrambler.id.0, 200, filter.id.0)
+            .add_descrambler_pid_non_null_source(descrambler.id, 200, filter.id)
             .unwrap();
         runtime
             .set_descrambler_key_token(descrambler.id.0, &token_bytes)
@@ -5318,7 +5317,7 @@ mod tests {
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
-            .add_descrambler_pid_non_null_source(descrambler.id.0, 200, filter.id.0)
+            .add_descrambler_pid_non_null_source(descrambler.id, 200, filter.id)
             .unwrap();
         runtime
             .set_descrambler_key_token(descrambler.id.0, &token_bytes)
@@ -5393,7 +5392,7 @@ mod tests {
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
-            .add_descrambler_pid_non_null_source(descrambler.id.0, 200, filter.id.0)
+            .add_descrambler_pid_non_null_source(descrambler.id, 200, filter.id)
             .unwrap();
 
         assert!(runtime
@@ -5431,7 +5430,7 @@ mod tests {
             .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
             .unwrap();
         runtime
-            .add_descrambler_pid_non_null_source(descrambler.id.0, 200, filter.id.0)
+            .add_descrambler_pid_non_null_source(descrambler.id, 200, filter.id)
             .unwrap();
         // 同一設定はNoopなので、PIDを保ったままPES条件を変えて世代を進める。
         let before = runtime
@@ -5461,7 +5460,7 @@ mod tests {
         );
 
         let err = runtime
-            .remove_descrambler_pid_non_null_source(descrambler.id.0, 200, filter.id.0)
+            .remove_descrambler_pid_non_null_source(descrambler.id, 200, filter.id)
             .unwrap_err();
         assert!(matches!(
             err,

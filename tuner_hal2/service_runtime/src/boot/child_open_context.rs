@@ -1201,9 +1201,9 @@ impl TunerServiceRuntime {
             })
     }
 
-    fn owner_demux_id_for_dvr(&self, dvr_id: i32) -> Result<i32, HalError> {
+    fn owner_demux_id_for_dvr(&self, dvr_id: DvrRuntimeId) -> Result<i32, HalError> {
         self.registry
-            .dvr(DvrRuntimeId(dvr_id))
+            .dvr(dvr_id)
             .map(|entry| entry.owner_demux_id)
             .ok_or_else(|| {
                 HalError::invalid_state(
@@ -1215,19 +1215,16 @@ impl TunerServiceRuntime {
 
     fn owner_demux_id_for_dvr_filter_relation(
         &self,
-        dvr_id: i32,
-        filter_id: i32,
+        dvr_id: DvrRuntimeId,
+        filter_id: FilterRuntimeId,
     ) -> Result<i32, HalError> {
         let owner_demux_id = self.owner_demux_id_for_dvr(dvr_id)?;
-        let filter_entry = self
-            .registry
-            .filter(FilterRuntimeId(filter_id))
-            .ok_or_else(|| {
-                HalError::invalid_argument(
-                    HalInvalidArgumentKind::NumericRange,
-                    "filter registry項目が見つかりません",
-                )
-            })?;
+        let filter_entry = self.registry.filter(filter_id).ok_or_else(|| {
+            HalError::invalid_argument(
+                HalInvalidArgumentKind::NumericRange,
+                "filter registry項目が見つかりません",
+            )
+        })?;
         if filter_entry.owner_demux_id != owner_demux_id {
             return Err(HalError::invalid_argument(
                 HalInvalidArgumentKind::NumericRange,
@@ -1293,7 +1290,7 @@ impl TunerServiceRuntime {
         dvr_id: i32,
         request: DvrConfigureRequest,
     ) -> Result<(), HalError> {
-        let owner_demux_id = self.owner_demux_id_for_dvr(dvr_id)?;
+        let owner_demux_id = self.owner_demux_id_for_dvr(DvrRuntimeId(dvr_id))?;
         let dvr = self
             .registry
             .demux_runtime(DemuxRuntimeId(owner_demux_id))
@@ -1395,7 +1392,7 @@ impl TunerServiceRuntime {
         dvr_id: i32,
         request: DvrConfigureRequest,
     ) -> Result<(), HalError> {
-        let owner_demux_id = self.owner_demux_id_for_dvr(dvr_id)?;
+        let owner_demux_id = self.owner_demux_id_for_dvr(DvrRuntimeId(dvr_id))?;
         let Some(demux_runtime) = self
             .registry
             .demux_runtime_mut(DemuxRuntimeId(owner_demux_id))
@@ -1559,7 +1556,7 @@ impl TunerServiceRuntime {
     }
 
     pub(crate) fn transact_start_dvr_runtime(&mut self, dvr_id: i32) -> Result<(), HalError> {
-        let owner_demux_id = self.owner_demux_id_for_dvr(dvr_id)?;
+        let owner_demux_id = self.owner_demux_id_for_dvr(DvrRuntimeId(dvr_id))?;
         let dvr_snapshot = self
             .registry
             .demux_runtime(DemuxRuntimeId(owner_demux_id))
@@ -1600,8 +1597,8 @@ impl TunerServiceRuntime {
 
     pub(crate) fn transact_attach_dvr_filter(
         &mut self,
-        dvr_id: i32,
-        filter_id: i32,
+        dvr_id: DvrRuntimeId,
+        filter_id: FilterRuntimeId,
     ) -> Result<(), HalError> {
         let owner_demux_id = self.owner_demux_id_for_dvr_filter_relation(dvr_id, filter_id)?;
         let Some(demux_runtime) = self
@@ -1620,8 +1617,8 @@ impl TunerServiceRuntime {
 
     pub(crate) fn transact_detach_dvr_filter(
         &mut self,
-        dvr_id: i32,
-        filter_id: i32,
+        dvr_id: DvrRuntimeId,
+        filter_id: FilterRuntimeId,
     ) -> Result<(), HalError> {
         let owner_demux_id = self.owner_demux_id_for_dvr_filter_relation(dvr_id, filter_id)?;
         let Some(demux_runtime) = self
@@ -1639,7 +1636,7 @@ impl TunerServiceRuntime {
     }
 
     pub(crate) fn transact_stop_dvr_runtime(&mut self, dvr_id: i32) -> Result<(), HalError> {
-        let owner_demux_id = self.owner_demux_id_for_dvr(dvr_id)?;
+        let owner_demux_id = self.owner_demux_id_for_dvr(DvrRuntimeId(dvr_id))?;
         let Some(demux_runtime) = self
             .registry
             .demux_runtime_mut(DemuxRuntimeId(owner_demux_id))
@@ -1661,7 +1658,7 @@ impl TunerServiceRuntime {
         dvr_id: i32,
         interval_ms: u64,
     ) -> Result<(), HalError> {
-        let owner_demux_id = self.owner_demux_id_for_dvr(dvr_id)?;
+        let owner_demux_id = self.owner_demux_id_for_dvr(DvrRuntimeId(dvr_id))?;
         let Some(demux_runtime) = self
             .registry
             .demux_runtime_mut(DemuxRuntimeId(owner_demux_id))
@@ -1685,7 +1682,7 @@ impl TunerServiceRuntime {
         &mut self,
         dvr_id: i32,
     ) -> Result<(), HalError> {
-        let owner_demux_id = self.owner_demux_id_for_dvr(dvr_id)?;
+        let owner_demux_id = self.owner_demux_id_for_dvr(DvrRuntimeId(dvr_id))?;
         let Some(demux_runtime) = self
             .registry
             .demux_runtime_mut(DemuxRuntimeId(owner_demux_id))

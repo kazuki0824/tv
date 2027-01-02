@@ -83,9 +83,9 @@ impl TunerServiceRuntime {
 
     pub(crate) fn add_descrambler_pid_non_null_source(
         &mut self,
-        descrambler_id: i32,
+        descrambler_id: DescramblerRuntimeId,
         pid: u16,
-        source_filter_id: i32,
+        source_filter_id: FilterRuntimeId,
     ) -> Result<(), HalError> {
         self.descrambler_pid_txn()
             .add_non_null_source(descrambler_id, pid, source_filter_id)
@@ -93,9 +93,9 @@ impl TunerServiceRuntime {
 
     pub(crate) fn remove_descrambler_pid_non_null_source(
         &mut self,
-        descrambler_id: i32,
+        descrambler_id: DescramblerRuntimeId,
         pid: u16,
-        source_filter_id: i32,
+        source_filter_id: FilterRuntimeId,
     ) -> Result<(), HalError> {
         self.descrambler_pid_txn()
             .remove_non_null_source(descrambler_id, pid, source_filter_id)
@@ -267,7 +267,7 @@ impl TunerServiceRuntime {
             source_generation,
             dispatch,
         )?;
-        self.add_descrambler_pid_non_null_source(descrambler_id.0, pid, source_filter_id.0)
+        self.add_descrambler_pid_non_null_source(descrambler_id, pid, source_filter_id)
     }
 
     pub fn remove_descrambler_pid_for_object(
@@ -286,6 +286,6 @@ impl TunerServiceRuntime {
             source_generation,
             dispatch,
         )?;
-        self.remove_descrambler_pid_non_null_source(descrambler_id.0, pid, source_filter_id.0)
+        self.remove_descrambler_pid_non_null_source(descrambler_id, pid, source_filter_id)
     }
 }

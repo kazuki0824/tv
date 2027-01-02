@@ -11,6 +11,7 @@ use super::{
 use crate::descrambler_key_table::{DescramblerKeyLookupError, DescramblerKeyPublishError};
 use crate::descrambler_ops::PreparedDescramblerKeyToken;
 use crate::descrambler_session::DescramblerSourceCallFailure;
+use crate::registry::FilterRuntimeId;
 use maleicacid_tuner_hal2_common::{compose_primary_cleanup_failure, FirstErrorCollector};
 use maleicacid_tuner_hal2_descrambler::CasKeyResolveError;
 
@@ -58,10 +59,13 @@ impl TunerServiceRuntime {
         self.registry.allocate_descrambler()
     }
 
-    fn descrambler_bound_demux(&self, descrambler_id: i32) -> Result<(i32, u64), HalError> {
+    fn descrambler_bound_demux(
+        &self,
+        descrambler_id: DescramblerRuntimeId,
+    ) -> Result<(i32, u64), HalError> {
         let (demux_id, generation) = self
             .registry
-            .descrambler_bound_demux(DescramblerRuntimeId(descrambler_id))
+            .descrambler_bound_demux(descrambler_id)
             .ok_or_else(|| {
                 HalError::invalid_state(
                     HalInvalidStateKind::InvalidLifecycle,
@@ -90,7 +94,7 @@ impl TunerServiceRuntime {
         &self,
         expected_demux_id: i32,
         expected_demux_generation: u64,
-        source_filter_id: i32,
+        source_filter_id: FilterRuntimeId,
         pid: DescramblerPid,
     ) -> Result<u64, HalError> {
         self.registry.validate_descrambler_source_filter(
@@ -306,7 +310,10 @@ impl DescramblerKeyTxn<'_> {
                 return self.reject_resolution(descrambler_id, error)
             }
             PreparedDescramblerKeyToken::Resolved { token, reference } => {
-                if let Err(error) = self.runtime.descrambler_bound_demux(descrambler_id) {
+                if let Err(error) = self
+                    .runtime
+                    .descrambler_bound_demux(DescramblerRuntimeId(descrambler_id))
+                {
                     self.runtime.record_descrambler_diagnostic(
                         DescramblerDiagnosticRecord::set_key_token(
                             descrambler_id,
@@ -343,7 +350,10 @@ impl DescramblerKeyTxn<'_> {
             }
             #[cfg(test)]
             PreparedDescramblerKeyToken::LookupExisting(token) => {
-                if let Err(error) = self.runtime.descrambler_bound_demux(descrambler_id) {
+                if let Err(error) = self
+                    .runtime
+                    .descrambler_bound_demux(DescramblerRuntimeId(descrambler_id))
+                {
                     self.runtime.record_descrambler_diagnostic(
                         DescramblerDiagnosticRecord::set_key_token(
                             descrambler_id,
@@ -505,22 +515,24 @@ impl DescramblerPidTxn<'_> {
             }
         };
         let claim_pid = claim.pid();
-        let (demux_id, demux_generation) =
-            match self.runtime.descrambler_bound_demux(descrambler_id) {
-                Ok(bound) => bound,
-                Err(error) => {
-                    self.runtime.record_descrambler_diagnostic(
-                        DescramblerDiagnosticRecord::pid_claim_without_demux(
-                            DescramblerDiagnosticPhase::AddPid,
-                            descrambler_id,
-                            claim_pid,
-                            -1,
-                            error.clone(),
-                        ),
-                    );
-                    return Err(error);
-                }
-            };
+        let (demux_id, demux_generation) = match self
+            .runtime
+            .descrambler_bound_demux(DescramblerRuntimeId(descrambler_id))
+        {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.runtime.record_descrambler_diagnostic(
+                    DescramblerDiagnosticRecord::pid_claim_without_demux(
+                        DescramblerDiagnosticPhase::AddPid,
+                        descrambler_id,
+                        claim_pid,
+                        -1,
+                        error.clone(),
+                    ),
+                );
+                return Err(error);
+            }
+        };
         if self.runtime.registry.descrambler_pid_claimed_by_other(
             DescramblerRuntimeId(descrambler_id),
             demux_id,
@@ -601,22 +613,24 @@ impl DescramblerPidTxn<'_> {
             }
         };
         let claim_pid = claim.pid();
-        let (demux_id, _demux_generation) =
-            match self.runtime.descrambler_bound_demux(descrambler_id) {
-                Ok(bound) => bound,
-                Err(error) => {
-                    self.runtime.record_descrambler_diagnostic(
-                        DescramblerDiagnosticRecord::pid_claim_without_demux(
-                            DescramblerDiagnosticPhase::RemovePid,
-                            descrambler_id,
-                            claim_pid,
-                            -1,
-                            error.clone(),
-                        ),
-                    );
-                    return Err(error);
-                }
-            };
+        let (demux_id, _demux_generation) = match self
+            .runtime
+            .descrambler_bound_demux(DescramblerRuntimeId(descrambler_id))
+        {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.runtime.record_descrambler_diagnostic(
+                    DescramblerDiagnosticRecord::pid_claim_without_demux(
+                        DescramblerDiagnosticPhase::RemovePid,
+                        descrambler_id,
+                        claim_pid,
+                        -1,
+                        error.clone(),
+                    ),
+                );
+                return Err(error);
+            }
+        };
         let remove_result = self
             .runtime
             .registry
@@ -640,9 +654,9 @@ impl DescramblerPidTxn<'_> {
 
     pub(crate) fn add_non_null_source(
         &mut self,
-        descrambler_id: i32,
+        descrambler_id: DescramblerRuntimeId,
         pid: u16,
-        source_filter_id: i32,
+        source_filter_id: FilterRuntimeId,
     ) -> Result<(), HalError> {
         let validated_pid = match AidlInputPid::validate_descrambler_pid(pid) {
             Ok(pid) => pid,
@@ -650,9 +664,9 @@ impl DescramblerPidTxn<'_> {
                 self.runtime.record_descrambler_diagnostic(
                     DescramblerDiagnosticRecord::pid_claim_invalid_pid_without_demux(
                         DescramblerDiagnosticPhase::AddPid,
-                        descrambler_id,
+                        descrambler_id.0,
                         pid,
-                        source_filter_id,
+                        source_filter_id.0,
                         hal_error.clone(),
                     ),
                 );
@@ -665,9 +679,9 @@ impl DescramblerPidTxn<'_> {
                 self.runtime.record_descrambler_diagnostic(
                     DescramblerDiagnosticRecord::pid_claim_invalid_pid_without_demux(
                         DescramblerDiagnosticPhase::AddPid,
-                        descrambler_id,
+                        descrambler_id.0,
                         pid,
-                        source_filter_id,
+                        source_filter_id.0,
                         hal_error.clone(),
                     ),
                 );
@@ -681,9 +695,9 @@ impl DescramblerPidTxn<'_> {
                     self.runtime.record_descrambler_diagnostic(
                         DescramblerDiagnosticRecord::pid_claim_without_demux(
                             DescramblerDiagnosticPhase::AddPid,
-                            descrambler_id,
+                            descrambler_id.0,
                             diagnostic_pid,
-                            source_filter_id,
+                            source_filter_id.0,
                             error.clone(),
                         ),
                     );
@@ -701,10 +715,10 @@ impl DescramblerPidTxn<'_> {
                 self.runtime.record_descrambler_diagnostic(
                     DescramblerDiagnosticRecord::pid_claim_with_demux(
                         DescramblerDiagnosticPhase::AddPid,
-                        descrambler_id,
+                        descrambler_id.0,
                         demux_id,
                         diagnostic_pid,
-                        source_filter_id,
+                        source_filter_id.0,
                         error.clone(),
                     ),
                 );
@@ -712,7 +726,7 @@ impl DescramblerPidTxn<'_> {
             }
         };
         if self.runtime.registry.descrambler_pid_claimed_by_other(
-            DescramblerRuntimeId(descrambler_id),
+            descrambler_id,
             demux_id,
             demux_generation,
             diagnostic_pid,
@@ -724,46 +738,46 @@ impl DescramblerPidTxn<'_> {
             self.runtime.record_descrambler_diagnostic(
                 DescramblerDiagnosticRecord::pid_claim_with_demux(
                     DescramblerDiagnosticPhase::AddPid,
-                    descrambler_id,
+                    descrambler_id.0,
                     demux_id,
                     diagnostic_pid,
-                    source_filter_id,
+                    source_filter_id.0,
                     error.clone(),
                 ),
             );
             return Err(error);
         }
-        let claim = match validated_pid.to_source_filter_claim(source_filter_id, source_generation)
-        {
-            Ok(claim) => claim,
-            Err(error) => {
-                let hal_error = descrambler_pid_claim_error_to_hal(error);
-                self.runtime.record_descrambler_diagnostic(
-                    DescramblerDiagnosticRecord::pid_claim_with_demux(
-                        DescramblerDiagnosticPhase::AddPid,
-                        descrambler_id,
-                        demux_id,
-                        diagnostic_pid,
-                        source_filter_id,
-                        hal_error.clone(),
-                    ),
-                );
-                return Err(hal_error);
-            }
-        };
+        let claim =
+            match validated_pid.to_source_filter_claim(source_filter_id.0, source_generation) {
+                Ok(claim) => claim,
+                Err(error) => {
+                    let hal_error = descrambler_pid_claim_error_to_hal(error);
+                    self.runtime.record_descrambler_diagnostic(
+                        DescramblerDiagnosticRecord::pid_claim_with_demux(
+                            DescramblerDiagnosticPhase::AddPid,
+                            descrambler_id.0,
+                            demux_id,
+                            diagnostic_pid,
+                            source_filter_id.0,
+                            hal_error.clone(),
+                        ),
+                    );
+                    return Err(hal_error);
+                }
+            };
         let add_result = self
             .runtime
             .registry
-            .add_descrambler_pid_claim_use_case(DescramblerRuntimeId(descrambler_id), claim)
+            .add_descrambler_pid_claim_use_case(descrambler_id, claim)
             .map_err(|failure| descrambler_session_failure_to_hal(failure.kind));
         if let Err(error) = add_result {
             self.runtime.record_descrambler_diagnostic(
                 DescramblerDiagnosticRecord::pid_claim_with_demux(
                     DescramblerDiagnosticPhase::AddPid,
-                    descrambler_id,
+                    descrambler_id.0,
                     demux_id,
                     diagnostic_pid,
-                    source_filter_id,
+                    source_filter_id.0,
                     error.clone(),
                 ),
             );
@@ -774,9 +788,9 @@ impl DescramblerPidTxn<'_> {
 
     pub(crate) fn remove_non_null_source(
         &mut self,
-        descrambler_id: i32,
+        descrambler_id: DescramblerRuntimeId,
         pid: u16,
-        source_filter_id: i32,
+        source_filter_id: FilterRuntimeId,
     ) -> Result<(), HalError> {
         let validated_pid = match AidlInputPid::validate_descrambler_pid(pid) {
             Ok(pid) => pid,
@@ -784,9 +798,9 @@ impl DescramblerPidTxn<'_> {
                 self.runtime.record_descrambler_diagnostic(
                     DescramblerDiagnosticRecord::pid_claim_invalid_pid_without_demux(
                         DescramblerDiagnosticPhase::RemovePid,
-                        descrambler_id,
+                        descrambler_id.0,
                         pid,
-                        source_filter_id,
+                        source_filter_id.0,
                         hal_error.clone(),
                     ),
                 );
@@ -799,9 +813,9 @@ impl DescramblerPidTxn<'_> {
                 self.runtime.record_descrambler_diagnostic(
                     DescramblerDiagnosticRecord::pid_claim_invalid_pid_without_demux(
                         DescramblerDiagnosticPhase::RemovePid,
-                        descrambler_id,
+                        descrambler_id.0,
                         pid,
-                        source_filter_id,
+                        source_filter_id.0,
                         hal_error.clone(),
                     ),
                 );
@@ -815,9 +829,9 @@ impl DescramblerPidTxn<'_> {
                     self.runtime.record_descrambler_diagnostic(
                         DescramblerDiagnosticRecord::pid_claim_without_demux(
                             DescramblerDiagnosticPhase::RemovePid,
-                            descrambler_id,
+                            descrambler_id.0,
                             diagnostic_pid,
-                            source_filter_id,
+                            source_filter_id.0,
                             error.clone(),
                         ),
                     );
@@ -835,39 +849,39 @@ impl DescramblerPidTxn<'_> {
                 self.runtime.record_descrambler_diagnostic(
                     DescramblerDiagnosticRecord::pid_claim_with_demux(
                         DescramblerDiagnosticPhase::RemovePid,
-                        descrambler_id,
+                        descrambler_id.0,
                         demux_id,
                         diagnostic_pid,
-                        source_filter_id,
+                        source_filter_id.0,
                         error.clone(),
                     ),
                 );
                 return Err(error);
             }
         };
-        let claim = match validated_pid.to_source_filter_claim(source_filter_id, source_generation)
-        {
-            Ok(claim) => claim,
-            Err(error) => {
-                let hal_error = descrambler_pid_claim_error_to_hal(error);
-                self.runtime.record_descrambler_diagnostic(
-                    DescramblerDiagnosticRecord::pid_claim_with_demux(
-                        DescramblerDiagnosticPhase::RemovePid,
-                        descrambler_id,
-                        demux_id,
-                        diagnostic_pid,
-                        source_filter_id,
-                        hal_error.clone(),
-                    ),
-                );
-                return Err(hal_error);
-            }
-        };
+        let claim =
+            match validated_pid.to_source_filter_claim(source_filter_id.0, source_generation) {
+                Ok(claim) => claim,
+                Err(error) => {
+                    let hal_error = descrambler_pid_claim_error_to_hal(error);
+                    self.runtime.record_descrambler_diagnostic(
+                        DescramblerDiagnosticRecord::pid_claim_with_demux(
+                            DescramblerDiagnosticPhase::RemovePid,
+                            descrambler_id.0,
+                            demux_id,
+                            diagnostic_pid,
+                            source_filter_id.0,
+                            hal_error.clone(),
+                        ),
+                    );
+                    return Err(hal_error);
+                }
+            };
         let stale_source_generation = self
             .runtime
             .registry
             .descrambler_has_stale_source_generation(
-                DescramblerRuntimeId(descrambler_id),
+                descrambler_id,
                 diagnostic_pid,
                 source_filter_id,
                 source_generation,
@@ -880,10 +894,10 @@ impl DescramblerPidTxn<'_> {
             self.runtime.record_descrambler_diagnostic(
                 DescramblerDiagnosticRecord::pid_claim_with_demux(
                     DescramblerDiagnosticPhase::RemovePid,
-                    descrambler_id,
+                    descrambler_id.0,
                     demux_id,
                     diagnostic_pid,
-                    source_filter_id,
+                    source_filter_id.0,
                     error.clone(),
                 ),
             );
@@ -892,16 +906,16 @@ impl DescramblerPidTxn<'_> {
         let remove_result = self
             .runtime
             .registry
-            .remove_descrambler_pid_claim_use_case(DescramblerRuntimeId(descrambler_id), claim)
+            .remove_descrambler_pid_claim_use_case(descrambler_id, claim)
             .map_err(|failure| descrambler_session_failure_to_hal(failure.kind));
         if let Err(error) = remove_result {
             self.runtime.record_descrambler_diagnostic(
                 DescramblerDiagnosticRecord::pid_claim_with_demux(
                     DescramblerDiagnosticPhase::RemovePid,
-                    descrambler_id,
+                    descrambler_id.0,
                     demux_id,
                     diagnostic_pid,
-                    source_filter_id,
+                    source_filter_id.0,
                     error.clone(),
                 ),
             );
