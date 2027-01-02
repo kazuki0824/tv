@@ -55,6 +55,7 @@ fn owner_failure_to_hal(error: WorkerRuntimeOwnerFailure, name: &'static str) ->
 
 pub(crate) enum ThreadResultPoll<T> {
     Running,
+    PendingFailure(HalError),
     Completed(Result<T, HalError>),
 }
 
@@ -114,6 +115,7 @@ where
     pub(crate) fn collect_if_finished(&mut self) -> ThreadResultPoll<T> {
         match self.owner.collect_if_finished() {
             WorkerRuntimePoll::Running => ThreadResultPoll::Running,
+            WorkerRuntimePoll::PendingFailure(error) => ThreadResultPoll::PendingFailure(owner_failure_to_hal(error, self.name)),
             WorkerRuntimePoll::Completed(result) => ThreadResultPoll::Completed(result),
             WorkerRuntimePoll::OwnerFailure(error) => {
                 ThreadResultPoll::Completed(Err(owner_failure_to_hal(error, self.name)))
@@ -121,29 +123,32 @@ where
         }
     }
 
-    pub(crate) fn collect_terminal_if_finished(&mut self) -> Option<WorkerTerminalResult<T>> {
+    pub(crate) fn collect_terminal_if_finished(&mut self) -> Result<Option<WorkerTerminalResult<T>>, HalError> {
         match self.owner.collect_if_finished() {
-            WorkerRuntimePoll::Running => None,
-            WorkerRuntimePoll::Completed(Ok(result)) => Some(WorkerTerminalResult::Normal(result)),
+            WorkerRuntimePoll::Running => Ok(None),
+            WorkerRuntimePoll::PendingFailure(error) => Err(owner_failure_to_hal(error, self.name)),
+            WorkerRuntimePoll::Completed(Ok(result)) => Ok(Some(WorkerTerminalResult::Normal(result))),
             WorkerRuntimePoll::Completed(Err(error)) => {
-                Some(WorkerTerminalResult::RuntimeFailure(error))
+                Ok(Some(WorkerTerminalResult::RuntimeFailure(error)))
             }
-            WorkerRuntimePoll::OwnerFailure(error) => Some(error.into_terminal_result(self.name)),
+            WorkerRuntimePoll::OwnerFailure(error) => Ok(Some(error.into_terminal_result(self.name))),
         }
     }
 
-    pub(crate) fn join_terminal_after_stop(self) -> WorkerTerminalResult<T> {
-        match self.owner.join_after_stop() {
+    pub(crate) fn join_terminal_after_stop(self, notice: impl FnOnce(HalError)) -> WorkerTerminalResult<T> {
+        let name = self.name;
+        match self.owner.join_after_stop(|error| notice(owner_failure_to_hal(error, name))) {
             Ok(Ok(result)) => WorkerTerminalResult::Normal(result),
             Ok(Err(error)) => WorkerTerminalResult::RuntimeFailure(error),
-            Err(error) => error.into_terminal_result(self.name),
+            Err(error) => error.into_terminal_result(name),
         }
     }
 
-    pub(crate) fn join_after_stop(self) -> Result<T, HalError> {
-        match self.owner.join_after_stop() {
+    pub(crate) fn join_after_stop(self, notice: impl FnOnce(HalError)) -> Result<T, HalError> {
+        let name = self.name;
+        match self.owner.join_after_stop(|error| notice(owner_failure_to_hal(error, name))) {
             Ok(result) => result,
-            Err(error) => Err(owner_failure_to_hal(error, self.name)),
+            Err(error) => Err(owner_failure_to_hal(error, name)),
         }
     }
 
@@ -212,7 +217,7 @@ mod tests {
     #[test]
     fn adapter_reports_normal_completion() {
         let owner = ThreadResultOwner::start("normal", || Ok(7u32)).unwrap();
-        assert_eq!(owner.join_after_stop().unwrap(), 7);
+        assert_eq!(owner.join_after_stop(|error| panic!("unexpected pending observer failure: {error:?}")).unwrap(), 7);
     }
 
     #[test]
@@ -224,7 +229,7 @@ mod tests {
             Some(WorkerTerminalResult::Normal(7))
         );
         assert!(matches!(
-            owner.join_terminal_after_stop(),
+            owner.join_terminal_after_stop(|error| panic!("unexpected pending observer failure: {error:?}")),
             WorkerTerminalResult::RuntimeFailure(_)
         ));
     }
@@ -233,7 +238,7 @@ mod tests {
     fn panic_keeps_its_terminal_category() {
         let owner = ThreadResultOwner::<()>::start("panic", || panic!("injected")).unwrap();
         assert_eq!(
-            owner.join_terminal_after_stop(),
+            owner.join_terminal_after_stop(|error| panic!("unexpected pending observer failure: {error:?}")),
             WorkerTerminalResult::PanicOrJoinFailure
         );
     }
