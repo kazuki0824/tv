@@ -1,3 +1,9 @@
+# 2027-01-02 DVR通知回収と物理joinの期限判定（#346・#352）
+
+- 公開DVR closeは既存Supervisorで停止を要求し、同一世代の実join回収票を既存期限内で待つ。自律再試行は非blockingのままとし、期限超過・join失敗を成功と混同しない。子DVRの公開確定を実試験準備に追加し、初回close成功と二重close拒否を検査する。
+- worker本体終了とTLS破棄を含むnative join完了を分け、期限付きwait/pollでnative joinを直接実行しない。既存の回収票、資源予約、期限処理、世代照合および実結果の受理を維持する。TLS破棄を阻止した状態で単独・複合回収、同期投入、wait/pollと後続の解放を検査する。
+- 未実行検証：製品Soong、Android Binder、atest、実機VTS、実受信、loom。
+
 # 2027-01-02 Frontend照合と回収試験の簡素化（#346・#352）
 
 - Frontend公開操作のtoken消費と同一runtime lock内の登録照合を共用し、同じ登録欠落のエラー変換を既存照会に統一する。待機後の再照合、対象ID比較、異なる失敗分類は維持する。
