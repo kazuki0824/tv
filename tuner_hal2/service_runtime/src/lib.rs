@@ -4564,7 +4564,7 @@ mod tests {
     }
 
     #[test]
-    fn descrambler_non_null_source_pid_input_range_preserves_diagnostic_phase_and_identity() {
+    fn descrambler_pid_input_range_preserves_diagnostic_phase_and_identity() {
         use maleicacid_tuner_hal2_common::{HalInvalidArgumentKind, HalInvalidStateKind};
         let mut runtime = TunerServiceRuntime::new();
         let demux = runtime.transact_allocate_demux_runtime().unwrap();
@@ -4580,59 +4580,67 @@ mod tests {
                     .set_descrambler_demux_source(descrambler.id.0, demux.id.0)
                     .unwrap();
             }
-            for (add, phase) in [
-                (true, DescramblerDiagnosticPhase::AddPid),
-                (false, DescramblerDiagnosticPhase::RemovePid),
-            ] {
-                for pid in [0x1fff, 0x2000, u16::MAX] {
-                    let prior_count = runtime.descrambler_diagnostics().len();
-                    let mut transaction = runtime.descrambler_pid_txn();
-                    let result = if add {
-                        transaction.add_non_null_source(descrambler.id, pid, filter.id)
-                    } else {
-                        transaction.remove_non_null_source(descrambler.id, pid, filter.id)
-                    };
-                    if pid == 0x1fff && bound {
-                        result.unwrap();
-                        assert_eq!(runtime.descrambler_diagnostics().len(), prior_count);
-                        continue;
+            for source_filter in [None, Some(filter.id)] {
+                let diagnostic_filter_id = source_filter.map_or(-1, |id| id.0);
+                for (add, phase) in [
+                    (true, DescramblerDiagnosticPhase::AddPid),
+                    (false, DescramblerDiagnosticPhase::RemovePid),
+                ] {
+                    for pid in [0x1fff, 0x2000, u16::MAX] {
+                        let prior_count = runtime.descrambler_diagnostics().len();
+                        let mut transaction = runtime.descrambler_pid_txn();
+                        let result = match (add, source_filter) {
+                            (true, Some(filter_id)) => {
+                                transaction.add_non_null_source(descrambler.id, pid, filter_id)
+                            }
+                            (false, Some(filter_id)) => {
+                                transaction.remove_non_null_source(descrambler.id, pid, filter_id)
+                            }
+                            (true, None) => transaction.add_demux_input(descrambler.id.0, pid),
+                            (false, None) => transaction.remove_demux_input(descrambler.id.0, pid),
+                        };
+                        if pid == 0x1fff && bound {
+                            result.unwrap();
+                            assert_eq!(runtime.descrambler_diagnostics().len(), prior_count);
+                            continue;
+                        }
+                        let error = result.unwrap_err();
+                        let expected = if pid == 0x1fff {
+                            assert!(matches!(
+                                error,
+                                HalError::InvalidState {
+                                    kind: HalInvalidStateKind::InvalidLifecycle,
+                                    ..
+                                }
+                            ));
+                            DescramblerDiagnosticRecord::PidClaimRejectedWithoutDemux {
+                                phase,
+                                descrambler_id: descrambler.id.0,
+                                pid: DescramblerPidClaim::from_demux_input(0x1fff).unwrap().pid(),
+                                filter_id: diagnostic_filter_id,
+                                error,
+                            }
+                        } else {
+                            assert!(matches!(
+                                error,
+                                HalError::InvalidArgument {
+                                    kind: HalInvalidArgumentKind::NumericRange,
+                                    ..
+                                }
+                            ));
+                            DescramblerDiagnosticRecord::PidClaimRejectedInvalidPidWithoutDemux {
+                                phase,
+                                descrambler_id: descrambler.id.0,
+                                input_pid: pid,
+                                filter_id: diagnostic_filter_id,
+                                error,
+                            }
+                        };
+                        assert_eq!(
+                            &runtime.descrambler_diagnostics()[prior_count..],
+                            &[expected]
+                        );
                     }
-                    let error = result.unwrap_err();
-                    let expected = if pid == 0x1fff {
-                        assert!(matches!(
-                            error,
-                            HalError::InvalidState {
-                                kind: HalInvalidStateKind::InvalidLifecycle,
-                                ..
-                            }
-                        ));
-                        DescramblerDiagnosticRecord::PidClaimRejectedWithoutDemux {
-                            phase,
-                            descrambler_id: descrambler.id.0,
-                            pid: DescramblerPidClaim::from_demux_input(0x1fff).unwrap().pid(),
-                            filter_id: filter.id.0,
-                            error,
-                        }
-                    } else {
-                        assert!(matches!(
-                            error,
-                            HalError::InvalidArgument {
-                                kind: HalInvalidArgumentKind::NumericRange,
-                                ..
-                            }
-                        ));
-                        DescramblerDiagnosticRecord::PidClaimRejectedInvalidPidWithoutDemux {
-                            phase,
-                            descrambler_id: descrambler.id.0,
-                            input_pid: pid,
-                            filter_id: filter.id.0,
-                            error,
-                        }
-                    };
-                    assert_eq!(
-                        &runtime.descrambler_diagnostics()[prior_count..],
-                        &[expected]
-                    );
                 }
             }
         }
