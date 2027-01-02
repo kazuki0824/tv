@@ -929,20 +929,6 @@ impl<'a> ObjectArtifactCleanupExecutor for AidlObjectArtifactCleanupExecutor<'a>
         command: ObjectArtifactCleanupCommand,
     ) -> Result<(), ObjectCloseCleanupFailure> {
         let step = command.step();
-        {
-            let runtime = self.context.runtime();
-            let guard = match self.dvr_wait_deadline {
-                Some(deadline) => TunerServiceRuntime::lock_shared_by(
-                    &runtime,
-                    deadline,
-                    "DVR通知worker停止前の実行照合",
-                    "DVR状態通知ワーカーの後片付け",
-                ),
-                None => lock_runtime(&runtime),
-            }
-            .map_err(|error| ObjectCloseCleanupFailure::new(step, error))?;
-            command.validate_execution(&guard)?;
-        }
         let handle = handle_from_artifact_cleanup_command(&command);
         finish_dvr_status_notifier_cleanup(self.context, handle, &command, self.dvr_wait_deadline)
             .map_err(|error| ObjectCloseCleanupFailure::new(step, error))

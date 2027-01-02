@@ -1218,6 +1218,34 @@ fn finish_dvr_status_notifier_cleanup_with(
     wait_deadline: Option<Instant>,
     mut signal_stop: impl FnMut() -> Result<Option<WorkerRuntimeSupervisorStopDisposition>, HalError>,
 ) -> Result<(), HalError> {
+    // closeの実行権限と回収状態を同じruntime lock区間で照合する。
+    // fence成立後は新しいworkerを登録できないため、回収義務がなければ
+    // 監督やruntimeへ再照会する必要はない。
+    let initial = {
+        let guard = match wait_deadline {
+            Some(deadline) => TunerServiceRuntime::lock_shared_by(
+                runtime,
+                deadline,
+                "DVR通知worker停止前の実行照合",
+                "DVR状態通知ワーカーの後片付け",
+            ),
+            None => TunerServiceRuntime::lock_shared(runtime, "DVR通知worker停止前の実行照合"),
+        }?;
+        command
+            .dvr_notifier_cleanup_release(&guard)
+            .map_err(ObjectCloseCleanupFailure::into_error)?
+    };
+    if let WorkerReaperRelease::Released(at) = initial {
+        if let (Some(deadline), Some(at)) = (wait_deadline, at) {
+            if at > deadline {
+                return Err(HalError::cleanup_failed(
+                    "DVR状態通知ワーカーの後片付け",
+                    "設定されたワーカー回収期限までに回収完了票を受理できませんでした",
+                ));
+            }
+        }
+        return Ok(());
+    }
     let mut observe = || {
         let Some(disposition) = signal_stop()? else {
             return Ok((WorkerReaperRelease::Contended, None));
@@ -1653,94 +1681,94 @@ mod tests {
     }
 
     #[test]
-    fn zero_notifier_registration_is_not_supervisor_transfer_on_contention() {
+    fn released_notifier_does_not_enter_supervisor_or_service_critical_on_contention() {
         use maleicacid_tuner_hal2_service_runtime::drop_leak_cleanup_supervised_targets;
-        use std::sync::mpsc::channel;
         for kind in [DvrOpenKind::Playback, DvrOpenKind::Record] {
             for parent in [false, true] {
-                for contention in [0, 1, 2] {
-                    let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-                    let entry = runtime
-                        .lock()
-                        .unwrap()
-                        .root_open_txn()
-                        .open_root_object(RootOpenRequest::Demux)
-                        .unwrap()
-                        .0;
-                    let demux = AidlObjectHandle::new(
-                        AidlObjectKind::Demux,
-                        entry.object_id(),
-                        entry.generation(),
-                    );
-                    let dvr = open_dvr_for_test(&runtime, demux, kind);
-                    let target = if parent { demux } else { dvr };
-                    let maleicacid_tuner_hal2_service_runtime::ObjectDropLeakQuarantineStart::Prepared(plan) =
-                        quarantine_object_drop_leak_use_case(&mut runtime.lock().unwrap(), target.object_id(), target.generation()).unwrap()
-                    else { panic!("隔離planを準備できません") };
-                    let report = plan.execute_terminalization_report_with_executor(
-                        &mut RuntimeExecutor(&runtime),
-                        &mut NoDomainCleanup,
-                        &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
-                            assert!(matches!(
-                                command.dvr_notifier_cleanup_release(&runtime.lock().unwrap()),
-                                Ok(WorkerReaperRelease::Released(_))
-                            ));
-                            let call = || {
-                                finish_dvr_status_notifier_cleanup_with(
+                for joined in [false, true] {
+                    for contention in [0, 1, 2] {
+                        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                        let entry = runtime
+                            .lock()
+                            .unwrap()
+                            .root_open_txn()
+                            .open_root_object(RootOpenRequest::Demux)
+                            .unwrap()
+                            .0;
+                        let demux = AidlObjectHandle::new(
+                            AidlObjectKind::Demux,
+                            entry.object_id(),
+                            entry.generation(),
+                        );
+                        let dvr = open_dvr_for_test(&runtime, demux, kind);
+                        if joined {
+                            let worker = DvrNotifierStart::register(
+                                &mut runtime.lock().unwrap(),
+                                dvr.object_id(),
+                                dvr.generation(),
+                            )
+                            .unwrap()
+                            .spawn("joined-notifier".into(), |_| Ok(()), || {})
+                            .unwrap();
+                            let (_, completion) = worker.join(|error| panic!("{error:?}"));
+                            completion.finish(&mut runtime.lock().unwrap()).unwrap();
+                        }
+                        let target = if parent { demux } else { dvr };
+                        let maleicacid_tuner_hal2_service_runtime::ObjectDropLeakQuarantineStart::Prepared(plan) =
+                            quarantine_object_drop_leak_use_case(&mut runtime.lock().unwrap(), target.object_id(), target.generation()).unwrap()
+                        else { panic!("隔離planを準備できません") };
+                        let report = plan.execute_terminalization_report_with_executor(
+                            &mut RuntimeExecutor(&runtime),
+                            &mut NoDomainCleanup,
+                            &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
+                                let mut calls = 0;
+                                let mut held = None;
+                                let result = finish_dvr_status_notifier_cleanup_with(
                                     &runtime,
                                     &command,
                                     None,
                                     || {
+                                        calls += 1;
+                                        if contention == 2 {
+                                            // 停止前に確認済みでも、従来は後段の照会で競合した。
+                                            held = Some(runtime.lock().unwrap());
+                                        }
                                         Ok(if contention == 1 {
                                             None
                                         } else {
                                             Some(WorkerRuntimeSupervisorStopDisposition::Complete)
                                         })
                                     },
-                                )
-                            };
-                            let result = if contention == 2 {
-                                std::thread::scope(|scope| {
-                                    let (held_tx, held_rx) = channel();
-                                    let (release_tx, release_rx) = channel();
-                                    let runtime = &runtime;
-                                    let holder = scope.spawn(move || {
-                                        let _guard = runtime.lock().unwrap();
-                                        held_tx.send(()).unwrap();
-                                        release_rx.recv_timeout(Duration::from_secs(2)).is_ok()
-                                    });
-                                    held_rx.recv().unwrap();
-                                    let result = call();
-                                    let _ = release_tx.send(());
-                                    assert!(holder.join().unwrap());
-                                    result
+                                );
+                                drop(held);
+                                assert_eq!(calls, 0);
+                                result.map_err(|error| {
+                                    ObjectCloseCleanupFailure::new(command.step(), error)
                                 })
-                            } else {
-                                call()
-                            };
-                            result.map_err(|error| {
-                                ObjectCloseCleanupFailure::new(command.step(), error)
-                            })
-                        }),
-                    );
-                    // 登録のない世代から実join完了票が到着することはない。
-                    assert!(drop_leak_cleanup_supervised_targets(report.report()).is_none());
-                    let result = report.finish(&mut runtime.lock().unwrap());
-                    if contention == 0 {
-                        assert!(matches!(result, Ok(false)));
-                    } else {
-                        assert!(result.is_err());
+                            }),
+                        );
+                        assert!(drop_leak_cleanup_supervised_targets(report.report()).is_none());
+                        assert!(matches!(
+                            report.finish(&mut runtime.lock().unwrap()),
+                            Ok(false)
+                        ));
+                        let mut runtime = runtime.lock().unwrap();
+                        assert_eq!(
+                            maleicacid_tuner_hal2_service_runtime::aidl_object_cleanup_disposition(
+                                &runtime,
+                                target.object_id(),
+                                target.generation(),
+                                target.object_kind()
+                            )
+                            .unwrap(),
+                            AidlObjectCleanupDisposition::Closed
+                        );
+                        assert!(!runtime.failure_state().snapshot().service_critical);
+                        assert!(runtime
+                            .root_open_txn()
+                            .open_root_object(RootOpenRequest::Demux)
+                            .is_ok());
                     }
-                    assert_ne!(
-                        maleicacid_tuner_hal2_service_runtime::aidl_object_cleanup_disposition(
-                            &runtime.lock().unwrap(),
-                            target.object_id(),
-                            target.generation(),
-                            target.object_kind()
-                        )
-                        .unwrap(),
-                        AidlObjectCleanupDisposition::QuarantineSupervised
-                    );
                 }
             }
         }

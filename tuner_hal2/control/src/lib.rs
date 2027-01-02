@@ -1701,9 +1701,10 @@ impl WorkerRuntime<()> {
             if remaining.is_zero() {
                 return Ok(false);
             }
-            // 最終区間の後も再照会し、観測時刻でなく回収の確定時刻で判定する。
+            // 確定時刻がないロック取得も期限内に照会する機会を残す。
+            // 最終区間では残り時間を一度に消費せず、実確定時刻の最終照会も維持する。
             std::thread::sleep(
-                remaining.min(std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS)),
+                (remaining / 2).min(std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS)),
             );
         }
     }

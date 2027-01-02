@@ -97,6 +97,34 @@ fn runtime_lock_revalidation_does_not_wait_beyond_close_deadline() {
 }
 
 #[test]
+fn runtime_revalidation_can_acquire_in_final_poll_interval() {
+    use std::sync::{mpsc::channel, Mutex};
+    use std::time::{Duration, Instant};
+    for (budget, release_after) in [(8, 2), (30, 24)] {
+        let runtime = Mutex::new(TunerServiceRuntime::new());
+        std::thread::scope(|scope| {
+            let (held_tx, held_rx) = channel();
+            let (start_tx, start_rx) = channel();
+            let runtime = &runtime;
+            let holder = scope.spawn(move || {
+                let _guard = runtime.lock().unwrap();
+                held_tx.send(()).unwrap();
+                start_rx.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(release_after));
+            });
+            held_rx.recv().unwrap();
+            let deadline = Instant::now() + Duration::from_millis(budget);
+            start_tx.send(()).unwrap();
+            let result =
+                TunerServiceRuntime::lock_shared_by(runtime, deadline, "close前照合", "cleanup");
+            assert!(result.is_ok());
+            drop(result);
+            holder.join().unwrap();
+        });
+    }
+}
+
+#[test]
 fn critical_service_cannot_be_reopened_by_boot_reset() {
     let mut runtime = TunerServiceRuntime::new();
     runtime.mark_service_critical();
