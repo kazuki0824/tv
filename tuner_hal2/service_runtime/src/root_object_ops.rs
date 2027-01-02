@@ -574,6 +574,14 @@ mod tests {
                 .open_root_object(RootOpenRequest::Demux)
                 .unwrap();
             assert_eq!(other_id, 2);
+            for remaining in published_demux_ids(runtime.capability_snapshot()).unwrap() {
+                if remaining != id && remaining != other_id {
+                    runtime
+                        .root_open_txn()
+                        .open_root_object(RootOpenRequest::DemuxById(remaining))
+                        .unwrap();
+                }
+            }
             assert!(matches!(
                 runtime
                     .root_open_txn()
@@ -654,6 +662,14 @@ mod tests {
             .open_root_object(RootOpenRequest::Demux)
             .unwrap();
         assert_eq!(id, 2);
+        for remaining in published_demux_ids(runtime.capability_snapshot()).unwrap() {
+            if remaining != 1 && remaining != id {
+                runtime
+                    .root_open_txn()
+                    .open_root_object(RootOpenRequest::DemuxById(remaining))
+                    .unwrap();
+            }
+        }
         assert!(matches!(
             runtime
                 .root_open_txn()
