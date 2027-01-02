@@ -3733,7 +3733,7 @@ mod raw_filter_event_projection_tests {
                         )
                         .unwrap();
                     runtime
-                        .attach_dvr_filter(dvr, FilterRuntimeId(leaf))
+                        .transact_attach_dvr_filter(dvr, FilterRuntimeId(leaf))
                         .unwrap();
                     DemuxUnregisterTarget::Dvr(dvr)
                 } else {
@@ -8810,7 +8810,8 @@ mod raw_filter_event_projection_tests {
                 .set_descrambler_demux_source(descrambler_id, demux_id)
                 .unwrap();
             service
-                .add_descrambler_pid_non_null_source(
+                .descrambler_pid_txn()
+                .add_non_null_source(
                     DescramblerRuntimeId(descrambler_id),
                     0x100,
                     FilterRuntimeId(filter_id),
@@ -9783,7 +9784,7 @@ mod raw_filter_event_projection_tests {
             )
             .unwrap();
         runtime
-            .attach_dvr_filter(DvrRuntimeId(dvr), FilterRuntimeId(filter_id))
+            .transact_attach_dvr_filter(DvrRuntimeId(dvr), FilterRuntimeId(filter_id))
             .unwrap();
         runtime.transact_start_dvr_runtime(dvr).unwrap();
         runtime.packet_pipeline_diagnostics = BoundedDiagnosticStore::new(1);
