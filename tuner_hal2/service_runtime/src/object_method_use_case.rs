@@ -1277,6 +1277,7 @@ mod execution_token_tests {
                 .registry()
                 .descrambler_runtime(crate::registry::DescramblerRuntimeId(descrambler_id))
                 .unwrap();
+            assert!(descrambler_runtime.is_bound_to_demux(demux_id, demux_generation));
             let mut actual = descrambler_runtime
                 .resolved_claim_set_for_demux(demux_id, demux_generation, |_| None)
                 .map(|set| set.into_parts().0)

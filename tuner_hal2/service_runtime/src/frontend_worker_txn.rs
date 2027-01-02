@@ -259,6 +259,12 @@ impl FrontendWorkerReaperTicketGroup {
                 }
             }
             // 回復可能なjoin監視失敗では期限前に未完が返る。同じ期限と全票を保持し、再観測する。
+            let poll = Duration::from_millis(
+                maleicacid_tuner_hal2_control_core::WORKER_REAPER_WAIT_POLL_MS,
+            );
+            std::thread::sleep(deadline.map_or(poll, |deadline| {
+                poll.min(deadline.saturating_duration_since(Instant::now()))
+            }));
         }
     }
 
