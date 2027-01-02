@@ -1328,7 +1328,7 @@ fn artifact_cleanup_commands_for_close_plan(
 #[derive(Debug)]
 enum DvrNotifierRegistration {
     Pending(Weak<()>),
-    // 現行objectの受理済み完了票だけを保持し、次の起動またはobject消滅で置換する。
+    // 現行objectの受理済み完了票だけを保持し、次の起動または回収確定で置換する。
     JoinedAt(Instant),
     JoinFailed(HalError),
 }
@@ -1384,8 +1384,13 @@ impl ObjectCloseTxn {
         }
     }
 
-    fn clear_dvr_notifier_registration(&mut self, object_id: AidlObjectId) {
+    pub(crate) fn clear_dvr_notifier_registration(&mut self, object_id: AidlObjectId) {
         self.dvr_notifier_registrations.remove(&object_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dvr_notifier_registration_count(&self) -> usize {
+        self.dvr_notifier_registrations.len()
     }
 
     pub(crate) fn register_dvr_notifier(
@@ -2441,6 +2446,112 @@ mod tests {
                         release(&service),
                         Ok(WorkerReaperRelease::Released(Some(_)))
                     ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completed_dvr_close_releases_join_receipts_without_accumulation() {
+        use crate::{RuntimeObjectLifecycle, WorkerReaperRelease};
+        use maleicacid_tuner_hal2_domain_request::DvrOpenKind;
+        use std::sync::Mutex;
+
+        for kind in [DvrOpenKind::Playback, DvrOpenKind::Record] {
+            for parent_close in [false, true] {
+                let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                for _ in 0..8 {
+                    let (demux, _) = runtime
+                        .lock()
+                        .unwrap()
+                        .root_open_txn()
+                        .open_root_object(crate::RootOpenRequest::Demux)
+                        .unwrap();
+                    let dvr = crate::tests::open_committed_test_dvr(&runtime, &demux, kind);
+                    let worker = DvrNotifierStart::register(
+                        &mut runtime.lock().unwrap(),
+                        dvr.object_id(),
+                        dvr.generation(),
+                    )
+                    .unwrap()
+                    .spawn("dvr-close-receipt-lifetime".into(), |_| Ok(()), || {})
+                    .unwrap();
+                    let (_, receipt) = worker.join(|error| panic!("回収監視失敗: {error:?}"));
+                    let mut service = runtime.lock().unwrap();
+                    receipt.finish(&mut service).unwrap();
+                    let release = |service: &TunerServiceRuntime| {
+                        service
+                            .object_table()
+                            .dvr_notifier_cleanup_release(dvr.object_id(), dvr.generation())
+                            .unwrap()
+                    };
+                    let joined_at = release(&service);
+                    assert!(matches!(joined_at, WorkerReaperRelease::Released(Some(_))));
+                    assert_eq!(service.object_table().dvr_notifier_registration_count(), 1);
+                    let (root, call) = if parent_close {
+                        (&demux, AidlMethodCall::DemuxClose)
+                    } else {
+                        (&dvr, AidlMethodCall::DvrClose)
+                    };
+                    let begin = |service: &mut TunerServiceRuntime| {
+                        close_object_use_case(
+                            service,
+                            root.object_id(),
+                            root.generation(),
+                            root.object_kind,
+                            call.clone(),
+                        )
+                        .unwrap()
+                        .begin_cleanup_attempt(service)
+                        .unwrap()
+                    };
+                    let attempt = begin(&mut service);
+                    // 後続の回収失敗があっても、受理済みの物理join時刻を失わない。
+                    assert!(finish_simulated_close(
+                        &mut service,
+                        attempt.completion,
+                        Err(ObjectCloseCleanupFailure::new(
+                            CleanupStep::UnregisterRuntime,
+                            HalError::cleanup_failed("DVR", "後続回収失敗を注入"),
+                        )),
+                    )
+                    .is_err());
+                    assert_eq!(release(&service), joined_at);
+                    assert_eq!(service.object_table().dvr_notifier_registration_count(), 1);
+                    let attempt = begin(&mut service);
+                    assert_eq!(release(&service), joined_at);
+                    ObjectRuntimeCleanupCommand::new(
+                        attempt.cascade_entries.clone(),
+                        ObjectCleanupExecutionFence::new(
+                            service.object_table(),
+                            attempt.completion.object_id,
+                            attempt.completion.generation,
+                            Some(attempt.completion.key),
+                        ),
+                    )
+                    .execute(&mut service)
+                    .unwrap();
+                    finish_simulated_close(&mut service, attempt.completion, Ok(())).unwrap();
+                    assert_eq!(
+                        service
+                            .object_table()
+                            .entry(dvr.object_id())
+                            .unwrap()
+                            .lifecycle,
+                        RuntimeObjectLifecycle::Closed
+                    );
+                    assert!(!service
+                        .object_table()
+                        .has_related_outstanding_cleanup(root.object_id(), root.generation(), &[])
+                        .unwrap());
+                    assert_eq!(
+                        service.object_table().dvr_notifier_registration_count(),
+                        0,
+                        "kind={kind:?} parent_close={parent_close}"
+                    );
+                    if !parent_close {
+                        close_empty_demux_for_frontend_test(&mut service, &demux);
+                    }
                 }
             }
         }

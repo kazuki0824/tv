@@ -831,6 +831,10 @@ impl RuntimeObjectTable {
         for entry in &mut changed {
             entry.lifecycle = lifecycle;
             self.entries.insert(entry.object_id, entry.clone());
+            if lifecycle == RuntimeObjectLifecycle::Closed {
+                self.object_close_txn
+                    .clear_dvr_notifier_registration(entry.object_id);
+            }
         }
         Ok(changed)
     }
@@ -1166,6 +1170,7 @@ impl RuntimeObjectTable {
             let entry = self.entry_mut_checked_any(id, gen)?;
             if entry.lifecycle == RuntimeObjectLifecycle::Quarantined {
                 entry.lifecycle = RuntimeObjectLifecycle::Closed;
+                self.object_close_txn.clear_dvr_notifier_registration(id);
             }
         }
         Ok(())
@@ -1204,6 +1209,11 @@ impl RuntimeObjectTable {
             .map_err(crate::error_mapping::object_table_error_to_hal)?;
         self.object_close_txn
             .register_dvr_notifier(object_id, generation)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dvr_notifier_registration_count(&self) -> usize {
+        self.object_close_txn.dvr_notifier_registration_count()
     }
 
     pub(crate) fn dvr_notifier_cleanup_release(
@@ -2612,12 +2622,20 @@ mod qg_object_lifecycle_tests {
                 .finish(&mut runtime)
                 .unwrap();
             if !report_first {
+                assert_eq!(runtime.object_table().dvr_notifier_registration_count(), 1);
+                assert!(matches!(
+                    runtime
+                        .object_table()
+                        .dvr_notifier_cleanup_release(object_id, generation),
+                    Ok(crate::WorkerReaperRelease::Released(Some(_)))
+                ));
                 assert!(finish_report(&mut runtime));
             }
             assert_eq!(
                 runtime.object_table().entry(object_id).unwrap().lifecycle,
                 RuntimeObjectLifecycle::Closed
             );
+            assert_eq!(runtime.object_table().dvr_notifier_registration_count(), 0);
             assert!(!runtime
                 .object_table()
                 .object_close_txn
