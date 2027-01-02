@@ -1080,6 +1080,13 @@ impl<T> WorkerRuntime<T> {
         self.generation
     }
     pub fn is_body_finished(&self) -> bool {
+        self.handle
+            .as_ref()
+            .map(|handle| handle.is_body_finished())
+            .unwrap_or(true)
+    }
+
+    pub fn poll_body_finished(&self) -> bool {
         // 監督のactive走査は別票の本体完了ロックを待たない。汚染は既存の回収へ進める。
         self.handle
             .as_ref()
@@ -2314,6 +2321,7 @@ impl<K: Ord, A, R> WorkerRuntimeSupervisorMaps<K, A, R> {
 
 pub trait WorkerRuntimeSupervisorActiveEntry {
     fn supervisor_is_finished(&self) -> bool;
+    fn supervisor_poll_is_finished(&self) -> bool;
     fn supervisor_request_stop(&self);
 }
 
@@ -2645,7 +2653,7 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
             if let Some(key) = state
                 .active
                 .iter()
-                .find_map(|(key, active)| active.supervisor_is_finished().then_some(*key))
+                .find_map(|(key, active)| active.supervisor_poll_is_finished().then_some(*key))
             {
                 let Some(active) = state.active.remove(&key) else {
                     continue;
@@ -2978,6 +2986,10 @@ impl FmqDeliveryTxn {
 mod tests {
     impl super::WorkerRuntimeSupervisorActiveEntry for () {
         fn supervisor_is_finished(&self) -> bool {
+            true
+        }
+
+        fn supervisor_poll_is_finished(&self) -> bool {
             true
         }
 
@@ -3508,6 +3520,9 @@ mod tests {
         impl WorkerRuntimeSupervisorActiveEntry for Active {
             fn supervisor_is_finished(&self) -> bool {
                 self.0.is_body_finished()
+            }
+            fn supervisor_poll_is_finished(&self) -> bool {
+                self.0.poll_body_finished()
             }
             fn supervisor_request_stop(&self) {
                 self.0.request_stop();

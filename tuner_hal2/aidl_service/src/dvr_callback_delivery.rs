@@ -63,6 +63,10 @@ impl WorkerRuntimeSupervisorActiveEntry for DvrStatusNotifier {
         self.worker.is_body_finished()
     }
 
+    fn supervisor_poll_is_finished(&self) -> bool {
+        self.worker.poll_body_finished()
+    }
+
     fn supervisor_request_stop(&self) {
         self.worker.request_stop();
     }

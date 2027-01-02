@@ -2212,6 +2212,10 @@ impl DvrNotifierWorker {
         self.worker.is_body_finished()
     }
 
+    pub fn poll_body_finished(&self) -> bool {
+        self.worker.poll_body_finished()
+    }
+
     pub fn is_finished_by(
         &self,
         deadline: Option<std::time::Instant>,
