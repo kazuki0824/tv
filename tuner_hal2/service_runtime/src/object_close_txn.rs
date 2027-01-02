@@ -1065,25 +1065,63 @@ impl QuarantineCleanupReport {
         &self.report
     }
 
+    /// 報告確定時の回収完了票も反映した同じ実行報告を診断に渡す。
     /// report受領後もSupervisorのjoin待ちが残る場合だけtrueを返す。
     pub fn finish(
-        self,
+        mut self,
         runtime: &mut TunerServiceRuntime,
-    ) -> Result<bool, ObjectCleanupFinishError<Self>> {
+    ) -> (
+        Result<bool, ObjectCleanupFinishError<Self>>,
+        ObjectCleanupExecutionReport,
+    ) {
         if &self.owner != runtime.object_table().domain_cleanup_identity() {
-            return Err(ObjectCleanupFinishError::WrongOwner {
-                error: HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "drop-leak report belongs to another object table",
-                ),
-                completion: self,
-            });
+            let report = self.report.clone();
+            return (
+                Err(ObjectCleanupFinishError::WrongOwner {
+                    error: HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "drop-leak report belongs to another object table",
+                    ),
+                    completion: self,
+                }),
+                report,
+            );
+        }
+        // 停止前のPendingから報告確定までの間に受理された実join票を、
+        // 既存の報告確定lockで確認する。未確認の競合を移管済みとは扱わない。
+        for outcome in self.report.outcomes_mut() {
+            let ObjectCleanupStepOutcome::Artifact {
+                kind: ObjectArtifactCleanupKind::DvrStatusNotifier,
+                target,
+                result: result @ Err(_),
+            } = outcome
+            else {
+                continue;
+            };
+            if !matches!(result.as_ref(), Err(failure) if matches!(failure.error(), HalError::Busy { .. } | HalError::WorkerCleanupFailed { kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Executing }))
+            {
+                continue;
+            }
+            match runtime
+                .object_table()
+                .dvr_notifier_cleanup_release(target.object_id(), target.generation())
+            {
+                Ok(crate::WorkerReaperRelease::Released(Some(_))) => *result = Ok(()),
+                Err(error) => {
+                    *result = Err(ObjectCloseCleanupFailure::new(
+                        ObjectArtifactCleanupKind::DvrStatusNotifier.step(),
+                        error,
+                    ))
+                }
+                // 完了票のない状態は正常完了に読み替えない。
+                _ => {}
+            }
         }
         let supervised = drop_leak_cleanup_supervised_targets(&self.report);
         let result = if supervised.is_none() {
             self.report
-                .into_result()
-                .map_err(ObjectCloseCleanupFailure::into_error)
+                .first_error()
+                .map_or(Ok(()), |failure| Err(failure.into_error()))
         } else {
             Ok(())
         }
@@ -1108,7 +1146,10 @@ impl QuarantineCleanupReport {
         {
             runtime.mark_service_critical();
         }
-        result.map_err(ObjectCleanupFinishError::Failed)
+        (
+            result.map_err(ObjectCleanupFinishError::Failed),
+            self.report,
+        )
     }
 }
 
@@ -1126,8 +1167,10 @@ static_assertions::assert_not_impl_any!(QuarantineCleanupReport: Clone, Copy);
 const _: fn(
     QuarantineCleanupReport,
     &mut TunerServiceRuntime,
-) -> Result<bool, ObjectCleanupFinishError<QuarantineCleanupReport>> =
-    QuarantineCleanupReport::finish;
+) -> (
+    Result<bool, ObjectCleanupFinishError<QuarantineCleanupReport>>,
+    ObjectCleanupExecutionReport,
+) = QuarantineCleanupReport::finish;
 
 impl ObjectDropLeakQuarantinePlan {
     #[cfg(test)]
@@ -3778,6 +3821,7 @@ mod tests {
             report
         }
         .finish(&mut runtime)
+        .0
         .is_err());
         assert_eq!(
             disposition(&runtime),
@@ -4670,7 +4714,7 @@ mod frontend_root_reopen_tests {
                         &mut CloseRecheckExecutor::new(runtime.clone(), false, None),
                         &mut CloseRecheckExecutor::new(runtime.clone(), false, None),
                     );
-                    report.finish(&mut runtime.lock().unwrap()).unwrap();
+                    report.finish(&mut runtime.lock().unwrap()).0.unwrap();
                 } else {
                     let attempt = {
                         let mut guard = runtime.lock().unwrap();
@@ -5210,7 +5254,7 @@ mod frontend_root_reopen_tests {
                     &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
                     &mut quarantine_artifacts,
                 );
-                assert!(report.finish(&mut runtime.lock().unwrap()).unwrap());
+                assert!(report.finish(&mut runtime.lock().unwrap()).0.unwrap());
                 assert!(runtime
                     .lock()
                     .unwrap()
@@ -6285,7 +6329,7 @@ mod frontend_root_reopen_tests {
                         &mut DropLeakTestExecutor(Arc::clone(&runtime)),
                         &mut NoDropLeakArtifacts,
                     );
-                    assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+                    assert!(!report.finish(&mut runtime.lock().unwrap()).0.unwrap());
                 } else {
                     let mut attempt = {
                         let mut service = runtime.lock().unwrap();
@@ -6415,7 +6459,7 @@ mod frontend_root_reopen_tests {
                 generation: plan.generation,
                 report: ObjectCleanupExecutionReport::new(),
             };
-            assert!(!report.finish(&mut service).unwrap());
+            assert!(!report.finish(&mut service).0.unwrap());
             assert_eq!(
                 service
                     .object_table()
@@ -6674,7 +6718,7 @@ mod frontend_root_reopen_tests {
             &mut DropLeakTestExecutor(Arc::clone(runtime)),
             &mut NoDropLeakArtifacts,
         );
-        assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+        assert!(!report.finish(&mut runtime.lock().unwrap()).0.unwrap());
     }
 
     struct DropLeakTestExecutor(Arc<std::sync::Mutex<TunerServiceRuntime>>);
@@ -6941,7 +6985,7 @@ mod frontend_root_reopen_tests {
             .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
             .map(|(entry, _)| entry)
             .is_err());
-        assert!(!report.finish(&mut guard).unwrap());
+        assert!(!report.finish(&mut guard).0.unwrap());
         let completed_command = ObjectDomainCleanupCommand::new(
             guard.object_table(),
             first.object_id(),
@@ -7050,7 +7094,7 @@ mod frontend_root_reopen_tests {
                         &mut NoDropLeakArtifacts,
                     );
                     let result = report.report().clone().into_result();
-                    let pending = report.finish(&mut other.lock().unwrap());
+                    let pending = report.finish(&mut other.lock().unwrap()).0;
                     done_tx.send((result, pending)).unwrap();
                 });
                 started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -9124,12 +9168,12 @@ mod frontend_root_reopen_tests {
         }
         // 未報告であっても別tableの報告を確定してはいけない。
         let Err(ObjectCleanupFinishError::WrongOwner { completion, .. }) =
-            report.finish(&mut b.lock().unwrap())
+            report.finish(&mut b.lock().unwrap()).0
         else {
             panic!("wrong owner must return completion");
         };
         assert!(matches!(
-            completion.finish(&mut a.lock().unwrap()),
+            completion.finish(&mut a.lock().unwrap()).0,
             Err(ObjectCleanupFinishError::Failed(_))
         ));
         assert!(
@@ -9152,11 +9196,11 @@ mod frontend_root_reopen_tests {
             &mut NoDropLeakArtifacts,
         );
         let Err(ObjectCleanupFinishError::WrongOwner { completion, .. }) =
-            report.finish(&mut a.lock().unwrap())
+            report.finish(&mut a.lock().unwrap()).0
         else {
             panic!("wrong owner must return successful completion");
         };
-        assert!(!completion.finish(&mut b.lock().unwrap()).unwrap());
+        assert!(!completion.finish(&mut b.lock().unwrap()).0.unwrap());
         assert_eq!(
             b.lock()
                 .unwrap()

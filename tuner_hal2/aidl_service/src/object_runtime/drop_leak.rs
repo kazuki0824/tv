@@ -95,10 +95,32 @@ pub(crate) fn quarantine_drop_leak_object(
         &mut AidlObjectDomainCleanupExecutor::new(context),
         &mut AidlObjectArtifactCleanupExecutor::new(context, None),
     );
-    let diagnostic = report.report().clone();
-    let public_error = diagnostic
-        .first_error()
-        .map(ObjectCloseCleanupFailure::into_error);
+    let (result, diagnostic) =
+        match TunerServiceRuntime::lock_shared(&runtime_handle, "Drop漏れ後片付け完了確定")
+        {
+            Ok(mut runtime) => {
+                let (result, report) = report.finish(&mut runtime);
+                let result = result.map_err(|error| {
+                    use maleicacid_tuner_hal2_service_runtime::ObjectCleanupFinishError;
+                    match error {
+                        ObjectCleanupFinishError::WrongOwner { error, .. } => {
+                            runtime.mark_service_critical();
+                            error
+                        }
+                        ObjectCleanupFinishError::Failed(error) => error,
+                    }
+                });
+                (result, report)
+            }
+            Err(error) => (Err(error), report.report().clone()),
+        };
+    let public_error = match &result {
+        Ok(false) => None,
+        Ok(true) => diagnostic
+            .first_error()
+            .map(ObjectCloseCleanupFailure::into_error),
+        Err(error) => Some(error.clone()),
+    };
     if let Err(error) = context.record_object_cleanup_diagnostic_fallback(
         ObjectCleanupDiagnosticRecord::drop_leak_terminalization(
             handle.object_id(),
@@ -109,18 +131,7 @@ pub(crate) fn quarantine_drop_leak_object(
     ) {
         log::error!("drop-leak cleanupの診断記録に失敗しました: handle={handle:?} error={error:?}");
     }
-    let mut runtime = TunerServiceRuntime::lock_shared(&runtime_handle, "Drop漏れ後片付け完了確定")
-        .map_err(status_from_hal_error)?;
-    let pending = report.finish(&mut runtime).map_err(|error| {
-        use maleicacid_tuner_hal2_service_runtime::ObjectCleanupFinishError;
-        match error {
-            ObjectCleanupFinishError::WrongOwner { error, .. } => {
-                runtime.mark_service_critical();
-                status_from_hal_error(error)
-            }
-            ObjectCleanupFinishError::Failed(error) => status_from_hal_error(error),
-        }
-    })?;
+    let pending = result.map_err(status_from_hal_error)?;
     Ok(if pending {
         DropLeakQuarantineOutcome::SupervisedPending
     } else {

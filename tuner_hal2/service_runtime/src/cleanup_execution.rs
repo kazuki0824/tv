@@ -43,6 +43,10 @@ impl<TStepOutcome, TFailure> CleanupExecutionReport<TStepOutcome, TFailure> {
     pub fn outcomes(&self) -> &[TStepOutcome] {
         &self.outcomes
     }
+
+    pub(crate) fn outcomes_mut(&mut self) -> &mut [TStepOutcome] {
+        &mut self.outcomes
+    }
 }
 
 impl<TStepOutcome, TFailure> CleanupExecutionReport<TStepOutcome, TFailure>
