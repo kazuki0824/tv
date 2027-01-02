@@ -3947,7 +3947,9 @@ mod frontend_root_reopen_tests {
             if self.fail_notifier == Some(command.object_id()) {
                 return Err(ObjectCloseCleanupFailure::new(
                     command.step(),
-                    HalError::cleanup_failed("通知worker", "回収待ちの注入"),
+                    HalError::WorkerCleanupFailed {
+                        kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Executing,
+                    },
                 ));
             }
             if let Some(worker) = self.notifier_worker.take() {
@@ -4635,15 +4637,17 @@ mod frontend_root_reopen_tests {
                     Err(HalError::Unsupported(_))
                 ));
             }
-            artifacts
-                .notifier_worker
-                .take()
-                .unwrap()
-                .join()
-                .1
-                .unwrap()
-                .finish(&mut runtime.lock().unwrap())
-                .unwrap();
+            let mut pending_worker = artifacts.notifier_worker.take();
+            if case != 2 {
+                pending_worker
+                    .take()
+                    .unwrap()
+                    .join()
+                    .1
+                    .unwrap()
+                    .finish(&mut runtime.lock().unwrap())
+                    .unwrap();
+            }
             let execute = |attempt: ObjectCloseCleanupAttempt| {
                 let (completion, report) = attempt.execute_cleanup_report_with_executor(
                     &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
@@ -4665,12 +4669,30 @@ mod frontend_root_reopen_tests {
                 )
                 .unwrap()
                 .expect_prepared();
+                let mut quarantine_artifacts =
+                    CloseRecheckExecutor::new(Arc::clone(&runtime), false, None);
+                quarantine_artifacts.notifier_worker = pending_worker.take();
+                quarantine_artifacts.fail_notifier = Some(dvr.object_id());
                 let report = plan.execute_terminalization_report_with_executor(
                     &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
                     &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
-                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
+                    &mut quarantine_artifacts,
                 );
-                assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+                assert!(report.finish(&mut runtime.lock().unwrap()).unwrap());
+                assert!(runtime
+                    .lock()
+                    .unwrap()
+                    .object_table()
+                    .runtime_unregister_completed(&demux));
+                quarantine_artifacts
+                    .notifier_worker
+                    .take()
+                    .unwrap()
+                    .join()
+                    .1
+                    .unwrap()
+                    .finish(&mut runtime.lock().unwrap())
+                    .unwrap();
             } else {
                 let retry = close(
                     &mut runtime.lock().unwrap(),
