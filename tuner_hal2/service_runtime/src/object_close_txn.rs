@@ -2207,8 +2207,11 @@ impl DvrNotifierWorker {
         self.worker.is_body_finished()
     }
 
-    pub fn is_finished(&self) -> Result<bool, crate::WorkerRuntimeOwnerFailure> {
-        self.worker.is_finished()
+    pub fn is_finished_by(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<bool, crate::WorkerRuntimeOwnerFailure> {
+        self.worker.is_finished_by(deadline)
     }
 
     pub fn request_stop(&self) {
