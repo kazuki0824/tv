@@ -7736,13 +7736,22 @@ mod frontend_root_reopen_tests {
         >;
         type Receipt = crate::WorkerRuntimeSupervisorStopReceipt<DvrNotifierStopIdentity>;
         static_assertions::assert_not_impl_any!(Receipt: Clone, Copy);
-        struct UnconfirmedArtifacts;
+        struct UnconfirmedArtifacts(Arc<Mutex<TunerServiceRuntime>>);
         impl ObjectArtifactCleanupExecutor for UnconfirmedArtifacts {
             fn execute_callback_cleanup(
                 &mut self,
-                _: ObjectArtifactCleanupCommand,
+                command: ObjectArtifactCleanupCommand,
             ) -> Result<(), ObjectCloseCleanupFailure> {
-                panic!("callbackのない試験");
+                let step = command.step();
+                let mut guard = self.0.lock().unwrap();
+                command.owner_callback_cleanup_command(&guard)?;
+                guard
+                    .finish_object_close_callback_cleanup_outcome(
+                        command,
+                        Ok(crate::CallbackArtifactCleanupResult::NoArtifact),
+                    )
+                    .map(|_| ())
+                    .map_err(|error| ObjectCloseCleanupFailure::new(step, error))
             }
             fn execute_dvr_status_notifier_cleanup(
                 &mut self,
@@ -7823,7 +7832,7 @@ mod frontend_root_reopen_tests {
             let report = plan.execute_terminalization_report_with_executor(
                 &mut DropLeakTestExecutor(Arc::clone(&runtime)),
                 &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                &mut UnconfirmedArtifacts,
+                &mut UnconfirmedArtifacts(Arc::clone(&runtime)),
             );
             assert!(report.finish(&mut runtime.lock().unwrap()).0.unwrap());
             (runtime, root, keys, supervisor, stale)

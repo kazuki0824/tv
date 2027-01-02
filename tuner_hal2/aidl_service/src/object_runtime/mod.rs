@@ -833,7 +833,10 @@ pub(crate) struct AidlObjectArtifactCleanupExecutor<'a> {
 }
 
 impl<'a> AidlObjectArtifactCleanupExecutor<'a> {
-    pub(crate) fn new(context: &'a SharedAidlServiceContext, dvr_wait_deadline: Option<Instant>) -> Self {
+    pub(crate) fn new(
+        context: &'a SharedAidlServiceContext,
+        dvr_wait_deadline: Option<Instant>,
+    ) -> Self {
         Self {
             context,
             dvr_wait_deadline,

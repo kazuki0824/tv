@@ -1883,7 +1883,7 @@ mod tests {
                     Arc::clone(&runtime),
                     Some(Arc::clone(&queue)),
                 );
-                let (target, _dvr, stopped, finish, held_start) =
+                let (target, dvr, stopped, finish, held_start) =
                     start_dvr_stop_fixture_for_test(&context, kind, parent, true);
                 let _plan = close_object_use_case(
                     &mut runtime.lock().unwrap(),
@@ -1919,6 +1919,7 @@ mod tests {
                     handoff_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
                     vec![target]
                 );
+                assert!(context.dvr_callback_for_owner(dvr).unwrap().is_none());
                 assert!(recovery_requested(&context, target));
                 assert_eq!(
                     context.cleanup_retry_disposition(target).unwrap(),
