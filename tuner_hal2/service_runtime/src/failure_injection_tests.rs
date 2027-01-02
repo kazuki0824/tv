@@ -101,26 +101,48 @@ fn runtime_revalidation_can_acquire_in_final_poll_interval() {
     use std::sync::{mpsc::channel, Mutex};
     use std::time::{Duration, Instant};
     for (budget, release_after) in [(8, 2), (30, 24)] {
-        let runtime = Mutex::new(TunerServiceRuntime::new());
-        std::thread::scope(|scope| {
-            let (held_tx, held_rx) = channel();
-            let (start_tx, start_rx) = channel();
-            let runtime = &runtime;
-            let holder = scope.spawn(move || {
-                let _guard = runtime.lock().unwrap();
-                held_tx.send(()).unwrap();
-                start_rx.recv().unwrap();
-                std::thread::sleep(Duration::from_millis(release_after));
+        // 実行環境のsleep超過を製品の期限判定不良とは混同しない。
+        // 期限内に実際に解放できた試行だけで回帰を検査する。
+        let mut observed = false;
+        for _ in 0..3 {
+            let runtime = Mutex::new(TunerServiceRuntime::new());
+            let timely = std::thread::scope(|scope| {
+                let (held_tx, held_rx) = channel();
+                let (start_tx, start_rx) = channel();
+                let runtime = &runtime;
+                let holder = scope.spawn(move || {
+                    let guard = runtime.lock().unwrap();
+                    held_tx.send(()).unwrap();
+                    start_rx.recv().unwrap();
+                    std::thread::sleep(Duration::from_millis(release_after));
+                    drop(guard);
+                    Instant::now()
+                });
+                held_rx.recv().unwrap();
+                let deadline = Instant::now() + Duration::from_millis(budget);
+                start_tx.send(()).unwrap();
+                let result = TunerServiceRuntime::lock_shared_by(
+                    runtime,
+                    deadline,
+                    "close前照合",
+                    "cleanup",
+                );
+                let success = result.is_ok();
+                drop(result);
+                let released_at = holder.join().unwrap();
+                if released_at <= deadline {
+                    assert!(success);
+                    true
+                } else {
+                    false
+                }
             });
-            held_rx.recv().unwrap();
-            let deadline = Instant::now() + Duration::from_millis(budget);
-            start_tx.send(()).unwrap();
-            let result =
-                TunerServiceRuntime::lock_shared_by(runtime, deadline, "close前照合", "cleanup");
-            assert!(result.is_ok());
-            drop(result);
-            holder.join().unwrap();
-        });
+            if timely {
+                observed = true;
+                break;
+            }
+        }
+        assert!(observed, "期限内にruntimeを解放できた試行がありません");
     }
 }
 
