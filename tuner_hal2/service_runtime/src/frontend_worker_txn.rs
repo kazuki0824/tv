@@ -10100,7 +10100,7 @@ mod scan_contract_tests {
                 runtime
                     .lock()
                     .unwrap()
-                    .set_worker_reaper_deadline_for_test(100);
+                    .set_worker_reaper_deadline_for_test(500);
                 let (entered_tx, entered_rx) = mpsc::channel();
                 let (release_tx, release_rx) = mpsc::channel();
                 start_frontend_worker_fixture(
@@ -10171,7 +10171,9 @@ mod scan_contract_tests {
                     }
                 });
                 let started = started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                let release_at = started + Duration::from_millis(70);
+                // 実join通知の有無はcontrolの決定的試験で検査する。
+                // 公開入口の試験ではOSの起床遅延を回収期限の不備と混同しない。
+                let release_at = started + Duration::from_millis(50);
                 std::thread::sleep(release_at.saturating_duration_since(Instant::now()));
                 release_tx.send(()).unwrap();
                 caller.join().unwrap();
