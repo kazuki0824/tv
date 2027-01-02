@@ -1225,6 +1225,7 @@ struct WorkerRuntimeReaperGroup<K> {
 struct WorkerRuntimeReaperPendingState<K, V> {
     entries: std::collections::BTreeMap<K, V>,
     groups: std::collections::BTreeMap<u64, WorkerRuntimeReaperGroup<K>>,
+    release_observers: Vec<WorkerReaperReleaseObserver<K>>,
     next_group_id: u64,
     capacity: usize,
 }
@@ -1240,7 +1241,6 @@ pub struct WorkerRuntimeReaperPending<K, V> {
     // runnerに渡したviewは投入済みgroupにだけ変更権限を持つ。
     group_id: Option<u64>,
     state: std::sync::Arc<PoisonTrackedMutex<WorkerRuntimeReaperPendingState<K, V>>>,
-    release_observers: std::sync::Arc<PoisonTrackedMutex<Vec<WorkerReaperReleaseObserver<K>>>>,
     failure: std::sync::Arc<WorkerReaperFailureState>,
 }
 
@@ -1327,7 +1327,6 @@ impl<K, V> Clone for WorkerRuntimeReaperPending<K, V> {
         Self {
             group_id: self.group_id,
             state: std::sync::Arc::clone(&self.state),
-            release_observers: std::sync::Arc::clone(&self.release_observers),
             failure: std::sync::Arc::clone(&self.failure),
         }
     }
@@ -1341,14 +1340,11 @@ impl<K, V> WorkerRuntimeReaperPending<K, V> {
                 WorkerRuntimeReaperPendingState {
                     entries: std::collections::BTreeMap::new(),
                     groups: std::collections::BTreeMap::new(),
+                    release_observers: Vec::new(),
                     next_group_id: 1,
                     capacity,
                 },
                 RuntimeLockKind::WorkerReaperPending,
-            )),
-            release_observers: std::sync::Arc::new(PoisonTrackedMutex::new(
-                Vec::new(),
-                RuntimeLockKind::WorkerReaperReleaseObservers,
             )),
             failure: std::sync::Arc::new(WorkerReaperFailureState::default()),
         }
@@ -1514,13 +1510,8 @@ where
             state.entries.remove(key);
         }
         // 解放を確定した時刻を、現在待っている照会だけに伝える。
-        // observer登録はstate lockを取得しないため、初回照会が競合しても受理可能。
         let released_at = std::time::Instant::now();
-        let mut observers = self
-            .release_observers
-            .lock()
-            .map_err(maleicacid_tuner_hal2_common::HalError::LockPoisoned)?;
-        observers.retain_mut(|observer| {
+        state.release_observers.retain_mut(|observer| {
             if observer.active.strong_count() == 0 {
                 return false;
             }
@@ -1561,70 +1552,27 @@ where
             .map(|state| keys.into_iter().any(|key| state.entries.contains_key(key))))
     }
 
+    pub fn begin_release_wait<const N: usize>(
+        &self,
+        keys: [&K; N],
+    ) -> Result<WorkerReaperReleaseWait<'_, K, V, N>, maleicacid_tuner_hal2_common::HalError> {
+        let mut wait = WorkerReaperReleaseWait {
+            pending: self,
+            keys: keys.map(Clone::clone),
+            active: std::sync::Arc::new(()),
+            registered: false,
+            initial: WorkerReaperRelease::Contended,
+        };
+        wait.initial = wait.observe()?;
+        Ok(wait)
+    }
+
     pub fn wait_until_released<const N: usize>(
         &self,
         keys: [&K; N],
         deadline: std::time::Instant,
     ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
-        let active = std::sync::Arc::new(());
-        let identity = std::sync::Arc::downgrade(&active);
-        let mut registered = false;
-        if WorkerRuntime::wait_for_reaper_release(deadline, || {
-            if !registered {
-                // 最初の予約台帳照会より先に登録し、解放側のstate lockと競合しても証跡を失わない。
-                let Some(mut observers) = self
-                    .release_observers
-                    .try_lock()
-                    .map_err(maleicacid_tuner_hal2_common::HalError::LockPoisoned)?
-                else {
-                    return Ok(WorkerReaperRelease::Contended);
-                };
-                observers.retain(|observer| observer.active.strong_count() != 0);
-                observers.push(WorkerReaperReleaseObserver {
-                    keys: keys.into_iter().cloned().collect(),
-                    active: identity.clone(),
-                    released_at: None,
-                });
-                registered = true;
-            }
-            let Some(state) = self.try_lock_state()? else {
-                return Ok(WorkerReaperRelease::Contended);
-            };
-            let Some(mut observers) = self
-                .release_observers
-                .try_lock()
-                .map_err(maleicacid_tuner_hal2_common::HalError::LockPoisoned)?
-            else {
-                return Ok(WorkerReaperRelease::Contended);
-            };
-            let index = observers
-                .iter()
-                .position(|observer| observer.active.ptr_eq(&identity))
-                .ok_or_else(|| {
-                    maleicacid_tuner_hal2_common::HalError::internal(
-                        maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
-                        "回収解放の照会が登録されていません",
-                    )
-                })?;
-            Ok(if keys.iter().any(|key| state.entries.contains_key(key)) {
-                // 別groupが未完なら、それ以前の解放時刻を今回の完了としない。
-                if std::time::Instant::now() >= deadline {
-                    observers.swap_remove(index);
-                } else {
-                    observers[index].released_at = None;
-                }
-                WorkerReaperRelease::Pending
-            } else {
-                WorkerReaperRelease::Released(observers.swap_remove(index).released_at)
-            })
-        })? {
-            Ok(())
-        } else {
-            Err(maleicacid_tuner_hal2_common::HalError::cleanup_failed(
-                "ワーカー回収の受付待機",
-                "既存の回収期限内に保留所有権が解放されませんでした",
-            ))
-        }
+        self.begin_release_wait(keys)?.wait(deadline)
     }
 
     fn owned_group_mut<'a>(
@@ -1685,6 +1633,90 @@ where
     #[cfg(test)]
     fn pending_group_count(&self) -> Result<usize, maleicacid_tuner_hal2_common::HalError> {
         self.lock_state().map(|state| state.groups.len())
+    }
+}
+
+/// 最初に保留を確認した呼出しの解放観測票。予約変更権限は持たない。
+#[must_use]
+pub struct WorkerReaperReleaseWait<'a, K, V, const N: usize> {
+    pending: &'a WorkerRuntimeReaperPending<K, V>,
+    keys: [K; N],
+    active: std::sync::Arc<()>,
+    registered: bool,
+    initial: WorkerReaperRelease,
+}
+
+impl<K: Ord + Clone, V: Clone, const N: usize> WorkerReaperReleaseWait<'_, K, V, N> {
+    fn observe(&mut self) -> Result<WorkerReaperRelease, maleicacid_tuner_hal2_common::HalError> {
+        let Some(mut state) = self.pending.try_lock_state()? else {
+            return Ok(WorkerReaperRelease::Contended);
+        };
+        let identity = std::sync::Arc::downgrade(&self.active);
+        let pending = self.keys.iter().any(|key| state.entries.contains_key(key));
+        // 保留の確認と証跡登録は同じ予約台帳ロック内で行う。
+        // 未完の間だけ登録し、初回解放済みには履歴を生成しない。
+        if !self.registered {
+            if !pending {
+                return Ok(WorkerReaperRelease::Released(None));
+            }
+            state
+                .release_observers
+                .retain(|observer| observer.active.strong_count() != 0);
+            state.release_observers.push(WorkerReaperReleaseObserver {
+                keys: self.keys.to_vec(),
+                active: identity,
+                released_at: None,
+            });
+            self.registered = true;
+            return Ok(WorkerReaperRelease::Pending);
+        }
+        let index = state
+            .release_observers
+            .iter()
+            .position(|observer| observer.active.ptr_eq(&identity))
+            .ok_or_else(|| {
+                maleicacid_tuner_hal2_common::HalError::internal(
+                    maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                    "回収解放の照会が登録されていません",
+                )
+            })?;
+        if pending {
+            state.release_observers[index].released_at = None;
+            Ok(WorkerReaperRelease::Pending)
+        } else {
+            Ok(WorkerReaperRelease::Released(
+                state.release_observers.swap_remove(index).released_at,
+            ))
+        }
+    }
+
+    pub fn is_released(&self) -> bool {
+        matches!(self.initial, WorkerReaperRelease::Released(_))
+    }
+
+    pub fn wait(
+        mut self,
+        deadline: std::time::Instant,
+    ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
+        if self.is_released()
+            || WorkerRuntime::wait_for_reaper_release(deadline, || {
+                let release = self.observe()?;
+                // 初回競合のため確定時刻を取得できなかった場合、期限後の空きは成功証跡ではない。
+                if release == WorkerReaperRelease::Released(None)
+                    && std::time::Instant::now() >= deadline
+                {
+                    return Ok(WorkerReaperRelease::Contended);
+                }
+                Ok(release)
+            })?
+        {
+            Ok(())
+        } else {
+            Err(maleicacid_tuner_hal2_common::HalError::cleanup_failed(
+                "ワーカー回収の受付待機",
+                "既存の回収期限内に保留所有権が解放されませんでした",
+            ))
+        }
     }
 }
 
@@ -2319,6 +2351,13 @@ where
         keys: [&K; N],
     ) -> Result<Option<bool>, maleicacid_tuner_hal2_common::HalError> {
         self.pending.try_any_pending(keys)
+    }
+
+    pub fn begin_release_wait<const N: usize>(
+        &self,
+        keys: [&K; N],
+    ) -> Result<WorkerReaperReleaseWait<'_, K, V, N>, maleicacid_tuner_hal2_common::HalError> {
+        self.pending.begin_release_wait(keys)
     }
 
     pub fn wait_until_released<const N: usize>(
@@ -5139,13 +5178,19 @@ mod tests {
                         let holder = scope.spawn(move || {
                             if let Some(probe_group) = probe_group {
                                 let start = Instant::now();
-                                while pending_ref.release_observers.lock().unwrap().is_empty() {
+                                while pending_ref
+                                    .state
+                                    .lock()
+                                    .unwrap()
+                                    .release_observers
+                                    .is_empty()
+                                {
                                     assert!(start.elapsed() < Duration::from_secs(2));
                                     std::thread::yield_now();
                                 }
                                 pending_ref.release_group(probe_group).unwrap();
                                 // 別group解放の時刻が未完照会で消費されるまで待つ。
-                                while pending_ref.release_observers.lock().unwrap()[0]
+                                while pending_ref.state.lock().unwrap().release_observers[0]
                                     .released_at
                                     .is_some()
                                 {
@@ -5195,20 +5240,20 @@ mod tests {
         use std::time::Instant;
         let pending = WorkerRuntimeReaperPending::new(1);
         let group = pending.reserve_group([(1, 1)]).unwrap();
-        let held = pending.state.lock().unwrap();
         for _ in 0..24 {
-            assert!(pending.wait_until_released([&1], Instant::now()).is_err());
-            let observers = pending.release_observers.lock().unwrap();
-            assert!(observers.len() <= 1);
-            assert!(observers
+            let wait = pending.begin_release_wait([&1]).unwrap();
+            let held = pending.state.lock().unwrap();
+            assert!(wait.wait(Instant::now()).is_err());
+            assert!(held.release_observers.len() <= 1);
+            assert!(held
+                .release_observers
                 .iter()
                 .all(|observer| observer.active.strong_count() == 0));
         }
-        drop(held);
         pending.release_group(group).unwrap();
-        assert!(pending.release_observers.lock().unwrap().is_empty());
+        assert!(pending.state.lock().unwrap().release_observers.is_empty());
         assert!(pending.wait_until_released([&1], Instant::now()).is_ok());
-        assert!(pending.release_observers.lock().unwrap().is_empty());
+        assert!(pending.state.lock().unwrap().release_observers.is_empty());
     }
 
     #[test]
@@ -5232,11 +5277,7 @@ mod tests {
     fn bounded_reservation_wait_preserves_lock_poison_diagnostics() {
         use maleicacid_tuner_hal2_common::{HalError, RuntimeLockKind, WorkerLockKind};
         use std::time::Instant;
-        for lock in [
-            None,
-            Some(RuntimeLockKind::WorkerReaperPending),
-            Some(RuntimeLockKind::WorkerReaperReleaseObservers),
-        ] {
+        for lock in [None, Some(RuntimeLockKind::WorkerReaperPending)] {
             let pending = WorkerRuntimeReaperPending::new(1);
             pending.reserve_group([(1u32, 1u32)]).unwrap();
             assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -5245,13 +5286,9 @@ mod tests {
                         let _guard = pending.failure.terminal_failure.lock().unwrap();
                         panic!("終端ロックを汚染");
                     }
-                    Some(RuntimeLockKind::WorkerReaperPending) => {
+                    Some(_) => {
                         let _guard = pending.state.lock().unwrap();
                         panic!("予約ロックを汚染");
-                    }
-                    _ => {
-                        let _guard = pending.release_observers.lock().unwrap();
-                        panic!("解放観測ロックを汚染");
                     }
                 }
             }))
@@ -5350,6 +5387,7 @@ mod tests {
                 assert!(receipt.unwrap() <= deadline);
                 Ok(WorkerReaperRelease::Pending)
             } else {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
                 assert!(Instant::now() >= deadline);
                 Ok(WorkerReaperRelease::Released(receipt))
             }
@@ -5374,7 +5412,13 @@ mod tests {
                 let pending_ref = &pending;
                 let release = scope.spawn(move || {
                     // 実waitが観測を登録してから再投入、解放を進める。
-                    while pending_ref.release_observers.lock().unwrap().is_empty() {
+                    while pending_ref
+                        .state
+                        .lock()
+                        .unwrap()
+                        .release_observers
+                        .is_empty()
+                    {
                         assert!(Instant::now() < deadline);
                         std::thread::yield_now();
                     }
@@ -5400,7 +5444,33 @@ mod tests {
     }
 
     #[test]
-    fn initial_contended_reservation_wait_observes_release_in_final_poll_interval() {
+    fn reservation_wait_handoff_preserves_actual_release_across_reuse() {
+        use std::time::Instant;
+
+        for late in [false, true] {
+            let pending = WorkerRuntimeReaperPending::new(2);
+            let first = pending.reserve_group([(1, 1)]).unwrap();
+            let second = pending.reserve_group([(2, 2)]).unwrap();
+            let wait = pending.begin_release_wait([&1, &2]).unwrap();
+            assert!(!wait.is_released());
+            let renamed = pending.renew_group_id(second).unwrap();
+            pending.release_group(first).unwrap();
+            let successor = pending.reserve_group([(1, 3)]).unwrap();
+            pending.release_group(renamed).unwrap();
+            let before = Instant::now() - std::time::Duration::from_nanos(1);
+            pending.release_group(successor).unwrap();
+            let deadline = if late { before } else { Instant::now() };
+            // 期限後の照会でも初回保留確認に結び付いた最後の実解放時刻で判定する。
+            assert_eq!(wait.wait(deadline).is_ok(), !late);
+            assert!(pending.state.lock().unwrap().release_observers.is_empty());
+            assert!(pending
+                .wait_until_released([&1, &2], Instant::now())
+                .is_ok());
+        }
+    }
+
+    #[test]
+    fn confirmed_reservation_wait_observes_release_in_final_poll_interval() {
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::{Duration, Instant};
 
@@ -5423,8 +5493,6 @@ mod tests {
         }
 
         for late in [false, true] {
-            // OSの起床遅延で試験が狙った期限前に解放できなかった場合だけ、前提を作り直す。
-            // 実際に期限前に解放したのに待機が失敗した場合は、再試行せず失敗とする。
             let mut verified = false;
             for _ in 0..8 {
                 let pending = WorkerRuntimeReaperPending::new(1);
@@ -5439,7 +5507,8 @@ mod tests {
                         })))),
                     )])
                     .unwrap();
-                assert!(pending.any_pending([&1]).unwrap());
+                let wait = pending.begin_release_wait([&1]).unwrap();
+                assert_eq!(wait.initial, WorkerReaperRelease::Pending);
                 let (result, released_at, deadline) = std::thread::scope(|scope| {
                     let pending_ref = &pending;
                     let release = scope.spawn(move || {
@@ -5447,31 +5516,28 @@ mod tests {
                         Instant::now()
                     });
                     held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
                     let deadline = Instant::now() + Duration::from_millis(80);
                     let proceed = scope.spawn(move || {
-                        // 実解放がstate lockを保持したまま、待機側を最終poll区間まで進める。
-                        while pending_ref.release_observers.lock().unwrap().is_empty() {
-                            assert!(Instant::now() < deadline);
-                            std::thread::yield_now();
-                        }
                         let target = if late {
                             deadline + Duration::from_millis(10)
                         } else {
-                            deadline - Duration::from_millis(7)
+                            deadline - Duration::from_millis(8)
                         };
                         std::thread::sleep(target.saturating_duration_since(Instant::now()));
                         proceed_tx.send(()).unwrap();
                     });
-                    let result = pending.wait_until_released([&1], deadline);
+                    let result = wait.wait(deadline);
                     proceed.join().unwrap();
                     let released_at = release.join().unwrap();
                     (result, released_at, deadline)
                 });
                 assert!(pending.wait_until_released([&1], Instant::now()).is_ok());
                 assert!(pending
-                    .release_observers
+                    .state
                     .lock()
                     .unwrap()
+                    .release_observers
                     .iter()
                     .all(|observer| observer.active.strong_count() == 0));
                 if (released_at <= deadline) == late {
@@ -5482,6 +5548,35 @@ mod tests {
                 break;
             }
             assert!(verified, "期限前後の解放条件を構成できませんでした");
+        }
+    }
+
+    #[test]
+    fn initially_contended_reservation_requires_an_in_deadline_observation() {
+        use std::time::{Duration, Instant};
+
+        for terminal in [false, true] {
+            for late in [false, true] {
+                let pending = WorkerRuntimeReaperPending::new(1);
+                let group = pending.reserve_group([(1, 1)]).unwrap();
+                let wait = if terminal {
+                    let _held = pending.failure.terminal_failure.lock().unwrap();
+                    pending.begin_release_wait([&1]).unwrap()
+                } else {
+                    let _held = pending.state.lock().unwrap();
+                    pending.begin_release_wait([&1]).unwrap()
+                };
+                assert_eq!(wait.initial, WorkerReaperRelease::Contended);
+                assert!(pending.state.lock().unwrap().release_observers.is_empty());
+                pending.release_group(group).unwrap();
+                let deadline = if late {
+                    Instant::now() - Duration::from_millis(1)
+                } else {
+                    Instant::now() + Duration::from_secs(1)
+                };
+                assert_eq!(wait.wait(deadline).is_ok(), !late);
+                assert!(pending.state.lock().unwrap().release_observers.is_empty());
+            }
         }
     }
 

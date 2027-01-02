@@ -14,7 +14,6 @@ pub enum RuntimeLockKind {
     FrontendWorkerCleanupDiagnostics,
     ObjectCleanupDiagnostics,
     WorkerReaperPending,
-    WorkerReaperReleaseObservers,
     WorkerReaperReceiver,
     DvrPostCommitDiagnostics,
     DvrNotifierCleanupDiagnostics,

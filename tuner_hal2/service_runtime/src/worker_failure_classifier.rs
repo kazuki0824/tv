@@ -36,7 +36,6 @@ impl WorkerFailureClassifier {
                 poison.lock,
                 RuntimeLockKind::CleanupReaperOwner
                     | RuntimeLockKind::WorkerReaperPending
-                    | RuntimeLockKind::WorkerReaperReleaseObservers
                     | RuntimeLockKind::WorkerReaperReceiver
             ),
             _ => false,

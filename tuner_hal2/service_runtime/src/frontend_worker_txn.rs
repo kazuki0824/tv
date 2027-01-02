@@ -5704,13 +5704,17 @@ pub(crate) fn wait_for_frontend_reaper_release<'a>(
     object_generation: AidlObjectGeneration,
     frontend_id: FrontendRuntimeId,
 ) -> Result<MutexGuard<'a, TunerServiceRuntime>, HalError> {
-    if reaper.try_has_pending_frontend(frontend_id)? != Some(false) {
+    let tune = (frontend_id, FrontendWorkerKind::Tune);
+    let scan = (frontend_id, FrontendWorkerKind::Scan);
+    // 最初の保留照会で得た解放証跡をruntimeロック解放後も引き継ぐ。
+    let wait = reaper.runtime.begin_release_wait([&tune, &scan])?;
+    if !wait.is_released() {
         let budget = Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
         let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
             HalError::cleanup_failed("ワーカー回収の受付待機", "回収期限を算出できません")
         })?;
         drop(guard);
-        reaper.wait_until_frontend_released(frontend_id, deadline)?;
+        wait.wait(deadline)?;
         guard = TunerServiceRuntime::lock_shared_by(
             runtime,
             deadline,
