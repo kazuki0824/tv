@@ -561,6 +561,7 @@ impl ITuner for TunerAidlService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::runtime_with_frontend_7;
     use maleicacid_tuner_hal2_domain_request::{DvrOpenKind, OpenDvrRequest};
     use maleicacid_tuner_hal2_service_runtime::{ObjectMethodUseCase, RuntimeOwnerRelation};
 
@@ -770,39 +771,7 @@ mod tests {
 
     #[test]
     fn demux_frontend_bind_rejection_does_not_prevent_a_later_valid_bind() {
-        use maleicacid_tuner_hal2_service_runtime::{
-            FrontendCapabilitySnapshot, FrontendProbeOutcome, FrontendRuntimeId,
-            FrontendScalarCapability, IsdbtSegmentCapability, SatellitePowerTopology,
-            ServiceBootOutcome,
-        };
-
-        let mut runtime = TunerServiceRuntime::new();
-        assert_eq!(
-            runtime.boot_from_probe_results([FrontendProbeOutcome::Available {
-                id: FrontendRuntimeId(7),
-                backend: FrontendBackendKind::Px4CharDevice,
-                system: FrontendSystem::IsdbT,
-                path: "/dev/null".into(),
-                lnb_physical_key: None,
-                lnb_profile: None,
-                satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                capability: FrontendCapabilitySnapshot {
-                    scalar: FrontendScalarCapability {
-                        min_frequency_hz: 473_142_857,
-                        max_frequency_hz: 473_142_857,
-                        min_symbol_rate: 0,
-                        max_symbol_rate: 0,
-                        acquire_range_hz: 0,
-                    },
-                    exclusive_group_id: 0x1000_0007,
-                    isdbt_segment: Some(IsdbtSegmentCapability {
-                        is_segment_auto: true,
-                        is_full_segment: true,
-                    }),
-                },
-            }]),
-            ServiceBootOutcome::Ready
-        );
+        let runtime = runtime_with_frontend_7();
         let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(runtime);
         let _frontend = service.openFrontendById(7).expect("Frontendを開く");
         let mut demux_ids = Vec::new();
@@ -834,10 +803,8 @@ mod tests {
         };
         use maleicacid_tuner_hal2_device::FrontendLivePacketSink;
         use maleicacid_tuner_hal2_service_runtime::{
-            FilterEventDeliverySnapshot, FilterEventDispatcher, FrontendCapabilitySnapshot,
-            FrontendDemuxPacketSink, FrontendProbeOutcome, FrontendRuntimeId,
-            FrontendScalarCapability, IsdbtSegmentCapability, SatellitePowerTopology,
-            ServiceBootOutcome,
+            FilterEventDeliverySnapshot, FilterEventDispatcher, FrontendDemuxPacketSink,
+            FrontendRuntimeId,
         };
         use std::sync::{Arc, Mutex};
 
@@ -866,33 +833,7 @@ mod tests {
             }
         }
 
-        let mut runtime = TunerServiceRuntime::new();
-        assert_eq!(
-            runtime.boot_from_probe_results([FrontendProbeOutcome::Available {
-                id: FrontendRuntimeId(7),
-                backend: FrontendBackendKind::Px4CharDevice,
-                system: FrontendSystem::IsdbT,
-                path: "/dev/null".into(),
-                lnb_physical_key: None,
-                lnb_profile: None,
-                satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                capability: FrontendCapabilitySnapshot {
-                    scalar: FrontendScalarCapability {
-                        min_frequency_hz: 473_142_857,
-                        max_frequency_hz: 473_142_857,
-                        min_symbol_rate: 0,
-                        max_symbol_rate: 0,
-                        acquire_range_hz: 0,
-                    },
-                    exclusive_group_id: 0x1000_0007,
-                    isdbt_segment: Some(IsdbtSegmentCapability {
-                        is_segment_auto: true,
-                        is_full_segment: true,
-                    }),
-                },
-            }]),
-            ServiceBootOutcome::Ready
-        );
+        let runtime = runtime_with_frontend_7();
         let service = TunerAidlService::new(runtime).expect("Filter dispatcherの登録に成功する");
         let _frontend = service.openFrontendById(7).expect("Frontendを開く");
         let mut demux_ids = Vec::new();
@@ -1109,46 +1050,10 @@ mod tests {
         );
     }
 
-    fn runtime_with_callback_test_frontend() -> TunerServiceRuntime {
-        use maleicacid_tuner_hal2_service_runtime::{
-            FrontendCapabilitySnapshot, FrontendProbeOutcome, FrontendRuntimeId,
-            FrontendScalarCapability, IsdbtSegmentCapability, SatellitePowerTopology,
-            ServiceBootOutcome,
-        };
-        let mut runtime = TunerServiceRuntime::new();
-        assert_eq!(
-            runtime.boot_from_probe_results([FrontendProbeOutcome::Available {
-                id: FrontendRuntimeId(7),
-                backend: FrontendBackendKind::Px4CharDevice,
-                system: FrontendSystem::IsdbT,
-                path: "/dev/null".into(),
-                lnb_physical_key: None,
-                lnb_profile: None,
-                satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                capability: FrontendCapabilitySnapshot {
-                    scalar: FrontendScalarCapability {
-                        min_frequency_hz: 473_142_857,
-                        max_frequency_hz: 473_142_857,
-                        min_symbol_rate: 0,
-                        max_symbol_rate: 0,
-                        acquire_range_hz: 0,
-                    },
-                    exclusive_group_id: 0x1000_0007,
-                    isdbt_segment: Some(IsdbtSegmentCapability {
-                        is_segment_auto: true,
-                        is_full_segment: true,
-                    }),
-                },
-            }]),
-            ServiceBootOutcome::Ready
-        );
-        runtime
-    }
-
     #[test]
     fn root_handle_open_close_reopens_all_public_root_kinds() {
         let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(
-            runtime_with_callback_test_frontend(),
+            runtime_with_frontend_7(),
         );
 
         // 実際のAIDL公開入口で各種別の確定とclose後の再openを確認する。
@@ -1186,7 +1091,7 @@ mod tests {
         use std::sync::Barrier;
 
         let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(
-            runtime_with_callback_test_frontend(),
+            runtime_with_frontend_7(),
         );
         let published_ids = service.getDemuxIds().unwrap();
         assert!(published_ids.contains(&1) && published_ids.contains(&2));
@@ -1255,7 +1160,7 @@ mod tests {
     #[test]
     fn dropped_frontend_object_releases_lease_for_reopen() {
         let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(
-            runtime_with_callback_test_frontend(),
+            runtime_with_frontend_7(),
         );
 
         let first = service.openFrontendById(7).expect("最初のopenが成功する");

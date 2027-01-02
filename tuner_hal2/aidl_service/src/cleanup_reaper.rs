@@ -2228,44 +2228,14 @@ mod tests {
 
     #[test]
     fn cleanup_pending_frontend_reaper_reaches_closed_and_allows_reopen() {
-        use maleicacid_tuner_hal2_common::{FrontendBackendKind, FrontendSystem};
-
+        use crate::tests::runtime_with_frontend_7;
         use maleicacid_tuner_hal2_service_runtime::{
-            close_object_use_case, finish_object_close_use_case, FrontendCapabilitySnapshot,
-            FrontendProbeOutcome, FrontendRuntimeId, FrontendScalarCapability,
-            IsdbtSegmentCapability, ObjectCloseCleanupFailure, SatellitePowerTopology,
-            ServiceBootOutcome, TunerServiceRuntime,
+            close_object_use_case, finish_object_close_use_case, ObjectCloseCleanupFailure,
         };
         use std::sync::Mutex;
 
         let frontend_id = 7;
-        let mut runtime = TunerServiceRuntime::new();
-        assert_eq!(
-            runtime.boot_from_probe_results([FrontendProbeOutcome::Available {
-                id: FrontendRuntimeId(frontend_id),
-                backend: FrontendBackendKind::Px4CharDevice,
-                system: FrontendSystem::IsdbT,
-                path: "/dev/null".into(),
-                lnb_physical_key: None,
-                lnb_profile: None,
-                satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                capability: FrontendCapabilitySnapshot {
-                    scalar: FrontendScalarCapability {
-                        min_frequency_hz: 473_142_857,
-                        max_frequency_hz: 473_142_857,
-                        min_symbol_rate: 0,
-                        max_symbol_rate: 0,
-                        acquire_range_hz: 0,
-                    },
-                    exclusive_group_id: 0x1000_0007,
-                    isdbt_segment: Some(IsdbtSegmentCapability {
-                        is_segment_auto: true,
-                        is_full_segment: true,
-                    }),
-                },
-            }]),
-            ServiceBootOutcome::Ready
-        );
+        let mut runtime = runtime_with_frontend_7();
         let first = runtime
             .root_open_txn()
             .open_root_object(RootOpenRequest::FrontendById(frontend_id))
