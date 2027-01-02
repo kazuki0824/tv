@@ -18,8 +18,8 @@ use maleicacid_tuner_hal2_service_runtime::{
     DvrPostCommitNotificationDiagnosticRecord, DvrPostCommitNotificationFailureKind,
     DvrPostCommitNotificationPhase, DvrStatusNotifierCleanupDiagnosticRecord,
     DvrStatusPollSnapshot, ObjectArtifactCleanupCommand, ObjectCloseCleanupFailure,
-    TunerServiceRuntime, WorkerFailureClassifier, WorkerRuntime, WorkerRuntimeSupervisor,
-    WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry, WorkerRuntimeOwnerFailure,
+    TunerServiceRuntime, WorkerFailureClassifier, WorkerRuntime, WorkerRuntimeOwnerFailure,
+    WorkerRuntimeSupervisor, WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry,
     WorkerRuntimeSupervisorReapingEntry, WorkerRuntimeSupervisorStartDisposition,
     WorkerRuntimeSupervisorStartOperation, WorkerRuntimeSupervisorStopDisposition,
     WorkerTerminalResult,
@@ -154,7 +154,11 @@ enum DvrStatusNotifierTransferReason {
 enum DvrStatusNotifierSupervisorAction {
     Completed(DvrStatusNotifierReaperJob),
     Deadline(AidlObjectHandle),
-    PendingFailure { handle: AidlObjectHandle, error: WorkerRuntimeOwnerFailure, deadline_reached: bool },
+    PendingFailure {
+        handle: AidlObjectHandle,
+        error: WorkerRuntimeOwnerFailure,
+        deadline_reached: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -255,7 +259,15 @@ impl DvrStatusNotifierSupervisor {
             WorkerRuntimeSupervisorAction::Deadline(handle) => {
                 DvrStatusNotifierSupervisorAction::Deadline(handle)
             }
-            WorkerRuntimeSupervisorAction::PendingFailure { target, error, deadline_reached } => DvrStatusNotifierSupervisorAction::PendingFailure { handle: target, error, deadline_reached },
+            WorkerRuntimeSupervisorAction::PendingFailure {
+                target,
+                error,
+                deadline_reached,
+            } => DvrStatusNotifierSupervisorAction::PendingFailure {
+                handle: target,
+                error,
+                deadline_reached,
+            },
         });
         Ok((action, next_wait))
     }
@@ -1147,9 +1159,17 @@ pub(crate) fn start_dvr_status_notifier_reaper(
                     Some(DvrStatusNotifierSupervisorAction::Deadline(handle)) => {
                         handle_dvr_status_notifier_reaper_deadline(context.upgrade(), handle);
                     }
-                    Some(DvrStatusNotifierSupervisorAction::PendingFailure { handle, error, deadline_reached }) => {
+                    Some(DvrStatusNotifierSupervisorAction::PendingFailure {
+                        handle,
+                        error,
+                        deadline_reached,
+                    }) => {
                         if let Some(context) = context.upgrade() {
-                            record_dvr_notifier_cleanup_control_failure(&context, handle, error.into_hal("DVR notifier"));
+                            record_dvr_notifier_cleanup_control_failure(
+                                &context,
+                                handle,
+                                error.into_hal("DVR notifier"),
+                            );
                         }
                         if deadline_reached {
                             handle_dvr_status_notifier_reaper_deadline(context.upgrade(), handle);

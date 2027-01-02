@@ -4136,7 +4136,7 @@ mod frontend_root_reopen_tests {
             }
             if let Some(worker) = self.notifier_worker.take() {
                 worker
-                    .join()
+                    .join(|error| panic!("予期しないjoin監視失敗: {error:?}"))
                     .1
                     .finish(&mut self.runtime.lock().unwrap())
                     .unwrap();
@@ -4823,7 +4823,7 @@ mod frontend_root_reopen_tests {
                 pending_worker
                     .take()
                     .unwrap()
-                    .join()
+                    .join(|error| panic!("予期しないjoin監視失敗: {error:?}"))
                     .1
                     .finish(&mut runtime.lock().unwrap())
                     .unwrap();
@@ -4868,7 +4868,7 @@ mod frontend_root_reopen_tests {
                     .notifier_worker
                     .take()
                     .unwrap()
-                    .join()
+                    .join(|error| panic!("予期しないjoin監視失敗: {error:?}"))
                     .1
                     .finish(&mut runtime.lock().unwrap())
                     .unwrap();
