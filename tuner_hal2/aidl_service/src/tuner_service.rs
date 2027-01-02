@@ -1281,6 +1281,11 @@ mod tests {
             dvr_open.runtime_entry.object_id(),
             dvr_open.runtime_entry.generation(),
         );
+        runtime
+            .lock()
+            .unwrap()
+            .commit_prepared_child_object(handle.object_id(), handle.generation())
+            .unwrap();
         let dvr = DvrAidlObject::new(handle, service.context.clone()).unwrap();
 
         assert!(dvr.close().is_ok());

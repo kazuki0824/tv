@@ -924,19 +924,14 @@ where
         keys: [&K; N],
         budget: std::time::Duration,
     ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
-        let started = std::time::Instant::now();
-        while self.any_pending(keys)? {
-            let Some(remaining) = budget.checked_sub(started.elapsed()) else {
-                return Err(maleicacid_tuner_hal2_common::HalError::cleanup_failed(
-                    "ワーカー回収の受付待機",
-                    "既存の回収期限内に保留所有権が解放されませんでした",
-                ));
-            };
-            std::thread::sleep(
-                remaining.min(std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS)),
-            );
+        if WorkerRuntime::wait_for_reaper_release(budget, || self.any_pending(keys))? {
+            Ok(())
+        } else {
+            Err(maleicacid_tuner_hal2_common::HalError::cleanup_failed(
+                "ワーカー回収の受付待機",
+                "既存の回収期限内に保留所有権が解放されませんでした",
+            ))
         }
-        Ok(())
     }
 
     fn owned_group_mut<'a>(
@@ -1027,6 +1022,27 @@ type WorkerReaperOwnedRunner<K, V, J> = dyn Fn(
     + 'static;
 
 impl WorkerRuntime<()> {
+    /// 既存の回収所有者が完了するまで、状態ロックを保持せずに待機する。
+    /// falseは期限超過であり、確認関数の失敗とは区別する。
+    pub fn wait_for_reaper_release(
+        budget: std::time::Duration,
+        mut remains_pending: impl FnMut() -> Result<bool, maleicacid_tuner_hal2_common::HalError>,
+    ) -> Result<bool, maleicacid_tuner_hal2_common::HalError> {
+        let started = std::time::Instant::now();
+        while remains_pending()? {
+            let Some(remaining) = budget.checked_sub(started.elapsed()) else {
+                return Ok(false);
+            };
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            std::thread::sleep(
+                remaining.min(std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS)),
+            );
+        }
+        Ok(true)
+    }
+
     pub fn retain_cleanup<T>(value: T) -> WorkerRuntimeCleanup<T> {
         WorkerRuntimeCleanup {
             state: std::sync::Arc::new(std::sync::Mutex::new(WorkerCleanupState {

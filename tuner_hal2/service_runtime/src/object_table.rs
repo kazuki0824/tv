@@ -1206,6 +1206,33 @@ impl RuntimeObjectTable {
             .register_dvr_notifier(object_id, generation)
     }
 
+    pub(crate) fn dvr_notifier_cleanup_pending(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Result<bool, HalError> {
+        self.entry_checked_any(object_id, generation)
+            .map_err(crate::error_mapping::object_table_error_to_hal)?;
+        self.object_close_txn
+            .dvr_notifier_cleanup_pending(object_id)
+    }
+
+    pub(crate) fn cancel_dvr_notifier_start(&mut self, registration: &DvrNotifierStart) {
+        if self.object_close_txn.matches_dvr_notifier(registration) {
+            self.object_close_txn
+                .clear_dvr_notifier_registration(registration.key().0);
+        }
+    }
+
+    pub(crate) fn record_dvr_notifier_join_failure(
+        &mut self,
+        registration: &DvrNotifierStart,
+        error: HalError,
+    ) {
+        self.object_close_txn
+            .record_dvr_notifier_join_failure(registration, error);
+    }
+
     pub(crate) fn finish_dvr_notifier_join(
         &mut self,
         registration: &DvrNotifierStart,
@@ -2568,12 +2595,7 @@ mod qg_object_lifecycle_tests {
                 assert!(!finish_report(&mut runtime));
             }
             // 同じID・世代の別runtimeのworkerでも、こちらの隔離を完了できない。
-            foreign_worker
-                .join()
-                .1
-                .unwrap()
-                .finish(&mut runtime)
-                .unwrap();
+            foreign_worker.join().1.finish(&mut runtime).unwrap();
             assert_eq!(
                 runtime.object_table().entry(object_id).unwrap().lifecycle,
                 RuntimeObjectLifecycle::Quarantined
@@ -2582,7 +2604,7 @@ mod qg_object_lifecycle_tests {
                 .object_table()
                 .object_close_txn
                 .has_outstanding_obligation(object_id, generation));
-            worker.join().1.unwrap().finish(&mut runtime).unwrap();
+            worker.join().1.finish(&mut runtime).unwrap();
             if !report_first {
                 assert!(finish_report(&mut runtime));
             }

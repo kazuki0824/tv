@@ -26,6 +26,7 @@ use maleicacid_tuner_hal2_service_runtime::{
     ObjectQueryRequest, ObjectQueryResponse, ObjectRuntimeCleanupCommand,
     OwnerCallbackCleanupArtifactCommand, OwnerCallbackCleanupUseCaseOutcome, TunerServiceRuntime,
 };
+use std::time::{Duration, Instant};
 
 use crate::callback_store::PreparedCallbackArtifactToken;
 use crate::dvr_callback_delivery::finish_dvr_status_notifier_cleanup;
@@ -828,11 +829,15 @@ impl<'a> ObjectCloseRuntimeExecutor for AidlObjectCloseRuntimeExecutor<'a> {
 
 struct AidlObjectArtifactCleanupExecutor<'a> {
     context: &'a SharedAidlServiceContext,
+    dvr_wait_deadline: Option<Instant>,
 }
 
 impl<'a> AidlObjectArtifactCleanupExecutor<'a> {
-    fn new(context: &'a SharedAidlServiceContext) -> Self {
-        Self { context }
+    fn new(context: &'a SharedAidlServiceContext, dvr_wait_deadline: Option<Instant>) -> Self {
+        Self {
+            context,
+            dvr_wait_deadline,
+        }
     }
 }
 
@@ -931,7 +936,7 @@ impl<'a> ObjectArtifactCleanupExecutor for AidlObjectArtifactCleanupExecutor<'a>
             command.validate_execution(&guard)?;
         }
         let handle = handle_from_artifact_cleanup_command(&command);
-        finish_dvr_status_notifier_cleanup(self.context, handle)
+        finish_dvr_status_notifier_cleanup(self.context, handle, &command, self.dvr_wait_deadline)
             .map_err(|error| ObjectCloseCleanupFailure::new(step, error))
     }
 }
@@ -939,10 +944,11 @@ impl<'a> ObjectArtifactCleanupExecutor for AidlObjectArtifactCleanupExecutor<'a>
 fn execute_close_cleanup_plan_with_executor(
     context: &SharedAidlServiceContext,
     attempt: ObjectCloseCleanupAttempt,
+    dvr_wait_deadline: Option<Instant>,
 ) -> (CloseCleanupAttemptCompletion, ObjectCleanupExecutionReport) {
     let mut runtime_executor = AidlObjectCloseRuntimeExecutor::new(context);
     let mut domain_executor = AidlObjectDomainCleanupExecutor::new(context);
-    let mut artifact_executor = AidlObjectArtifactCleanupExecutor::new(context);
+    let mut artifact_executor = AidlObjectArtifactCleanupExecutor::new(context, dvr_wait_deadline);
     attempt.execute_cleanup_report_with_executor(
         &mut runtime_executor,
         &mut domain_executor,
@@ -1018,8 +1024,8 @@ pub fn close_object_after_close_preflight(
     if object_close_is_idempotent_complete(context, handle)? {
         return Ok(());
     }
-    let result =
-        execute_close_after_preflight_once(context, handle, method).map_err(status_from_hal_error);
+    let result = execute_close_after_preflight_once(context, handle, method, true)
+        .map_err(status_from_hal_error);
     if result.is_err() && object_close_is_idempotent_complete(context, handle)? {
         return Ok(());
     }
@@ -1056,18 +1062,36 @@ fn execute_close_after_preflight_once(
     context: &SharedAidlServiceContext,
     handle: AidlObjectHandle,
     method: AidlMethodCall,
+    wait_for_dvr: bool,
 ) -> Result<(), HalError> {
-    let close_plan = {
+    let (close_plan, dvr_wait_deadline) = {
         let runtime = context.runtime();
         let mut guard = lock_runtime(&runtime)?;
-        close_object_use_case(
+        let deadline = if wait_for_dvr {
+            Some(
+                Instant::now()
+                    .checked_add(Duration::from_millis(
+                        guard.capability_snapshot().worker_reaper_deadline_ms,
+                    ))
+                    .ok_or_else(|| {
+                        HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "DVR通知worker回収期限が上限を超えました",
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
+        let plan = close_object_use_case(
             &mut guard,
             handle.object_id(),
             handle.generation(),
             handle.object_kind(),
             method,
         )
-        .map_err(|error| log_close_hal_error(handle, "begin-close", error))?
+        .map_err(|error| log_close_hal_error(handle, "begin-close", error))?;
+        (plan, deadline)
     };
     let cleanup_attempt = {
         let runtime = context.runtime();
@@ -1077,7 +1101,7 @@ fn execute_close_after_preflight_once(
             .map_err(|error| log_close_hal_error(handle, "begin-cleanup", error))?
     };
     let (completion, cleanup_report) =
-        execute_close_cleanup_plan_with_executor(context, cleanup_attempt);
+        execute_close_cleanup_plan_with_executor(context, cleanup_attempt, dvr_wait_deadline);
     finish_object_close_plan(context, handle, completion, cleanup_report)
 }
 
@@ -1086,7 +1110,7 @@ pub(crate) fn retry_cleanup_from_reaper(
     handle: AidlObjectHandle,
     method: AidlMethodCall,
 ) -> Result<(), HalError> {
-    execute_close_after_preflight_once(context, handle, method)
+    execute_close_after_preflight_once(context, handle, method, false)
 }
 
 #[cfg(test)]

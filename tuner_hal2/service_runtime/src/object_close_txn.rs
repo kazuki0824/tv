@@ -297,6 +297,26 @@ impl ObjectArtifactCleanupCommand {
         self.target.kind
     }
 
+    pub fn dvr_notifier_cleanup_pending(
+        &self,
+        runtime: &TunerServiceRuntime,
+    ) -> Result<bool, ObjectCloseCleanupFailure> {
+        self.validate_execution(runtime)?;
+        if self.kind() != ObjectArtifactCleanupKind::DvrStatusNotifier {
+            return Err(ObjectCloseCleanupFailure::new(
+                self.step(),
+                HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "通知worker回収指示ではありません",
+                ),
+            ));
+        }
+        runtime
+            .object_table()
+            .dvr_notifier_cleanup_pending(self.object_id(), self.generation())
+            .map_err(|error| ObjectCloseCleanupFailure::new(self.step(), error))
+    }
+
     pub fn owner_callback_cleanup_command(
         &self,
         runtime: &TunerServiceRuntime,
@@ -1305,13 +1325,19 @@ fn artifact_cleanup_commands_for_close_plan(
     commands
 }
 
+#[derive(Debug)]
+enum DvrNotifierRegistration {
+    Pending(Weak<()>),
+    JoinFailed(HalError),
+}
+
 /// close時のcleanup責務と試行境界を永続的に保持する正本owner。
 /// `RuntimeObjectTable`がprivate sub-ownerとして保持し、責務の変更はすべてこの入口へ委譲する。
 #[derive(Debug)]
 pub struct ObjectCloseTxn {
     obligations: BTreeMap<AidlObjectId, CloseCleanupObligation>,
     // workerの生存状態はSupervisorが保持する。ここではjoin証明の同一性だけを照合する。
-    dvr_notifier_registrations: BTreeMap<AidlObjectId, Weak<()>>,
+    dvr_notifier_registrations: BTreeMap<AidlObjectId, DvrNotifierRegistration>,
     next_obligation_id: u64,
     next_attempt_id: u64,
 }
@@ -1365,20 +1391,17 @@ impl ObjectCloseTxn {
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
     ) -> Result<DvrNotifierStart, HalError> {
-        if self
-            .dvr_notifier_registrations
-            .get(&object_id)
-            .and_then(Weak::upgrade)
-            .is_some()
-        {
+        if self.dvr_notifier_registrations.contains_key(&object_id) {
             return Err(HalError::internal(
                 maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
                 "同一DVR ownerの通知workerが既に登録されています",
             ));
         }
         let identity = Arc::new(());
-        self.dvr_notifier_registrations
-            .insert(object_id, Arc::downgrade(&identity));
+        self.dvr_notifier_registrations.insert(
+            object_id,
+            DvrNotifierRegistration::Pending(Arc::downgrade(&identity)),
+        );
         Ok(DvrNotifierStart {
             object_id,
             generation,
@@ -1389,7 +1412,40 @@ impl ObjectCloseTxn {
     pub(crate) fn matches_dvr_notifier(&self, registration: &DvrNotifierStart) -> bool {
         self.dvr_notifier_registrations
             .get(&registration.object_id)
-            .is_some_and(|identity| identity.ptr_eq(&Arc::downgrade(&registration.identity)))
+            .is_some_and(|entry| {
+                matches!(entry, DvrNotifierRegistration::Pending(identity)
+                if identity.ptr_eq(&Arc::downgrade(&registration.identity)))
+            })
+    }
+
+    pub(crate) fn dvr_notifier_cleanup_pending(
+        &self,
+        object_id: AidlObjectId,
+    ) -> Result<bool, HalError> {
+        match self.dvr_notifier_registrations.get(&object_id) {
+            None => Ok(false),
+            Some(DvrNotifierRegistration::Pending(identity)) if identity.upgrade().is_some() => {
+                Ok(true)
+            }
+            Some(DvrNotifierRegistration::Pending(_)) => Err(HalError::internal(
+                maleicacid_tuner_hal2_common::HalInternalKind::WorkerPanicOrJoinFailure,
+                "DVR通知workerの回収完了票を受理できませんでした",
+            )),
+            Some(DvrNotifierRegistration::JoinFailed(error)) => Err(error.clone()),
+        }
+    }
+
+    pub(crate) fn record_dvr_notifier_join_failure(
+        &mut self,
+        registration: &DvrNotifierStart,
+        error: HalError,
+    ) {
+        if self.matches_dvr_notifier(registration) {
+            self.dvr_notifier_registrations.insert(
+                registration.object_id,
+                DvrNotifierRegistration::JoinFailed(error),
+            );
+        }
     }
 
     #[cfg(test)]
@@ -2071,6 +2127,7 @@ pub fn quarantine_object_drop_leak_use_case(
 
 /// 生存DVRに対してruntimeが一度だけ発行する通知workerの起動権限。
 #[must_use]
+#[derive(Debug)]
 pub struct DvrNotifierStart {
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
@@ -2097,18 +2154,25 @@ impl DvrNotifierStart {
         name: String,
         run: impl FnOnce(crate::WorkerContext) -> Result<(), HalError> + Send + 'static,
         wake_supervisor: impl FnOnce() + Send + 'static,
-    ) -> std::io::Result<DvrNotifierWorker> {
-        let worker = crate::WorkerRuntime::spawn(
+    ) -> Result<DvrNotifierWorker, (std::io::Error, Self)> {
+        let worker = match crate::WorkerRuntime::spawn(
             name,
             self.object_id.0,
             self.generation.0,
             run,
             wake_supervisor,
-        )?;
+        ) {
+            Ok(worker) => worker,
+            Err(error) => return Err((error, self)),
+        };
         Ok(DvrNotifierWorker {
             worker,
             registration: self,
         })
+    }
+    /// thread生成に失敗した起動権限だけを消費し、発行済み登録を取り消す。
+    pub fn cancel_unstarted(self, runtime: &mut TunerServiceRuntime) {
+        runtime.object_table_mut().cancel_dvr_notifier_start(&self);
     }
 }
 
@@ -2132,32 +2196,52 @@ impl DvrNotifierWorker {
         self,
     ) -> (
         crate::ClassifiedWorkerTerminalResult<()>,
-        Option<DvrNotifierJoinCompletion>,
+        DvrNotifierJoinCompletion,
     ) {
-        let (terminal, completion) = match self.worker.join_with_result() {
-            Ok(terminal) => (terminal, Some(DvrNotifierJoinCompletion(self.registration))),
-            Err(error) => (error.into_terminal_result("DVR notifier"), None),
+        let (terminal, joined) = match self.worker.join_with_result() {
+            Ok(terminal) => (terminal, true),
+            Err(error) => (error.into_terminal_result("DVR notifier"), false),
+        };
+        let terminal = crate::WorkerFailureClassifier::classify_terminal(
+            terminal,
+            "DVR通知workerをjoinできませんでした",
+        );
+        let result = if joined {
+            Ok(())
+        } else {
+            Err(match &terminal {
+                crate::ClassifiedWorkerTerminalResult::Failure { error, .. } => error.clone(),
+                _ => HalError::internal(
+                    maleicacid_tuner_hal2_common::HalInternalKind::WorkerPanicOrJoinFailure,
+                    "DVR通知workerをjoinできませんでした",
+                ),
+            })
         };
         (
-            crate::WorkerFailureClassifier::classify_terminal(
-                terminal,
-                "DVR通知workerをjoinできませんでした",
-            ),
-            completion,
+            terminal,
+            DvrNotifierJoinCompletion(self.registration, result),
         )
     }
 }
 
-/// 登録したworkerの実join成功からだけ発行する、消費型の回収証明。
+/// 実join試行だけが発行する消費型の結果。成功時だけ回収義務を完了する。
 #[must_use]
-pub struct DvrNotifierJoinCompletion(DvrNotifierStart);
+pub struct DvrNotifierJoinCompletion(DvrNotifierStart, Result<(), HalError>);
 
 impl DvrNotifierJoinCompletion {
     pub fn finish(self, runtime: &mut TunerServiceRuntime) -> Result<(), HalError> {
-        runtime
-            .object_table_mut()
-            .finish_dvr_notifier_join(&self.0)
-            .map_err(object_table_error_to_hal)
+        match self.1 {
+            Ok(()) => runtime
+                .object_table_mut()
+                .finish_dvr_notifier_join(&self.0)
+                .map_err(object_table_error_to_hal),
+            Err(error) => {
+                runtime
+                    .object_table_mut()
+                    .record_dvr_notifier_join_failure(&self.0, error);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -2253,10 +2337,103 @@ mod tests {
             terminal,
             crate::ClassifiedWorkerTerminalResult::Failure { .. }
         ));
-        let completion = completion.expect("業務結果が失敗でもjoinは完了する");
+        assert!(completion.1.is_ok(), "業務結果が失敗でもjoinは完了する");
         assert!(txn.matches_dvr_notifier(&completion.0));
         assert!(!other_txn.matches_dvr_notifier(&completion.0));
         assert!(!txn.matches_dvr_notifier(&foreign));
+    }
+
+    #[test]
+    fn current_dvr_close_can_observe_join_receipt_and_preserves_actual_join_error() {
+        use maleicacid_tuner_hal2_domain_request::DvrOpenKind;
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        for fail_join in [false, true] {
+            let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+            let (demux, _) = runtime
+                .lock()
+                .unwrap()
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::Demux)
+                .unwrap();
+            let dvr =
+                crate::tests::open_committed_test_dvr(&runtime, &demux, DvrOpenKind::Playback);
+            let worker = DvrNotifierStart::register(
+                &mut runtime.lock().unwrap(),
+                dvr.object_id(),
+                dvr.generation(),
+            )
+            .unwrap()
+            .spawn(
+                "dvr-notifier-receipt".to_string(),
+                |cancel| {
+                    while !cancel.stop_requested() {
+                        cancel.wait_until(None);
+                    }
+                    Ok(())
+                },
+                move || {
+                    if fail_join {
+                        panic!("実thread join失敗の注入");
+                    }
+                },
+            )
+            .unwrap();
+            let mut attempt = {
+                let mut service = runtime.lock().unwrap();
+                close_object_use_case(
+                    &mut service,
+                    dvr.object_id(),
+                    dvr.generation(),
+                    AidlObjectKind::Dvr,
+                    AidlMethodCall::DvrClose,
+                )
+                .unwrap()
+                .begin_cleanup_attempt(&mut service)
+                .unwrap()
+            };
+            let target = attempt.artifact_cleanup_commands.pop().unwrap();
+            assert_eq!(target.kind, ObjectArtifactCleanupKind::DvrStatusNotifier);
+            let command = ObjectArtifactCleanupCommand::new(
+                target,
+                ObjectCleanupExecutionFence::new(
+                    runtime.lock().unwrap().object_table(),
+                    dvr.object_id(),
+                    dvr.generation(),
+                    Some(attempt.completion.key),
+                ),
+            );
+            let pending = || {
+                command
+                    .dvr_notifier_cleanup_pending(&runtime.lock().unwrap())
+                    .map_err(ObjectCloseCleanupFailure::into_error)
+            };
+            assert!(pending().unwrap());
+            assert!(
+                !crate::WorkerRuntime::wait_for_reaper_release(Duration::ZERO, pending).unwrap()
+            );
+            worker.request_stop();
+            let (terminal, receipt) = worker.join();
+            assert!(pending().unwrap(), "物理join後も完了票受理までは未完");
+            receipt.finish(&mut runtime.lock().unwrap()).unwrap();
+            if fail_join {
+                let crate::ClassifiedWorkerTerminalResult::Failure { error, .. } = terminal else {
+                    panic!("実join失敗を観測する")
+                };
+                assert_eq!(pending(), Err(error));
+                assert!(DvrNotifierStart::register(
+                    &mut runtime.lock().unwrap(),
+                    dvr.object_id(),
+                    dvr.generation()
+                )
+                .is_err());
+            } else {
+                assert!(
+                    crate::WorkerRuntime::wait_for_reaper_release(Duration::ZERO, pending).unwrap()
+                );
+            }
+        }
     }
 
     #[test]
@@ -3953,7 +4130,6 @@ mod frontend_root_reopen_tests {
                 worker
                     .join()
                     .1
-                    .unwrap()
                     .finish(&mut self.runtime.lock().unwrap())
                     .unwrap();
             }
@@ -4641,7 +4817,6 @@ mod frontend_root_reopen_tests {
                     .unwrap()
                     .join()
                     .1
-                    .unwrap()
                     .finish(&mut runtime.lock().unwrap())
                     .unwrap();
             }
@@ -4687,7 +4862,6 @@ mod frontend_root_reopen_tests {
                     .unwrap()
                     .join()
                     .1
-                    .unwrap()
                     .finish(&mut runtime.lock().unwrap())
                     .unwrap();
             } else {

@@ -93,7 +93,7 @@ pub(crate) fn quarantine_drop_leak_object(
     let report = plan.execute_terminalization_report_with_executor(
         &mut AidlObjectCloseRuntimeExecutor::new(context),
         &mut AidlObjectDomainCleanupExecutor::new(context),
-        &mut AidlObjectArtifactCleanupExecutor::new(context),
+        &mut AidlObjectArtifactCleanupExecutor::new(context, None),
     );
     let diagnostic = report.report().clone();
     let public_error = diagnostic
