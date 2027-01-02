@@ -93,13 +93,20 @@ pub(crate) struct CleanupReaperQueue {
     admission_grace_notice: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
     #[cfg(test)]
     drop_terminal_notice: Option<
-        std::sync::mpsc::Sender<maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult<()>>,
+        std::sync::mpsc::Sender<
+            Result<
+                maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult<()>,
+                maleicacid_tuner_hal2_service_runtime::WorkerRuntimeOwnerFailure,
+            >,
+        >,
     >,
 }
 
 impl Drop for CleanupReaperQueue {
     fn drop(&mut self) {
-        use maleicacid_tuner_hal2_service_runtime::WorkerTerminalResult;
+        use maleicacid_tuner_hal2_service_runtime::{
+            WorkerRuntimeOwnerFailure, WorkerTerminalResult,
+        };
         let worker = match self.runtime.lock() {
             Ok(mut owner) => owner.admission_worker.take(),
             Err(error) => {
@@ -119,27 +126,44 @@ impl Drop for CleanupReaperQueue {
             // native joinが未完なら既存の一回限りの回収へ結果受理も移管する。
             // 初回のis_finished照会がfalseでも、唯一の物理結果を捨てない。
             worker.defer_terminal_result(move |terminal, observer_failure| {
-                if let Some(error) = observer_failure {
+                let report_observer_failure = |error| {
                     log::error!("cleanup受付監督workerのjoin観測失敗: {error:?}");
                     Self::record_terminal_failure(
                         runtime.as_ref(),
                         "physical join observer failure during Drop",
                     );
+                };
+                if let Some(error) = observer_failure {
+                    report_observer_failure(error);
                 }
                 match &terminal {
-                    WorkerTerminalResult::Normal(()) | WorkerTerminalResult::StopRequested => {}
-                    WorkerTerminalResult::RuntimeFailure(error) => {
+                    Ok(WorkerTerminalResult::Normal(()) | WorkerTerminalResult::StopRequested) => {}
+                    Ok(WorkerTerminalResult::RuntimeFailure(error)) => {
                         log::error!("cleanup受付監督workerの終了失敗: {error:?}");
                         Self::record_terminal_failure(
                             runtime.as_ref(),
                             "runtime failure during Drop",
                         );
                     }
-                    WorkerTerminalResult::PanicOrJoinFailure => {
+                    Ok(WorkerTerminalResult::PanicOrJoinFailure)
+                    | Err(
+                        WorkerRuntimeOwnerFailure::ThreadPanic
+                        | WorkerRuntimeOwnerFailure::JoinFailure,
+                    ) => {
                         log::error!("cleanup受付監督workerのjoin/panic異常");
                         Self::record_terminal_failure(
                             runtime.as_ref(),
                             "panic or join failure during Drop",
+                        );
+                    }
+                    Err(error) if error.is_pending_observer_failure() => {
+                        report_observer_failure(*error)
+                    }
+                    Err(error) => {
+                        log::error!("cleanup受付監督workerの物理回収結果を取得できない: {error:?}");
+                        Self::record_terminal_failure(
+                            runtime.as_ref(),
+                            "physical join result unavailable during Drop",
                         );
                     }
                 }
@@ -1467,9 +1491,9 @@ mod tests {
             let terminal = observed.recv_timeout(Duration::from_secs(2)).unwrap();
             assert!(matches!(
                 (outcome, terminal),
-                (0, WorkerTerminalResult::Normal(()))
-                    | (1, WorkerTerminalResult::RuntimeFailure(_))
-                    | (2, WorkerTerminalResult::PanicOrJoinFailure)
+                (0, Ok(WorkerTerminalResult::Normal(())))
+                    | (1, Ok(WorkerTerminalResult::RuntimeFailure(_)))
+                    | (2, Ok(WorkerTerminalResult::PanicOrJoinFailure))
             ));
             assert_eq!(failure.snapshot().service_critical, outcome != 0);
         }
@@ -1543,7 +1567,7 @@ mod tests {
         returned_before_join.expect("Dropがnative joinを待たずに戻る");
         assert!(matches!(
             observed.recv_timeout(Duration::from_secs(2)).unwrap(),
-            WorkerTerminalResult::RuntimeFailure(_)
+            Ok(WorkerTerminalResult::RuntimeFailure(_))
         ));
         assert!(failure.snapshot().service_critical);
     }

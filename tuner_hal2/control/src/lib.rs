@@ -346,7 +346,7 @@ fn start_join_observer_with(
     let observer = match observer {
         Ok(observer) => observer,
         Err(error) => {
-            state.pending_failure = Some(error);
+            state.pending_failure.get_or_insert(error);
             return Err(error);
         }
     };
@@ -359,7 +359,7 @@ fn start_join_observer_with(
     if let Err(error) = sender.send(handle) {
         let failure = WorkerRuntimeOwnerFailure::JoinObserverHandoffFailure;
         state.state = WorkerJoinState::Ready(error.0);
-        state.pending_failure = Some(failure);
+        state.pending_failure.get_or_insert(failure);
         return Err(failure);
     }
     Ok(())
@@ -379,21 +379,29 @@ fn start_join_observer(
 // 本体終了を契機として自動投入する。先頭票の待機中に後続票が終わっても
 // 期限直前の再照会までnative joinを遅らせない。
 fn start_join_observer_after_body_completion(join: &SharedWorkerJoin) {
+    start_join_observer_after_body_completion_with(join, start_join_observer);
+}
+
+fn start_join_observer_after_body_completion_with(
+    join: &SharedWorkerJoin,
+    start_observer: impl FnOnce(
+        &SharedWorkerJoin,
+        &mut WorkerJoin,
+    ) -> Result<(), WorkerRuntimeOwnerFailure>,
+) {
     let (state, wake) = &**join;
     let Ok(mut state) = state.lock() else { return };
     while matches!(state.state, WorkerJoinState::Starting) {
         let Ok(next) = wake.wait(state) else { return };
         state = next;
     }
-    if let Err(error) = start_join_observer(join, &mut state) {
+    let prior = state.pending_failure;
+    if let Err(error) = start_observer(join, &mut state) {
         // Drop移管済みの場合は再試行の呼出元がない。原因を既存通知先へ渡す。
         if let Some(callback) = state.deferred.take() {
-            let pending = state
-                .pending_failure
-                .take()
-                .filter(|failure| *failure != error);
+            state.pending_failure = None;
             drop(state);
-            callback(Err(error), pending);
+            callback(Err(error), prior);
         }
     }
 }
@@ -619,12 +627,31 @@ impl<T, E> WorkerHandle<T, E> {
     }
 
     fn defer_result(
+        self,
+        observer: impl FnOnce(
+                Result<Result<T, E>, WorkerRuntimeOwnerFailure>,
+                Option<WorkerRuntimeOwnerFailure>,
+            ) + Send
+            + 'static,
+    ) where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        self.defer_result_with(observer, || {}, start_join_observer);
+    }
+
+    fn defer_result_with(
         mut self,
         observer: impl FnOnce(
                 Result<Result<T, E>, WorkerRuntimeOwnerFailure>,
                 Option<WorkerRuntimeOwnerFailure>,
             ) + Send
             + 'static,
+        before_join_lock: impl FnOnce(),
+        start_observer: impl FnOnce(
+            &SharedWorkerJoin,
+            &mut WorkerJoin,
+        ) -> Result<(), WorkerRuntimeOwnerFailure>,
     ) where
         T: Send + 'static,
         E: Send + 'static,
@@ -643,7 +670,7 @@ impl<T, E> WorkerHandle<T, E> {
         }
         self.request_stop();
         self.collected = true;
-        let completed = self.is_body_finished();
+        before_join_lock();
         let (state, _) = &*self.join;
         let Ok(mut state) = state.lock() else {
             callback(Err(WorkerRuntimeOwnerFailure::CompletionLockPoison), None);
@@ -655,14 +682,15 @@ impl<T, E> WorkerHandle<T, E> {
             callback(result, pending);
             return;
         }
-        if completed {
-            if let Err(error) = start_join_observer(&self.join, &mut state) {
-                let pending = state
-                    .pending_failure
-                    .take()
-                    .filter(|failure| *failure != error);
+        // join lock内で本体完了を観測する。本体はcompletion lockを解放してから
+        // join lockへ入り、照会側もcompletion lock保持中にjoin lockを取得しない。
+        // falseならcallback登録より後に本体の自動起動が必ずjoin lockへ入る。
+        if self.is_body_finished() {
+            let prior = state.pending_failure;
+            if let Err(error) = start_observer(&self.join, &mut state) {
+                state.pending_failure = None;
                 drop(state);
-                callback(Err(error), pending);
+                callback(Err(error), prior);
                 return;
             }
         }
@@ -982,28 +1010,21 @@ impl<T> WorkerRuntime<T> {
 
     pub fn defer_terminal_result(
         mut self,
-        observer: impl FnOnce(WorkerTerminalResult<T>, Option<WorkerRuntimeOwnerFailure>)
-            + Send
+        observer: impl FnOnce(
+                Result<WorkerTerminalResult<T>, WorkerRuntimeOwnerFailure>,
+                Option<WorkerRuntimeOwnerFailure>,
+            ) + Send
             + 'static,
     ) where
         T: Send + 'static,
     {
         let Some(handle) = self.handle.take() else {
-            observer(
-                WorkerRuntimeOwnerFailure::ResultAlreadyCollected
-                    .into_terminal_result("WorkerRuntime"),
-                None,
-            );
+            observer(Err(WorkerRuntimeOwnerFailure::ResultAlreadyCollected), None);
             return;
         };
         handle.defer_result(move |result, pending| {
-            let terminal = match result {
-                Ok(Ok(terminal)) => terminal,
-                Ok(Err(())) => {
-                    WorkerRuntimeOwnerFailure::MissingReport.into_terminal_result("WorkerRuntime")
-                }
-                Err(error) => error.into_terminal_result("WorkerRuntime"),
-            };
+            let terminal = result
+                .and_then(|result| result.map_err(|()| WorkerRuntimeOwnerFailure::MissingReport));
             observer(terminal, pending);
         });
     }
@@ -3310,6 +3331,131 @@ mod tests {
             entry.worker.unwrap().join(|_| panic!("unexpected notice")),
             WorkerTerminalResult::Normal(())
         );
+    }
+
+    #[test]
+    fn deferred_join_observer_rechecks_body_and_preserves_distinct_failures() {
+        use super::{
+            WorkerContext, WorkerHandle, WorkerJoin, WorkerJoinState,
+            WorkerRuntimeOwnerFailure as Failure,
+        };
+        use std::sync::{mpsc, Arc, Condvar, Mutex};
+        use std::time::Duration;
+        let make_owner = || WorkerHandle {
+            result: Arc::new(Mutex::new(Some(Ok::<_, ()>(7)))),
+            owner_failure: Arc::new(Mutex::new(None)),
+            completion: Arc::new((Mutex::new(false), Condvar::new())),
+            join: Arc::new((
+                Mutex::new(WorkerJoin {
+                    state: WorkerJoinState::Ready(std::thread::spawn(|| {})),
+                    pending_failure: None,
+                    deferred: None,
+                }),
+                Condvar::new(),
+            )),
+            collected: false,
+            context: WorkerContext::new(),
+        };
+        let fail_with = |errno| {
+            move |join: &super::SharedWorkerJoin, state: &mut WorkerJoin| {
+                super::start_join_observer_with(join, state, |_| {
+                    Err(std::io::Error::from_raw_os_error(errno))
+                })
+            }
+        };
+        let e11 = Failure::JoinObserverStartFailure { errno: Some(11) };
+        let e12 = Failure::JoinObserverStartFailure { errno: Some(12) };
+
+        // Dropがjoin lockへ入る直前に本体が完了し、初回起動が失敗する。
+        // retryの成否で先に生じたerrnoを上書きせず、回収結果を捏造しない。
+        for retry_error in [None, Some(11), Some(12)] {
+            let owner = make_owner();
+            let join = owner.join.clone();
+            let completion = owner.completion.clone();
+            let (tx, rx) = mpsc::channel();
+            assert!(!owner.is_body_finished());
+            owner.defer_result_with(
+                move |result, prior| tx.send((result, prior)).unwrap(),
+                || {
+                    *completion.0.lock().unwrap() = true;
+                    super::start_join_observer_after_body_completion_with(&join, fail_with(11));
+                },
+                |join, state| match retry_error {
+                    Some(errno) => fail_with(errno)(join, state),
+                    None => super::start_join_observer(join, state),
+                },
+            );
+            let result = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(
+                result,
+                match retry_error {
+                    None => (Ok(Ok(7)), Some(e11)),
+                    Some(11) => (Err(e11), Some(e11)),
+                    Some(12) => (Err(e12), Some(e11)),
+                    _ => panic!("試験入力範囲外"),
+                }
+            );
+            assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        }
+
+        // callback登録時点では本体未完。初回の自動起動失敗も必ず同じ通知先へ渡る。
+        let owner = make_owner();
+        let join = owner.join.clone();
+        let completion = owner.completion.clone();
+        let (tx, rx) = mpsc::channel();
+        owner.defer_result_with(
+            move |result, prior| tx.send((result, prior)).unwrap(),
+            || {},
+            |_, _| panic!("未完本体をjoinしない"),
+        );
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        *completion.0.lock().unwrap() = true;
+        super::start_join_observer_after_body_completion_with(&join, fail_with(11));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (Err(e11), None)
+        );
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn deferred_terminal_result_is_not_observation_failure_or_early_tls_completion() {
+        use super::{WorkerRuntime, WorkerTerminalResult};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        struct TlsGate(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for TlsGate {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+        }
+        std::thread_local! {
+            static GATE: std::cell::RefCell<Option<TlsGate>> = const { std::cell::RefCell::new(None) };
+        }
+        let (entered, tls) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let worker = WorkerRuntime::spawn(
+            "deferred-terminal-tls".into(),
+            1,
+            1,
+            move |_| {
+                GATE.with(|gate| *gate.borrow_mut() = Some(TlsGate(entered, wait)));
+                Ok(7)
+            },
+            || {},
+        )
+        .unwrap();
+        tls.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.defer_terminal_result(move |terminal, prior| tx.send((terminal, prior)).unwrap());
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        release.send(()).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (Ok(WorkerTerminalResult::Normal(7)), None)
+        );
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     #[test]
