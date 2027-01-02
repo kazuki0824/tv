@@ -1086,12 +1086,22 @@ impl<T> WorkerRuntime<T> {
             .unwrap_or(true)
     }
 
-    pub fn poll_body_finished(&self) -> bool {
-        // 監督のactive走査は別票の本体完了ロックを待たない。汚染は既存の回収へ進める。
-        self.handle
-            .as_ref()
-            .map(|handle| handle.try_body_finished().unwrap_or(true))
-            .unwrap_or(true)
+    pub fn observe_body_completion(&self) -> WorkerBodyCompletionObservation {
+        match self.handle.as_ref() {
+            None => WorkerBodyCompletionObservation::Finished,
+            Some(handle) => match handle.completion.0.try_lock() {
+                Ok(completed) if *completed => WorkerBodyCompletionObservation::Finished,
+                Ok(_) => WorkerBodyCompletionObservation::Running,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    WorkerBodyCompletionObservation::Contended(WorkerBodyCompletionWait {
+                        completion: std::sync::Arc::clone(&handle.completion),
+                    })
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    WorkerBodyCompletionObservation::Poisoned
+                }
+            },
+        }
     }
 
     pub fn is_finished(&self) -> Result<bool, WorkerRuntimeOwnerFailure> {
@@ -2319,9 +2329,31 @@ impl<K: Ord, A, R> WorkerRuntimeSupervisorMaps<K, A, R> {
     }
 }
 
+/// 監督の本体完了照会。競合中は既存完了ロックの読取り待機だけを許す。
+pub enum WorkerBodyCompletionObservation {
+    Running,
+    Finished,
+    Poisoned,
+    Contended(WorkerBodyCompletionWait),
+}
+
+/// 監督状態のロック外でのみ使用する既存本体完了ロックの読取り待機。
+pub struct WorkerBodyCompletionWait {
+    completion: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl WorkerBodyCompletionWait {
+    fn wait_for_unlock(self) {
+        // 値も汚染もここでは確定しない。待機後に現行の所有状態と同じロックを再照会する。
+        match self.completion.0.lock() {
+            Ok(guard) => drop(guard),
+            Err(poisoned) => drop(poisoned),
+        }
+    }
+}
+
 pub trait WorkerRuntimeSupervisorActiveEntry {
-    fn supervisor_is_finished(&self) -> bool;
-    fn supervisor_poll_is_finished(&self) -> bool;
+    fn supervisor_body_completion(&self) -> WorkerBodyCompletionObservation;
     fn supervisor_request_stop(&self);
 }
 
@@ -2420,39 +2452,60 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
         O: WorkerRuntimeSupervisorStartOperation<A>,
     {
         use maleicacid_tuner_hal2_common::{HalError, HalInternalKind};
-        {
-            let worker = self.worker.lock().map_err(HalError::LockPoisoned)?;
-            if matches!(&*worker, SupervisorWorkerState::Running(worker) if worker.is_body_finished())
-                || matches!(&*worker, SupervisorWorkerState::Finished(_))
+        loop {
             {
-                return Err(HalError::cleanup_failed(
-                    "監督ワーカー",
-                    "監督ワーカーは処理を終了しています",
-                ));
+                let worker_slot = self.worker.lock().map_err(HalError::LockPoisoned)?;
+                let observation = match &*worker_slot {
+                    SupervisorWorkerState::Running(worker) => worker.observe_body_completion(),
+                    SupervisorWorkerState::Finished(_) => WorkerBodyCompletionObservation::Finished,
+                    SupervisorWorkerState::NotStarted => WorkerBodyCompletionObservation::Running,
+                };
+                match observation {
+                    WorkerBodyCompletionObservation::Running => {}
+                    WorkerBodyCompletionObservation::Contended(wait) => {
+                        drop(worker_slot);
+                        wait.wait_for_unlock();
+                        continue;
+                    }
+                    WorkerBodyCompletionObservation::Poisoned => {
+                        return Err(WorkerRuntimeOwnerFailure::CompletionLockPoison
+                            .into_hal("監督ワーカー"));
+                    }
+                    WorkerBodyCompletionObservation::Finished => {
+                        return Err(HalError::cleanup_failed(
+                            "監督ワーカー",
+                            "監督ワーカーは処理を終了しています",
+                        ));
+                    }
+                }
             }
-        }
-        {
             let mut state = self.lock_supervisor_state()?;
-            if state
-                .active
-                .get(&key)
-                .is_some_and(WorkerRuntimeSupervisorActiveEntry::supervisor_is_finished)
-            {
-                let active = state.active.remove(&key).ok_or_else(|| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "完了済み監督ワーカーが回収移管前に消失しました",
-                    )
-                })?;
-                let mut reaping = R::from_terminal(key, active);
-                reaping.supervisor_set_restart_requested(true);
-                state.reaping.insert(key, reaping);
-                drop(state);
-                self.worker_context.wake.notify();
-                return Ok(WorkerRuntimeSupervisorStartDisposition::ReapingPending);
-            }
-            if state.active.contains_key(&key) {
-                return Ok(WorkerRuntimeSupervisorStartDisposition::Active);
+            if let Some(active) = state.active.get(&key) {
+                match active.supervisor_body_completion() {
+                    WorkerBodyCompletionObservation::Running => {
+                        return Ok(WorkerRuntimeSupervisorStartDisposition::Active);
+                    }
+                    WorkerBodyCompletionObservation::Contended(wait) => {
+                        drop(state);
+                        wait.wait_for_unlock();
+                        continue;
+                    }
+                    WorkerBodyCompletionObservation::Finished
+                    | WorkerBodyCompletionObservation::Poisoned => {
+                        let active = state.active.remove(&key).ok_or_else(|| {
+                            HalError::internal(
+                                HalInternalKind::InvariantViolation,
+                                "完了済み監督ワーカーが回収移管前に消失しました",
+                            )
+                        })?;
+                        let mut reaping = R::from_terminal(key, active);
+                        reaping.supervisor_set_restart_requested(true);
+                        state.reaping.insert(key, reaping);
+                        drop(state);
+                        self.worker_context.wake.notify();
+                        return Ok(WorkerRuntimeSupervisorStartDisposition::ReapingPending);
+                    }
+                }
             }
             if let Some(reaping) = state.reaping.get_mut(&key) {
                 reaping.supervisor_set_restart_requested(true);
@@ -2480,6 +2533,7 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
                     restart_requested: false,
                 },
             );
+            break;
         }
 
         let active = match operation.start() {
@@ -2650,11 +2704,14 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
     {
         let mut state = self.lock_supervisor_state()?;
         loop {
-            if let Some(key) = state
-                .active
-                .iter()
-                .find_map(|(key, active)| active.supervisor_poll_is_finished().then_some(*key))
-            {
+            if let Some(key) = state.active.iter().find_map(|(key, active)| {
+                matches!(
+                    active.supervisor_body_completion(),
+                    WorkerBodyCompletionObservation::Finished
+                        | WorkerBodyCompletionObservation::Poisoned
+                )
+                .then_some(*key)
+            }) {
                 let Some(active) = state.active.remove(&key) else {
                     continue;
                 };
@@ -2985,12 +3042,8 @@ impl FmqDeliveryTxn {
 #[cfg(test)]
 mod tests {
     impl super::WorkerRuntimeSupervisorActiveEntry for () {
-        fn supervisor_is_finished(&self) -> bool {
-            true
-        }
-
-        fn supervisor_poll_is_finished(&self) -> bool {
-            true
+        fn supervisor_body_completion(&self) -> super::WorkerBodyCompletionObservation {
+            super::WorkerBodyCompletionObservation::Finished
         }
 
         fn supervisor_request_stop(&self) {}
@@ -3516,13 +3569,19 @@ mod tests {
         thread_local! {
             static TLS_BLOCKER: RefCell<Option<TlsBlocker>> = const { RefCell::new(None) };
         }
-        struct Active(WorkerRuntime<()>);
+        struct Active(WorkerRuntime<()>, Option<mpsc::Sender<()>>);
         impl WorkerRuntimeSupervisorActiveEntry for Active {
-            fn supervisor_is_finished(&self) -> bool {
-                self.0.is_body_finished()
-            }
-            fn supervisor_poll_is_finished(&self) -> bool {
-                self.0.poll_body_finished()
+            fn supervisor_body_completion(&self) -> super::WorkerBodyCompletionObservation {
+                let observation = self.0.observe_body_completion();
+                if matches!(
+                    observation,
+                    super::WorkerBodyCompletionObservation::Contended(_)
+                ) {
+                    if let Some(probe) = &self.1 {
+                        probe.send(()).unwrap();
+                    }
+                }
+                observation
             }
             fn supervisor_request_stop(&self) {
                 self.0.request_stop();
@@ -3533,6 +3592,7 @@ mod tests {
             active: Active,
             transferred_at: Instant,
             deadline_reported: bool,
+            restart_requested: bool,
         }
         impl WorkerRuntimeSupervisorReapingEntry<u32, Active> for Reaping {
             type DeadlineTarget = u32;
@@ -3542,6 +3602,7 @@ mod tests {
                     active,
                     transferred_at: Instant::now(),
                     deadline_reported: false,
+                    restart_requested: false,
                 }
             }
             fn from_stop(key: u32, active: Active) -> Self {
@@ -3556,7 +3617,9 @@ mod tests {
             ) -> Result<bool, super::WorkerRuntimeOwnerFailure> {
                 self.active.0.is_finished_by(deadline)
             }
-            fn supervisor_set_restart_requested(&mut self, _: bool) {}
+            fn supervisor_set_restart_requested(&mut self, requested: bool) {
+                self.restart_requested = requested;
+            }
             fn supervisor_deadline_reported(&self) -> bool {
                 self.deadline_reported
             }
@@ -3599,7 +3662,9 @@ mod tests {
         // wake通知は本体完了flagより後なので、active->reapingへの移管を見逃さない。
         assert!(worker.is_body_finished());
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        supervisor.start_supervised(1, Active(worker)).unwrap();
+        supervisor
+            .start_supervised(1, Active(worker, None))
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
             let (action, next_wait) = supervisor.take_supervisor_action().unwrap();
@@ -3665,7 +3730,9 @@ mod tests {
             )
             .unwrap();
             tls_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-            supervisor.start_supervised(1, Active(worker)).unwrap();
+            supervisor
+                .start_supervised(1, Active(worker, None))
+                .unwrap();
             assert!(supervisor.take_supervisor_action().unwrap().0.is_none());
             let deadline = supervisor.lock_supervisor_state().unwrap().reaping[&1].transferred_at
                 + Duration::from_millis(100);
@@ -3735,8 +3802,10 @@ mod tests {
             )
             .unwrap();
             let completion = second.handle.as_ref().unwrap().completion.clone();
-            supervisor.start_supervised(1, Active(first)).unwrap();
-            supervisor.start_supervised(2, Active(second)).unwrap();
+            supervisor.start_supervised(1, Active(first, None)).unwrap();
+            supervisor
+                .start_supervised(2, Active(second, None))
+                .unwrap();
             supervisor.request_supervised_stop(1).unwrap();
             std::thread::sleep(budget);
             std::thread::scope(|scope| {
@@ -3798,6 +3867,229 @@ mod tests {
             }
             completed.sort();
             assert_eq!(completed, [1, 2]);
+        }
+
+        // 同一キーの再開始も、別キーの期限到来処理を止めずに現行状態を再照会する。
+        // 本体稼働中、完了済み、汚染、待機中の停止/リセットを同じ実worker経路で対照する。
+        struct NeverStart;
+        impl WorkerRuntimeSupervisorStartOperation<Active> for NeverStart {
+            fn start(self) -> Result<Active, maleicacid_tuner_hal2_common::HalError> {
+                panic!("旧workerの回収前に新規起動しました");
+            }
+        }
+        use super::WorkerRuntimeSupervisorStartDisposition as Start;
+        for (finished, poison, cancel) in [
+            (false, false, None),
+            (true, false, None),
+            (false, true, None),
+            (false, false, Some(false)),
+            (false, false, Some(true)),
+        ] {
+            let budget = Duration::from_millis(20);
+            let supervisor = WorkerRuntime::supervisor::<u32, Active, Reaping>(2, budget);
+            let (first_tx, first_rx) = mpsc::channel();
+            let first = WorkerRuntime::spawn(
+                "再開始時の別期限票".into(),
+                1,
+                1,
+                move |_| {
+                    first_rx.recv().unwrap();
+                    Ok(())
+                },
+                || {},
+            )
+            .unwrap();
+            let (second_tx, second_rx) = mpsc::channel();
+            let (started_tx, started_rx) = mpsc::channel();
+            let second = WorkerRuntime::spawn(
+                "再開始照会対象".into(),
+                2,
+                1,
+                move |_| {
+                    if finished {
+                        TLS_BLOCKER.with(|slot| {
+                            *slot.borrow_mut() = Some(TlsBlocker(started_tx, second_rx))
+                        });
+                    } else {
+                        started_tx.send(()).unwrap();
+                        second_rx.recv().unwrap();
+                    }
+                    Ok(())
+                },
+                || {},
+            )
+            .unwrap();
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let completion = second.handle.as_ref().unwrap().completion.clone();
+            let (probe_tx, probe_rx) = mpsc::channel();
+            supervisor.start_supervised(1, Active(first, None)).unwrap();
+            supervisor
+                .start_supervised(2, Active(second, Some(probe_tx)))
+                .unwrap();
+            supervisor.request_supervised_stop(1).unwrap();
+            std::thread::sleep(budget);
+            let timely = std::sync::atomic::AtomicBool::new(false);
+            let disposition = std::thread::scope(|scope| {
+                let (held_tx, held_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let completion = &completion;
+                let timely_ref = &timely;
+                let holder = scope.spawn(move || {
+                    let _guard = completion.0.lock().unwrap();
+                    held_tx.send(()).unwrap();
+                    timely_ref.store(
+                        release_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                    if poison {
+                        panic!("本体完了ロックを汚染");
+                    }
+                });
+                held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let caller = scope.spawn(|| supervisor.start_supervised(2, NeverStart));
+                // 再開始側が実際に同一キーの競合を観測してから別期限票を処理する。
+                probe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(
+                    supervisor.take_supervisor_action().unwrap().0,
+                    Some(WorkerRuntimeSupervisorAction::Deadline(1))
+                ));
+                if let Some(reset) = cancel {
+                    if reset {
+                        supervisor.request_supervised_reset().unwrap();
+                    } else {
+                        supervisor.request_supervised_stop(2).unwrap();
+                    }
+                }
+                release_tx.send(()).unwrap();
+                assert_eq!(holder.join().is_err(), poison);
+                assert!(
+                    timely.load(std::sync::atomic::Ordering::Acquire),
+                    "再開始が監督または停止処理を妨げました"
+                );
+                caller.join().unwrap().unwrap()
+            });
+            if finished || poison || cancel.is_some() {
+                assert_eq!(disposition, Start::ReapingPending);
+                assert!(supervisor.lock_supervisor_state().unwrap().reaping[&2].restart_requested);
+                // 再開始を受理した後の停止/リセットは、その要求を取り消す。
+                if cancel == Some(true) {
+                    supervisor.request_supervised_reset().unwrap();
+                } else {
+                    supervisor.request_supervised_stop(2).unwrap();
+                }
+                assert!(!supervisor.lock_supervisor_state().unwrap().reaping[&2].restart_requested);
+            } else {
+                assert_eq!(disposition, Start::Active);
+                assert!(supervisor
+                    .lock_supervisor_state()
+                    .unwrap()
+                    .active
+                    .contains_key(&2));
+                supervisor.request_supervised_stop(2).unwrap();
+            }
+            first_tx.send(()).unwrap();
+            second_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut collected = Vec::new();
+            while collected.len() < 2 {
+                match supervisor.take_supervisor_action().unwrap().0 {
+                    Some(WorkerRuntimeSupervisorAction::Completed(job)) => {
+                        let result = job.active.0.join(|error| panic!("回収監視失敗: {error:?}"));
+                        if job.key == 2 && poison {
+                            assert_eq!(
+                                result,
+                                super::WorkerRuntimeOwnerFailure::CompletionLockPoison
+                                    .into_terminal_result("WorkerRuntime")
+                            );
+                        }
+                        collected.push(job.key);
+                    }
+                    Some(WorkerRuntimeSupervisorAction::Deadline(2)) | None => {}
+                    _ => panic!("予期しない期限通知"),
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            collected.sort();
+            assert_eq!(collected, [1, 2]);
+        }
+
+        // 監督自身の完了ロックも投入側のworker保管ロック内で待たない。
+        for poison in [false, true] {
+            let supervisor = WorkerRuntime::supervisor::<u32, (), ()>(2, Duration::from_millis(20));
+            let (running_tx, running_rx) = mpsc::channel();
+            let (stop_tx, stop_rx) = mpsc::channel();
+            supervisor
+                .start_worker(
+                    "監督の完了競合",
+                    move |_| {
+                        running_tx.send(()).unwrap();
+                        stop_rx.recv().unwrap();
+                        Ok(())
+                    },
+                    |_| {},
+                )
+                .unwrap();
+            running_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let completion = {
+                let slot = supervisor.worker.lock().unwrap();
+                let super::SupervisorWorkerState::Running(worker) = &*slot else {
+                    panic!("監督が未起動です");
+                };
+                worker.handle.as_ref().unwrap().completion.clone()
+            };
+            let timely = std::sync::atomic::AtomicBool::new(false);
+            let result = std::thread::scope(|scope| {
+                let (held_tx, held_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let completion = &completion;
+                let timely_ref = &timely;
+                let holder = scope.spawn(move || {
+                    let _guard = completion.0.lock().unwrap();
+                    held_tx.send(()).unwrap();
+                    timely_ref.store(
+                        release_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                    if poison {
+                        panic!("監督の本体完了ロックを汚染");
+                    }
+                });
+                held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let baseline = std::sync::Arc::strong_count(completion);
+                let caller =
+                    scope.spawn(|| supervisor.start_supervised(1, ImmediateSupervisorStart));
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    // 競合した投入側が完了ロックの読取り待機を取得したことを確認する。
+                    if std::sync::Arc::strong_count(completion) > baseline {
+                        break;
+                    }
+                    assert!(!caller.is_finished() && Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                assert!(supervisor.worker_terminal_result().unwrap().is_none());
+                release_tx.send(()).unwrap();
+                assert_eq!(holder.join().is_err(), poison);
+                assert!(timely.load(std::sync::atomic::Ordering::Acquire));
+                caller.join().unwrap()
+            });
+            if poison {
+                assert_eq!(
+                    result,
+                    Err(super::WorkerRuntimeOwnerFailure::CompletionLockPoison
+                        .into_hal("監督ワーカー"))
+                );
+                assert!(supervisor
+                    .lock_supervisor_state()
+                    .unwrap()
+                    .active
+                    .is_empty());
+            } else {
+                assert_eq!(result, Ok(Start::Started));
+                supervisor.request_supervised_stop(1).unwrap();
+            }
+            stop_tx.send(()).unwrap();
         }
 
         // 監督thread自身がTLS破棄中の場合、物理terminalを捏造せず新規投入を拒否。

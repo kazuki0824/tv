@@ -18,11 +18,12 @@ use maleicacid_tuner_hal2_service_runtime::{
     DvrPostCommitNotificationDiagnosticRecord, DvrPostCommitNotificationFailureKind,
     DvrPostCommitNotificationPhase, DvrStatusNotifierCleanupDiagnosticRecord,
     DvrStatusPollSnapshot, ObjectArtifactCleanupCommand, ObjectCloseCleanupFailure,
-    TunerServiceRuntime, WorkerFailureClassifier, WorkerReaperRelease, WorkerRuntime,
-    WorkerRuntimeOwnerFailure, WorkerRuntimeSupervisor, WorkerRuntimeSupervisorAction,
-    WorkerRuntimeSupervisorActiveEntry, WorkerRuntimeSupervisorReapingEntry,
-    WorkerRuntimeSupervisorStartDisposition, WorkerRuntimeSupervisorStartOperation,
-    WorkerRuntimeSupervisorStopDisposition, WorkerTerminalResult,
+    TunerServiceRuntime, WorkerBodyCompletionObservation, WorkerFailureClassifier,
+    WorkerReaperRelease, WorkerRuntime, WorkerRuntimeOwnerFailure, WorkerRuntimeSupervisor,
+    WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry,
+    WorkerRuntimeSupervisorReapingEntry, WorkerRuntimeSupervisorStartDisposition,
+    WorkerRuntimeSupervisorStartOperation, WorkerRuntimeSupervisorStopDisposition,
+    WorkerTerminalResult,
 };
 
 use crate::filter_callback_delivery::dispatch_filter_event_snapshots;
@@ -59,12 +60,8 @@ struct DvrStatusNotifierReaperJob {
 }
 
 impl WorkerRuntimeSupervisorActiveEntry for DvrStatusNotifier {
-    fn supervisor_is_finished(&self) -> bool {
-        self.worker.is_body_finished()
-    }
-
-    fn supervisor_poll_is_finished(&self) -> bool {
-        self.worker.poll_body_finished()
+    fn supervisor_body_completion(&self) -> WorkerBodyCompletionObservation {
+        self.worker.observe_body_completion()
     }
 
     fn supervisor_request_stop(&self) {
@@ -158,23 +155,6 @@ enum DvrStatusNotifierTransferReason {
     WorkerTerminal,
 }
 
-enum DvrStatusNotifierSupervisorAction {
-    Completed(DvrStatusNotifierReaperJob),
-    Deadline(AidlObjectHandle),
-    PendingFailure {
-        handle: AidlObjectHandle,
-        error: WorkerRuntimeOwnerFailure,
-        deadline_reached: bool,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DvrStatusNotifierStopDisposition {
-    Complete,
-    StartPending,
-    ReaperPending,
-}
-
 pub(crate) struct DvrStatusNotifierSupervisor {
     runtime: WorkerRuntimeSupervisor<
         DvrStatusNotifierKey,
@@ -237,52 +217,17 @@ impl DvrStatusNotifierSupervisor {
         &self,
         handle: AidlObjectHandle,
         try_only: bool,
-    ) -> Result<Option<DvrStatusNotifierStopDisposition>, HalError> {
+    ) -> Result<Option<WorkerRuntimeSupervisorStopDisposition>, HalError> {
         let key = DvrStatusNotifierKey::new(handle);
-        let disposition = if try_only {
-            self.runtime.try_request_supervised_stop(key)?
+        if try_only {
+            self.runtime.try_request_supervised_stop(key)
         } else {
-            Some(self.runtime.request_supervised_stop(key)?)
-        };
-        Ok(disposition.map(|disposition| match disposition {
-            WorkerRuntimeSupervisorStopDisposition::Complete => {
-                DvrStatusNotifierStopDisposition::Complete
-            }
-            WorkerRuntimeSupervisorStopDisposition::StartPending => {
-                DvrStatusNotifierStopDisposition::StartPending
-            }
-            WorkerRuntimeSupervisorStopDisposition::ReapingPending => {
-                DvrStatusNotifierStopDisposition::ReaperPending
-            }
-        }))
+            self.runtime.request_supervised_stop(key).map(Some)
+        }
     }
 
     fn signal_all_for_reset(&self) -> Result<(), HalError> {
         self.runtime.request_supervised_reset()
-    }
-
-    fn take_next_action(
-        &self,
-    ) -> Result<(Option<DvrStatusNotifierSupervisorAction>, Option<Instant>), HalError> {
-        let (action, next_wait) = self.runtime.take_supervisor_action()?;
-        let action = action.map(|action| match action {
-            WorkerRuntimeSupervisorAction::Completed(job) => {
-                DvrStatusNotifierSupervisorAction::Completed(job)
-            }
-            WorkerRuntimeSupervisorAction::Deadline(handle) => {
-                DvrStatusNotifierSupervisorAction::Deadline(handle)
-            }
-            WorkerRuntimeSupervisorAction::PendingFailure {
-                target,
-                error,
-                deadline_reached,
-            } => DvrStatusNotifierSupervisorAction::PendingFailure {
-                handle: target,
-                error,
-                deadline_reached,
-            },
-        });
-        Ok((action, next_wait))
     }
 }
 
@@ -1162,18 +1107,18 @@ pub(crate) fn start_dvr_status_notifier_reaper(
                 let Some(supervisor) = weak_supervisor.upgrade() else {
                     return Ok(());
                 };
-                let (action, deadline) = supervisor.take_next_action()?;
+                let (action, deadline) = supervisor.runtime.take_supervisor_action()?;
                 // 待機中に管理部の所有権を保持しない。所有者の消滅で停止・起床できる。
                 drop(supervisor);
                 match action {
-                    Some(DvrStatusNotifierSupervisorAction::Completed(job)) => {
+                    Some(WorkerRuntimeSupervisorAction::Completed(job)) => {
                         finish_reaped_dvr_status_notifier(context.upgrade(), job);
                     }
-                    Some(DvrStatusNotifierSupervisorAction::Deadline(handle)) => {
+                    Some(WorkerRuntimeSupervisorAction::Deadline(handle)) => {
                         handle_dvr_status_notifier_reaper_deadline(context.upgrade(), handle);
                     }
-                    Some(DvrStatusNotifierSupervisorAction::PendingFailure {
-                        handle,
+                    Some(WorkerRuntimeSupervisorAction::PendingFailure {
+                        target: handle,
                         error,
                         deadline_reached,
                     }) => {
@@ -1271,7 +1216,7 @@ fn finish_dvr_status_notifier_cleanup_with(
     runtime: &SharedTunerRuntime,
     command: &ObjectArtifactCleanupCommand,
     wait_deadline: Option<Instant>,
-    mut signal_stop: impl FnMut() -> Result<Option<DvrStatusNotifierStopDisposition>, HalError>,
+    mut signal_stop: impl FnMut() -> Result<Option<WorkerRuntimeSupervisorStopDisposition>, HalError>,
 ) -> Result<(), HalError> {
     let mut observe = || {
         let Some(disposition) = signal_stop()? else {
@@ -1280,7 +1225,7 @@ fn finish_dvr_status_notifier_cleanup_with(
         let Some(runtime) =
             TunerServiceRuntime::try_lock_shared(runtime, "DVR通知worker回収完了確認")?
         else {
-            let release = if disposition == DvrStatusNotifierStopDisposition::Complete {
+            let release = if disposition == WorkerRuntimeSupervisorStopDisposition::Complete {
                 WorkerReaperRelease::Contended
             } else {
                 WorkerReaperRelease::Pending
@@ -1292,7 +1237,7 @@ fn finish_dvr_status_notifier_cleanup_with(
             .map_err(ObjectCloseCleanupFailure::into_error)?;
         // supervisorがjobを取り出した後も、実joinの完了票を受理するまで未完。
         Ok((
-            if disposition != DvrStatusNotifierStopDisposition::Complete {
+            if disposition != WorkerRuntimeSupervisorStopDisposition::Complete {
                 WorkerReaperRelease::Pending
             } else {
                 release
@@ -1319,17 +1264,18 @@ fn finish_dvr_status_notifier_cleanup_with(
             "DVR状態通知ワーカーの後片付け",
             "状態ロックの競合により停止または回収完了票を確認できませんでした",
         )),
-        (WorkerReaperRelease::Pending, Some(DvrStatusNotifierStopDisposition::StartPending)) => {
-            Err(HalError::cleanup_failed(
-                "DVR状態通知ワーカーの後片付け",
-                "ワーカー開始処理の完了待ちです",
-            ))
-        }
+        (
+            WorkerReaperRelease::Pending,
+            Some(WorkerRuntimeSupervisorStopDisposition::StartPending),
+        ) => Err(HalError::cleanup_failed(
+            "DVR状態通知ワーカーの後片付け",
+            "ワーカー開始処理の完了待ちです",
+        )),
         (
             WorkerReaperRelease::Pending,
             Some(
-                DvrStatusNotifierStopDisposition::Complete
-                | DvrStatusNotifierStopDisposition::ReaperPending,
+                WorkerRuntimeSupervisorStopDisposition::Complete
+                | WorkerRuntimeSupervisorStopDisposition::ReapingPending,
             ),
         ) => Err(HalError::WorkerCleanupFailed {
             kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Executing,
@@ -1748,7 +1694,7 @@ mod tests {
                                         Ok(if contention == 1 {
                                             None
                                         } else {
-                                            Some(DvrStatusNotifierStopDisposition::Complete)
+                                            Some(WorkerRuntimeSupervisorStopDisposition::Complete)
                                         })
                                     },
                                 )
@@ -1852,7 +1798,7 @@ mod tests {
             &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
                 // 監督から取り出し済みの実join jobを試験側が保持している。
                 finish_dvr_status_notifier_cleanup_with(&runtime, &command, None, || {
-                    Ok(Some(DvrStatusNotifierStopDisposition::Complete))
+                    Ok(Some(WorkerRuntimeSupervisorStopDisposition::Complete))
                 })
                 .map_err(|error| ObjectCloseCleanupFailure::new(command.step(), error))
             }),

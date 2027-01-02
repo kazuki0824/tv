@@ -2208,12 +2208,8 @@ pub struct DvrNotifierWorker {
 }
 
 impl DvrNotifierWorker {
-    pub fn is_body_finished(&self) -> bool {
-        self.worker.is_body_finished()
-    }
-
-    pub fn poll_body_finished(&self) -> bool {
-        self.worker.poll_body_finished()
+    pub fn observe_body_completion(&self) -> crate::WorkerBodyCompletionObservation {
+        self.worker.observe_body_completion()
     }
 
     pub fn is_finished_by(

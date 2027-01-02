@@ -10088,7 +10088,6 @@ mod scan_contract_tests {
 
     #[test]
     fn frontend_close_and_replacement_receive_join_before_deadline() {
-        use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
         use crate::tests::start_frontend_worker_fixture;
         let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
@@ -10119,10 +10118,13 @@ mod scan_contract_tests {
                 entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
                 let caller_runtime = runtime.clone();
-                let (started_tx, started_rx) = mpsc::channel();
+                let (wait_ready_tx, wait_ready_rx) = mpsc::channel();
+                let (wait_go_tx, wait_go_rx) = mpsc::channel();
                 let caller = std::thread::spawn(move || {
-                    started_tx.send(Instant::now()).unwrap();
                     if replacement {
+                        FRONTEND_BEFORE_REAPER_WAIT.with(|barrier| {
+                            *barrier.borrow_mut() = Some((wait_ready_tx, wait_go_rx));
+                        });
                         let request = FrontendTuneRequest {
                             system: FrontendSystem::IsdbT,
                             frequency: 473_142_857,
@@ -10151,16 +10153,8 @@ mod scan_contract_tests {
                                 Arc::new(|_, _, _| Ok(())),
                             ),
                         };
-                        // /dev/nullの実backend失敗と旧workerの回収期限失敗を区別する。
-                        assert!(
-                            !matches!(
-                                result,
-                                Err(ObjectMethodUseCaseBuildError::Runtime(
-                                    HalError::CleanupFailed { .. }
-                                ))
-                            ),
-                            "{kind:?}: 期限内の旧worker物理回収を受理できませんでした"
-                        );
+                        // 公開入口の拒否は許容しない。機器要求の失敗は新worker側の診断で検査する。
+                        result.unwrap();
                     } else {
                         close_frontend_workers_and_live_data(
                             caller_runtime,
@@ -10170,16 +10164,68 @@ mod scan_contract_tests {
                         .unwrap();
                     }
                 });
-                let started = started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                // 実join通知の有無はcontrolの決定的試験で検査する。
-                // 公開入口の試験ではOSの起床遅延を回収期限の不備と混同しない。
-                let release_at = started + Duration::from_millis(50);
-                std::thread::sleep(release_at.saturating_duration_since(Instant::now()));
+                // 旧workerはTLS破棄で保留中。置換は既存の回収待機入口に到達した証拠を得る。
+                let frontend_id = FrontendRuntimeId(frontend_id);
+                if replacement {
+                    wait_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert_eq!(
+                        reaper.pending_state(frontend_id, kind).unwrap(),
+                        FrontendWorkerReaperPendingState::Replacement(kind, 1)
+                    );
+                    wait_go_tx.send(()).unwrap();
+                } else {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !reaper.has_pending_frontend(frontend_id).unwrap() {
+                        assert!(
+                            !caller.is_finished() && Instant::now() < deadline,
+                            "closeが旧workerの回収待機に入りませんでした"
+                        );
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(
+                        reaper.pending_state(frontend_id, kind).unwrap(),
+                        FrontendWorkerReaperPendingState::CleanupOnly
+                    );
+                }
+                assert!(!caller.is_finished());
                 release_tx.send(()).unwrap();
                 caller.join().unwrap();
-                assert!(!reaper
-                    .has_pending_frontend(FrontendRuntimeId(frontend_id))
-                    .unwrap());
+                assert!(!reaper.has_pending_frontend(frontend_id).unwrap());
+                if replacement {
+                    // /dev/nullを接続したDVB機器へ新世代が実際に要求した失敗だけを許容する。
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    loop {
+                        let guard = runtime.lock().unwrap();
+                        assert_eq!(
+                            guard
+                                .query()
+                                .frontend_runtime_snapshot(frontend_id.0)
+                                .unwrap()
+                                .generation,
+                            1
+                        );
+                        let diagnostics = guard.frontend_backend_diagnostic_snapshots().unwrap();
+                        if diagnostics.iter().any(|snapshot| {
+                            snapshot.frontend_id == frontend_id.0
+                                && snapshot.backend == FrontendBackendKind::LinuxDvb
+                                && snapshot.records.iter().any(|record| {
+                                    record.generation == 1
+                                        && matches!(
+                                            &record.primary_error,
+                                            HalError::IoctlFailed { errno: 25, .. }
+                                        )
+                                })
+                        }) {
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "置換先の新workerが実機器要求に到達しませんでした: {diagnostics:?}"
+                        );
+                        drop(guard);
+                        std::thread::yield_now();
+                    }
+                }
             }
         }
     }

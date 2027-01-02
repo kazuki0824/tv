@@ -142,13 +142,14 @@ pub use root_method_txn::{
 pub use root_object_ops::{RootOpenRequest, RootOpenTxn};
 pub use worker_failure_classifier::WorkerFailureClassifier;
 pub use worker_runtime::{
-    join_worker_classified, WorkerContext, WorkerHandle, WorkerReaperRelease, WorkerRuntime,
-    WorkerRuntimeOwnerFailure, WorkerRuntimeReaperPending, WorkerRuntimeReaperQueue,
-    WorkerRuntimeSupervisor, WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry,
-    WorkerRuntimeSupervisorReapingEntry, WorkerRuntimeSupervisorStartDisposition,
-    WorkerRuntimeSupervisorStartOperation, WorkerRuntimeSupervisorStopDisposition,
-    WorkerRuntimeWakeHandle, WorkerTerminalResult, CLEANUP_RETRY_SCHEDULE_MS,
-    CLEANUP_TERMINAL_DEADLINE_MS, WORKER_IO_DEADLINE_MS, WORKER_REAPER_DEADLINE_MS,
+    join_worker_classified, WorkerBodyCompletionObservation, WorkerContext, WorkerHandle,
+    WorkerReaperRelease, WorkerRuntime, WorkerRuntimeOwnerFailure, WorkerRuntimeReaperPending,
+    WorkerRuntimeReaperQueue, WorkerRuntimeSupervisor, WorkerRuntimeSupervisorAction,
+    WorkerRuntimeSupervisorActiveEntry, WorkerRuntimeSupervisorReapingEntry,
+    WorkerRuntimeSupervisorStartDisposition, WorkerRuntimeSupervisorStartOperation,
+    WorkerRuntimeSupervisorStopDisposition, WorkerRuntimeWakeHandle, WorkerTerminalResult,
+    CLEANUP_RETRY_SCHEDULE_MS, CLEANUP_TERMINAL_DEADLINE_MS, WORKER_IO_DEADLINE_MS,
+    WORKER_REAPER_DEADLINE_MS,
 };
 #[cfg(test)]
 mod failure_injection_tests;
