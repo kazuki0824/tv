@@ -3393,6 +3393,7 @@ mod tests {
                         );
                         assert_eq!(actual, Some(error));
                     }
+                    // pathは直上の0..4からだけ取得するため、0〜3以外は到達不能。
                     _ => unreachable!(),
                 }
             }
