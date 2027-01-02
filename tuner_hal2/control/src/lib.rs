@@ -300,11 +300,73 @@ struct WorkerJoin {
     auto_observer_attempted: bool,
     pending_failure: Option<WorkerRuntimeOwnerFailure>,
     deferred: Option<WorkerJoinCallback>,
-    // 期限付き回収待機の通知先だけを既存join状態に従属させる。
-    waiter: Option<WorkerWake>,
 }
 
-type SharedWorkerJoin = std::sync::Arc<(std::sync::Mutex<WorkerJoin>, std::sync::Condvar)>;
+// 通知の先行・競合だけを保持し、物理終了の成否・時刻はjoin状態にのみ置く。
+enum WorkerJoinNotification {
+    Idle,
+    Waiter(WorkerWake),
+    Pending,
+}
+
+struct WorkerJoinShared {
+    state: std::sync::Mutex<WorkerJoin>,
+    changed: std::sync::Condvar,
+    notification: std::sync::Mutex<WorkerJoinNotification>,
+}
+
+type SharedWorkerJoin = std::sync::Arc<WorkerJoinShared>;
+
+impl WorkerJoinShared {
+    // 登録はjoin状態を取得する前に行い、通知先の競合でも期限付き呼出しを待たせない。
+    fn try_register(&self, waiter: &WorkerWake) -> Result<bool, WorkerRuntimeOwnerFailure> {
+        let mut notification = match self.notification.try_lock() {
+            Ok(notification) => notification,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(WorkerRuntimeOwnerFailure::CompletionLockPoison);
+            }
+        };
+        if let WorkerJoinNotification::Waiter(registered) = &*notification {
+            if std::sync::Arc::ptr_eq(&registered.state, &waiter.state) {
+                return Ok(true);
+            }
+            if !registered.is_closed() {
+                return Ok(false);
+            }
+        }
+        let pending = matches!(*notification, WorkerJoinNotification::Pending);
+        *notification = WorkerJoinNotification::Waiter(waiter.clone());
+        drop(notification);
+        if pending {
+            waiter.notify();
+        }
+        Ok(true)
+    }
+
+    // join状態を解放した後にだけ通知する。通知先ロック内に外部処理を置かない。
+    fn notify(&self) {
+        let Ok(mut notification) = self.notification.lock() else {
+            return;
+        };
+        let previous = std::mem::replace(&mut *notification, WorkerJoinNotification::Pending);
+        drop(notification);
+        if let WorkerJoinNotification::Waiter(waiter) = previous {
+            waiter.notify();
+        }
+    }
+
+    fn unregister(&self, waiter: &WorkerWake) {
+        waiter.close();
+        if let Ok(mut notification) = self.notification.try_lock() {
+            if matches!(&*notification, WorkerJoinNotification::Waiter(registered)
+                if std::sync::Arc::ptr_eq(&registered.state, &waiter.state))
+            {
+                *notification = WorkerJoinNotification::Idle;
+            }
+        }
+    }
+}
 
 fn native_join(handle: std::thread::JoinHandle<()>) -> Result<(), WorkerRuntimeOwnerFailure> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.join())) {
@@ -316,27 +378,21 @@ fn native_join(handle: std::thread::JoinHandle<()>) -> Result<(), WorkerRuntimeO
 fn publish_native_join(join: &SharedWorkerJoin, result: Result<(), WorkerRuntimeOwnerFailure>) {
     // joinの実終了観測時刻を、状態ロックの取得待ちより先に確定する。
     let finished_at = std::time::Instant::now();
-    let (state, wake) = &**join;
-    let (callback, waiter) = match state.lock() {
+    let callback = match join.state.lock() {
         Ok(mut state) => {
             state.state = WorkerJoinState::Joined(WorkerJoinCompletion {
                 result,
                 finished_at,
             });
-            (
-                state
-                    .deferred
-                    .take()
-                    .map(|callback| (callback, state.pending_failure.take())),
-                state.waiter.take(),
-            )
+            state
+                .deferred
+                .take()
+                .map(|callback| (callback, state.pending_failure.take()))
         }
-        Err(_) => (None, None),
+        Err(_) => None,
     };
-    wake.notify_all();
-    if let Some(waiter) = waiter {
-        waiter.notify();
-    }
+    join.changed.notify_all();
+    join.notify();
     if let Some((callback, failure)) = callback {
         callback(result, failure);
     }
@@ -367,9 +423,6 @@ fn start_join_observer_with(
         Ok(observer) => observer,
         Err(error) => {
             state.pending_failure.get_or_insert(error);
-            if let Some(waiter) = state.waiter.take() {
-                waiter.notify();
-            }
             return Err(error);
         }
     };
@@ -383,9 +436,6 @@ fn start_join_observer_with(
         let failure = WorkerRuntimeOwnerFailure::JoinObserverHandoffFailure;
         state.state = WorkerJoinState::Ready(error.0);
         state.pending_failure.get_or_insert(failure);
-        if let Some(waiter) = state.waiter.take() {
-            waiter.notify();
-        }
         return Err(failure);
     }
     Ok(())
@@ -411,19 +461,26 @@ fn start_join_observer_after_body_completion(
         &mut WorkerJoin,
     ) -> Result<(), WorkerRuntimeOwnerFailure>,
 ) {
-    let (state, wake) = &**join;
-    let Ok(mut state) = state.lock() else { return };
+    let Ok(mut state) = join.state.lock() else {
+        return;
+    };
     while matches!(state.state, WorkerJoinState::Starting) {
-        let Ok(next) = wake.wait(state) else { return };
+        let Ok(next) = join.changed.wait(state) else {
+            return;
+        };
         state = next;
     }
     state.auto_observer_attempted = true;
     let prior = state.pending_failure;
     if let Err(error) = start_observer(join, &mut state) {
         // Drop移管済みの場合は再試行の呼出元がない。原因を既存通知先へ渡す。
-        if let Some(callback) = state.deferred.take() {
+        let callback = state.deferred.take();
+        if callback.is_some() {
             state.pending_failure = None;
-            drop(state);
+        }
+        drop(state);
+        join.notify();
+        if let Some(callback) = callback {
             callback(Err(error), prior);
         }
     }
@@ -486,16 +543,16 @@ impl<T, E> WorkerHandle<T, E> {
         let result_for_thread = std::sync::Arc::clone(&result);
         let failure_for_thread = std::sync::Arc::clone(&owner_failure);
         let completion_for_thread = std::sync::Arc::clone(&completion);
-        let join = std::sync::Arc::new((
-            std::sync::Mutex::new(WorkerJoin {
+        let join = std::sync::Arc::new(WorkerJoinShared {
+            state: std::sync::Mutex::new(WorkerJoin {
                 state: WorkerJoinState::Starting,
                 auto_observer_attempted: false,
                 pending_failure: None,
                 deferred: None,
-                waiter: None,
             }),
-            std::sync::Condvar::new(),
-        ));
+            changed: std::sync::Condvar::new(),
+            notification: std::sync::Mutex::new(WorkerJoinNotification::Idle),
+        });
         let join_for_thread = std::sync::Arc::clone(&join);
         let native = std::thread::Builder::new().name(name).spawn(move || {
             thread_context.wake.bind_current_thread();
@@ -536,12 +593,12 @@ impl<T, E> WorkerHandle<T, E> {
         })?;
         {
             // native handleの発行と初期登録の間は外部公開されない。
-            let (state, wake) = &*join;
-            let mut state = state
+            let mut state = join
+                .state
                 .lock()
                 .map_err(|_| std::io::Error::other("worker join state poisoned at start"))?;
             state.state = WorkerJoinState::Ready(native);
-            wake.notify_all();
+            join.changed.notify_all();
         }
         Ok(Self {
             result,
@@ -557,23 +614,15 @@ impl<T, E> WorkerHandle<T, E> {
         &self,
         deadline: Option<std::time::Instant>,
         body_completed: bool,
-        waiter: Option<&WorkerWake>,
     ) -> Result<Option<WorkerJoinCompletion>, WorkerRuntimeOwnerFailure> {
         // pollは期限指定の有無によらず他票の照会を妨げない。
-        let mut state = match self.join.0.try_lock() {
+        let mut state = match self.join.state.try_lock() {
             Ok(state) => state,
             Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
             Err(std::sync::TryLockError::Poisoned(_)) => {
                 return Err(WorkerRuntimeOwnerFailure::CompletionLockPoison)
             }
         };
-        if let Some(waiter) = waiter {
-            if !matches!(state.state, WorkerJoinState::Joined(_))
-                && state.waiter.as_ref().map_or(true, WorkerWake::is_closed)
-            {
-                state.waiter = Some(waiter.clone());
-            }
-        }
         if !body_completed {
             return Ok(None);
         }
@@ -612,7 +661,7 @@ impl<T, E> WorkerHandle<T, E> {
         if !completed {
             return WorkerRuntimePoll::Running;
         }
-        match self.poll_joined(deadline, true, None) {
+        match self.poll_joined(deadline, true) {
             Ok(None) => return WorkerRuntimePoll::Running,
             Err(
                 error @ (WorkerRuntimeOwnerFailure::JoinObserverStartFailure { .. }
@@ -649,8 +698,9 @@ impl<T, E> WorkerHandle<T, E> {
             return Err(WorkerRuntimeOwnerFailure::ResultAlreadyCollected);
         }
         self.collected = true;
-        let (state, wake) = &*self.join;
-        let mut state = state
+        let mut state = self
+            .join
+            .state
             .lock()
             .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
         let mut notice = Some(notice);
@@ -662,7 +712,7 @@ impl<T, E> WorkerHandle<T, E> {
                 }
                 state = self
                     .join
-                    .0
+                    .state
                     .lock()
                     .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
                 continue;
@@ -685,7 +735,9 @@ impl<T, E> WorkerHandle<T, E> {
                     return self.take_result();
                 }
                 WorkerJoinState::Joining | WorkerJoinState::Starting => {
-                    state = wake
+                    state = self
+                        .join
+                        .changed
                         .wait(state)
                         .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
                 }
@@ -738,8 +790,7 @@ impl<T, E> WorkerHandle<T, E> {
         self.request_stop();
         self.collected = true;
         before_join_lock();
-        let (state, _) = &*self.join;
-        let mut state = match state.lock() {
+        let mut state = match self.join.state.lock() {
             Ok(state) => state,
             Err(poison) => {
                 // PoisonErrorもguardを所有するため、通知前に明示的に解放する。
@@ -797,7 +848,7 @@ impl<T, E> WorkerHandle<T, E> {
         if !completed {
             return Ok(false);
         }
-        self.poll_joined(deadline, true, None).map(|result| {
+        self.poll_joined(deadline, true).map(|result| {
             result.is_some_and(|completion| {
                 deadline.map_or(true, |deadline| completion.finished_at <= deadline)
             })
@@ -828,9 +879,10 @@ impl<T, E> WorkerHandle<T, E> {
             let waiter = WorkerWake::new();
             waiter.bind_current_thread();
             let result = (|| loop {
+                let registered = self.join.try_register(&waiter)?;
                 let completed = self.try_body_finished()?;
                 if self
-                    .poll_joined(Some(deadline), completed, Some(&waiter))?
+                    .poll_joined(Some(deadline), completed)?
                     .is_some_and(|completion| completion.finished_at <= deadline)
                 {
                     return Ok(true);
@@ -839,20 +891,16 @@ impl<T, E> WorkerHandle<T, E> {
                 if now >= deadline {
                     return Ok(false);
                 }
-                waiter
-                    .wait_until(Some(deadline.min(
-                        now + std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS),
-                    )));
-            })();
-            waiter.close();
-            // 自分の通知先だけを解除する。競合中の解除は物理joinまたは次の登録へ委ねる。
-            if let Ok(mut state) = self.join.0.try_lock() {
-                if state.waiter.as_ref().is_some_and(|registered| {
-                    std::sync::Arc::ptr_eq(&registered.state, &waiter.state)
-                }) {
-                    state.waiter = None;
+                let poll = std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS);
+                let remaining = deadline.saturating_duration_since(now);
+                // 未登録のまま最終区間を寝切ると、期限内joinの通知を失う。
+                if !registered && remaining <= poll {
+                    std::thread::yield_now();
+                } else {
+                    waiter.wait_until(Some(deadline.min(now + poll)));
                 }
-            }
+            })();
+            self.join.unregister(&waiter);
             return result;
         }
         {
@@ -866,8 +914,9 @@ impl<T, E> WorkerHandle<T, E> {
                     .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
             }
         }
-        let (state, wake) = &*self.join;
-        let mut state = state
+        let mut state = self
+            .join
+            .state
             .lock()
             .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
         if let Some(error) = state.pending_failure.take() {
@@ -881,7 +930,9 @@ impl<T, E> WorkerHandle<T, E> {
             if matches!(state.state, WorkerJoinState::Joined(_)) {
                 return Ok(true);
             }
-            state = wake
+            state = self
+                .join
+                .changed
                 .wait(state)
                 .map_err(|_| WorkerRuntimeOwnerFailure::CompletionLockPoison)?;
         }
@@ -3408,7 +3459,7 @@ mod tests {
                 assert!(owner.is_body_finished());
                 // 本体終了と同時に自動観測を開始するがTLS中は物理完了ではない。
                 assert!(matches!(
-                    owner.join.0.lock().unwrap().state,
+                    owner.join.state.lock().unwrap().state,
                     super::WorkerJoinState::Joining
                 ));
                 // 旧コードのjoinを試す負試験でもTLS破棄が永久に止まらないよう、
@@ -3476,10 +3527,8 @@ mod tests {
         waiter.bind_current_thread();
         let deadline = Instant::now() + Duration::from_secs(2);
         // 本体完了済み・native join未完の実workerへ正規poll経路で通知先を登録する。
-        assert!(owner
-            .poll_joined(Some(deadline), true, Some(&waiter))
-            .unwrap()
-            .is_none());
+        assert!(owner.join.try_register(&waiter).unwrap());
+        assert!(owner.poll_joined(Some(deadline), true).unwrap().is_none());
         assert_eq!(
             waiter.state.load(Ordering::Acquire) & super::WorkerWake::PENDING,
             0
@@ -3493,11 +3542,147 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        waiter.close();
+        owner.join.unregister(&waiter);
+        // 物理終了の通知が次の登録より先行しても通知を失わない。
+        let next_waiter = super::WorkerWake::new();
+        next_waiter.bind_current_thread();
+        assert!(owner.join.try_register(&next_waiter).unwrap());
+        assert_ne!(
+            next_waiter.state.load(Ordering::Acquire) & super::WorkerWake::PENDING,
+            0
+        );
+        owner.join.unregister(&next_waiter);
         assert!(matches!(
             owner.collect_if_finished(),
             WorkerRuntimePoll::Completed(Ok(()))
         ));
+    }
+
+    #[test]
+    fn finite_join_wait_registers_before_poll_even_when_join_state_is_owned() {
+        use super::{WorkerJoinNotification, WorkerRuntimeOwnerFailure};
+        use std::cell::RefCell;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct TlsBlocker(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for TlsBlocker {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.recv();
+            }
+        }
+        thread_local! {
+            static TLS_BLOCKER: RefCell<Option<TlsBlocker>> = const { RefCell::new(None) };
+        }
+        for (contended, notification_contended, late, poison) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, false, true, false),
+            (false, true, false, false),
+            (false, true, true, false),
+            (false, false, false, true),
+        ] {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let mut owner =
+                WorkerRuntime::spawn_handle("期限付き実join通知".into(), move || {
+                    TLS_BLOCKER
+                        .with(|slot| *slot.borrow_mut() = Some(TlsBlocker(entered_tx, release_rx)));
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            if poison {
+                let _ = std::panic::catch_unwind(|| {
+                    let _guard = owner.join.notification.lock().unwrap();
+                    panic!("通知先ロックを汚染");
+                });
+                assert_eq!(
+                    owner.wait_until_finished(Some(Instant::now() + Duration::from_secs(1))),
+                    Err(WorkerRuntimeOwnerFailure::CompletionLockPoison)
+                );
+                release_tx.send(()).unwrap();
+            } else if notification_contended {
+                // 通知先ロックの保持中もjoin結果を照会できる。発行側はjoin状態を先に解放する。
+                let notification_guard = owner.join.notification.lock().unwrap();
+                std::thread::scope(|scope| {
+                    let (started_tx, started_rx) = mpsc::channel();
+                    let (result_tx, result_rx) = mpsc::channel();
+                    let handle = &owner;
+                    let caller = scope.spawn(move || {
+                        let deadline = Instant::now() + Duration::from_millis(100);
+                        started_tx.send(()).unwrap();
+                        result_tx
+                            .send(handle.wait_until_finished(Some(deadline)))
+                            .unwrap();
+                    });
+                    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    if !late {
+                        release_tx.send(()).unwrap();
+                    }
+                    let result = result_rx.recv_timeout(Duration::from_millis(200));
+                    drop(notification_guard);
+                    if late {
+                        release_tx.send(()).unwrap();
+                    }
+                    caller.join().unwrap();
+                    assert_eq!(result.unwrap(), Ok(!late));
+                });
+            } else {
+                // 実waitを開始し、join状態の取得が不可能でも事前登録が成立することを確認する。
+                let join_guard = contended.then(|| owner.join.state.lock().unwrap());
+                std::thread::scope(|scope| {
+                    let (started_tx, started_rx) = mpsc::channel();
+                    let (result_tx, result_rx) = mpsc::channel();
+                    let handle = &owner;
+                    let caller = scope.spawn(move || {
+                        let deadline = Instant::now() + Duration::from_millis(500);
+                        started_tx.send(deadline).unwrap();
+                        result_tx
+                            .send(handle.wait_until_finished(Some(deadline)))
+                            .unwrap();
+                    });
+                    let deadline = started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let observed = loop {
+                        if let Ok(notification) = owner.join.notification.try_lock() {
+                            if matches!(*notification, WorkerJoinNotification::Waiter(_)) {
+                                break true;
+                            }
+                        }
+                        if Instant::now() >= deadline {
+                            break false;
+                        }
+                        std::thread::yield_now();
+                    };
+                    drop(join_guard);
+                    if late {
+                        assert_eq!(
+                            result_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                            Ok(false)
+                        );
+                        release_tx.send(()).unwrap();
+                    } else {
+                        release_tx.send(()).unwrap();
+                        assert_eq!(
+                            result_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                            Ok(true)
+                        );
+                    }
+                    caller.join().unwrap();
+                    assert!(
+                        observed,
+                        "実期限付き待機がjoin照会より先に通知先を登録していません"
+                    );
+                });
+            }
+            // 期限超過・通知先汚染も同じ実物理回収値を後発受理できる。
+            assert!(owner.wait_until_finished(None).unwrap());
+            assert!(matches!(
+                owner.collect_if_finished(),
+                WorkerRuntimePoll::Completed(Ok(()))
+            ));
+        }
     }
 
     #[test]
@@ -4540,16 +4725,16 @@ mod tests {
         use std::time::{Duration, Instant};
         for handoff in [false, true] {
             for path in 0..4 {
-                let join = Arc::new((
-                    Mutex::new(WorkerJoin {
+                let join = Arc::new(super::WorkerJoinShared {
+                    state: Mutex::new(WorkerJoin {
                         state: WorkerJoinState::Ready(std::thread::spawn(|| {})),
                         auto_observer_attempted: true,
                         pending_failure: None,
                         deferred: None,
-                        waiter: None,
                     }),
-                    Condvar::new(),
-                ));
+                    changed: Condvar::new(),
+                    notification: Mutex::new(super::WorkerJoinNotification::Idle),
+                });
                 let mut owner = WorkerHandle {
                     result: Arc::new(Mutex::new(Some(Ok::<_, ()>(7)))),
                     owner_failure: Arc::new(Mutex::new(None)),
@@ -4564,7 +4749,7 @@ mod tests {
                     Failure::JoinObserverStartFailure { errno: Some(11) }
                 };
                 {
-                    let mut state = owner.join.0.lock().unwrap();
+                    let mut state = owner.join.state.lock().unwrap();
                     let failure = super::start_join_observer_with(&owner.join, &mut state, |run| {
                         if handoff {
                             // 起動したthreadが受信側を失う対照。元のnative handleはまだ移管していない。
@@ -6371,7 +6556,7 @@ mod tests {
         .unwrap();
         let handle = worker.handle.as_ref().unwrap();
         let result = std::thread::scope(|scope| {
-            let guard = handle.join.0.lock().unwrap();
+            let guard = handle.join.state.lock().unwrap();
             let (tx, rx) = mpsc::channel();
             let query = scope.spawn(move || tx.send(handle.is_thread_finished_by(None)).unwrap());
             let result = rx.recv_timeout(Duration::from_millis(100));
@@ -6410,7 +6595,7 @@ mod tests {
                             locked_tx.send(()).unwrap();
                             release_rx.recv_timeout(Duration::from_millis(200)).is_ok()
                         } else {
-                            let _guard = join.0.lock().unwrap();
+                            let _guard = join.state.lock().unwrap();
                             locked_tx.send(()).unwrap();
                             release_rx.recv_timeout(Duration::from_millis(200)).is_ok()
                         }
