@@ -10024,10 +10024,7 @@ mod scan_contract_tests {
                         reaper
                             .release_replacement_reservation(old.take().unwrap())
                             .unwrap();
-                        assert!(
-                            attempt_started.elapsed() < budget,
-                            "期限内実解放の前提"
-                        );
+                        assert!(attempt_started.elapsed() < budget, "期限内実解放の前提");
                         if !contended {
                             // こちらは競合を模擬せず、受理済み時刻証跡による期限後再開だけを確認する。
                             std::thread::sleep(budget);
