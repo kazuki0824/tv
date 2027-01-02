@@ -9770,8 +9770,15 @@ mod scan_contract_tests {
         stop().unwrap();
     }
 
+    // 意図的な期限超過対照と成功側の実競合を異なる試験予算で検査する。
+    const FIXED_POWER_RECEIPT_TEST_BUDGET_MS: u64 = 1_000;
+    const FIXED_POWER_TEST_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+    #[cfg(feature = "test-reaper-state-lock")]
+    const FIXED_POWER_CONTENTION_TEST_BUDGET_MS: u64 = 5_000;
+
     fn fixed_power_reaper_fixture(
         profile: crate::registry::LnbRegistryProfile,
+        budget_ms: u64,
     ) -> (
         SharedRuntime,
         FrontendWorkerReaperHandle,
@@ -9793,7 +9800,7 @@ mod scan_contract_tests {
                 maleicacid_tuner_hal2_domain_request::LnbVoltageRequest::Voltage15V,
             );
         }
-        service.set_worker_reaper_deadline_for_test(100);
+        service.set_worker_reaper_deadline_for_test(budget_ms);
         let runtime = Arc::new(Mutex::new(service));
         let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
         let request = FrontendTuneRequest {
@@ -9850,7 +9857,9 @@ mod scan_contract_tests {
         ] {
             for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
                 for late in [false, true] {
-                    let (runtime, reaper, object, request) = fixed_power_reaper_fixture(profile);
+                    let budget = Duration::from_millis(FIXED_POWER_RECEIPT_TEST_BUDGET_MS);
+                    let (runtime, reaper, object, request) =
+                        fixed_power_reaper_fixture(profile, FIXED_POWER_RECEIPT_TEST_BUDGET_MS);
                     let frontend = FrontendRuntimeId(1);
                     let reservation = reaper.reserve_replacement(frontend, kind, 0).unwrap();
                     let scan = (kind == FrontendWorkerKind::Scan)
@@ -9863,7 +9872,9 @@ mod scan_contract_tests {
                             crate::registry::AFTER_LNB_PHYSICAL_IO.with(|slot| {
                                 *slot.borrow_mut() = Some(Box::new(move || {
                                     gate_tx.send(()).unwrap();
-                                    resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                    resume_rx
+                                        .recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT)
+                                        .unwrap();
                                 }));
                             });
                             FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
@@ -9873,7 +9884,7 @@ mod scan_contract_tests {
                                 scan.as_ref(),
                             )
                         });
-                        gate_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        gate_rx.recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT).unwrap();
                         assert_eq!(
                             runtime
                                 .lock()
@@ -9883,17 +9894,14 @@ mod scan_contract_tests {
                             None
                         );
                         if late {
-                            std::thread::sleep(Duration::from_millis(120));
+                            std::thread::sleep(budget);
                         }
                         reaper.release_replacement_reservation(reservation).unwrap();
                         if !late {
-                            assert!(
-                                start.elapsed() < Duration::from_millis(100),
-                                "期限内実解放の前提"
-                            );
+                            assert!(start.elapsed() < budget, "期限内実解放の前提");
+                            // 呼出元を元の期限より遅く再開させる。
+                            std::thread::sleep(budget);
                         }
-                        // 呼出元を元の期限より遅く再開させる。
-                        std::thread::sleep(Duration::from_millis(120));
                         resume_tx.send(()).unwrap();
                         caller.join().unwrap()
                     });
@@ -9917,7 +9925,11 @@ mod scan_contract_tests {
                 for (contended, terminal) in [(false, false), (true, false), (true, true)] {
                     let (mut service, _adapter) =
                         frontend_power_profile_runtime(profile, false, false);
-                    let budget_ms = 200;
+                    let budget_ms = if contended {
+                        FIXED_POWER_CONTENTION_TEST_BUDGET_MS
+                    } else {
+                        FIXED_POWER_RECEIPT_TEST_BUDGET_MS
+                    };
                     let budget = Duration::from_millis(budget_ms);
                     service.set_worker_reaper_deadline_for_test(budget_ms);
                     let frontend = FrontendRuntimeId(1);
@@ -9960,7 +9972,7 @@ mod scan_contract_tests {
                             AFTER_LNB_PHYSICAL_IO.with(|slot| {
                                 *slot.borrow_mut() = Some(Box::new(move || {
                                     gate_tx.send(()).unwrap();
-                                    resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                    resume_rx.recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT).unwrap();
                                     AFTER_LNB_PHYSICAL_IO.with(|next| {
                                         *next.borrow_mut() = Some(Box::new(move || {
                                             let guard = observed.lock().unwrap();
@@ -9997,12 +10009,14 @@ mod scan_contract_tests {
                         });
                         if kind == FrontendWorkerKind::Scan {
                             // 最初の通常受付が終わった直後に実回収予約を取得し、固定給電準備を待機させる。
-                            scan_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            scan_ready_rx
+                                .recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT)
+                                .unwrap();
                             old = Some(reaper.reserve_replacement(frontend, kind, 0).unwrap());
                             attempt_started = Instant::now();
                             scan_go_tx.send(()).unwrap();
                         }
-                        gate_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        gate_rx.recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT).unwrap();
                         assert_eq!(
                             runtime
                                 .lock()
@@ -10017,7 +10031,9 @@ mod scan_contract_tests {
                                 .runtime
                                 .with_reaper_state_lock_for_test(terminal, || {
                                     resume_tx.send(()).unwrap();
-                                    contended_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                    contended_rx
+                                        .recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT)
+                                        .unwrap();
                                 })
                                 .unwrap();
                         }
@@ -10031,7 +10047,9 @@ mod scan_contract_tests {
                             resume_tx.send(()).unwrap();
                         }
                         assert_eq!(
-                            prepared_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                            prepared_rx
+                                .recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT)
+                                .unwrap(),
                             (Some(lnb), true)
                         );
                         caller.join().unwrap().unwrap();
@@ -10077,6 +10095,35 @@ mod scan_contract_tests {
     }
 
     #[cfg(feature = "test-reaper-state-lock")]
+    fn finish_reaper_contention_test<T>(
+        caller: std::thread::ScopedJoinHandle<'_, Result<T, HalError>>,
+        holder: std::thread::ScopedJoinHandle<'_, ()>,
+        release: mpsc::Sender<()>,
+        contended: mpsc::Receiver<()>,
+        success_deadline: Option<Instant>,
+    ) -> Result<T, HalError> {
+        if let Some(deadline) = success_deadline {
+            // 実競合を観測するまで解放せず、実際にholderが終了した時点も期限内と確認する。
+            contended
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("期限内に実競合を観測する");
+            release.send(()).unwrap();
+            holder.join().unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "期限内の実ロック解放が試験の前提"
+            );
+            caller.join().unwrap()
+        } else {
+            // 期限超過対照では呼出し拒否までロックを保持する。
+            let result = caller.join().unwrap();
+            release.send(()).unwrap();
+            holder.join().unwrap();
+            result
+        }
+    }
+
+    #[cfg(feature = "test-reaper-state-lock")]
     #[test]
     fn frontend_revalidation_distinguishes_actual_re_reservation_and_state_contention() {
         use crate::registry::LnbRegistryProfile;
@@ -10085,7 +10132,8 @@ mod scan_contract_tests {
             LnbRegistryProfile::EarthPt1FixedLnb,
         ] {
             for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
-                let (runtime, reaper, object, _) = fixed_power_reaper_fixture(profile);
+                let (runtime, reaper, object, _) =
+                    fixed_power_reaper_fixture(profile, FIXED_POWER_CONTENTION_TEST_BUDGET_MS);
                 let frontend = FrontendRuntimeId(1);
                 let reservation = reaper.reserve_replacement(frontend, kind, 0).unwrap();
                 assert!(matches!(
@@ -10109,37 +10157,42 @@ mod scan_contract_tests {
                                 .runtime
                                 .with_reaper_state_lock_for_test(terminal, move || {
                                     held_tx.send(()).unwrap();
-                                    resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                    resume_rx
+                                        .recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT)
+                                        .unwrap();
                                 })
                                 .unwrap();
                         });
-                        held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        held_rx.recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT).unwrap();
                         let deadline = Instant::now()
                             + if late {
                                 Duration::ZERO
                             } else {
-                                Duration::from_secs(1)
+                                Duration::from_millis(FIXED_POWER_CONTENTION_TEST_BUDGET_MS)
                             };
-                        if !late {
-                            let resume = resume_tx.clone();
-                            scope.spawn(move || {
-                                std::thread::sleep(Duration::from_millis(20));
-                                resume.send(()).unwrap();
-                            });
-                        }
-                        let result = reaper.revalidate_release(
-                            &runtime,
-                            object.object_id(),
-                            object.generation(),
-                            frontend,
-                            deadline,
+                        let (contended_tx, contended_rx) = mpsc::channel();
+                        let (runtime_ref, reaper_ref, object_ref) = (&runtime, &reaper, &object);
+                        let caller = scope.spawn(move || {
+                            if !late {
+                                maleicacid_tuner_hal2_control_core::on_reaper_wait_contended_for_test(
+                                    move || contended_tx.send(()).unwrap(),
+                                );
+                            }
+                            reaper_ref.revalidate_release(
+                                runtime_ref, object_ref.object_id(), object_ref.generation(), frontend, deadline,
+                            ).map(|_| ())
+                        });
+                        let result = finish_reaper_contention_test(
+                            caller,
+                            holder,
+                            resume_tx,
+                            contended_rx,
+                            (!late).then_some(deadline),
                         );
                         assert_eq!(result.is_ok(), !late);
-                        drop(result);
                         if late {
-                            resume_tx.send(()).unwrap();
+                            assert!(matches!(result, Err(HalError::CleanupFailed { .. })));
                         }
-                        holder.join().unwrap();
                     });
                     assert!(!reaper.has_pending_frontend(frontend).unwrap());
                 }
@@ -10168,7 +10221,13 @@ mod scan_contract_tests {
                     (4, false),
                     (4, true),
                 ] {
-                    let (runtime, reaper, object, request) = fixed_power_reaper_fixture(profile);
+                    let budget_ms = if late {
+                        FIXED_POWER_RECEIPT_TEST_BUDGET_MS
+                    } else {
+                        FIXED_POWER_CONTENTION_TEST_BUDGET_MS
+                    };
+                    let (runtime, reaper, object, request) =
+                        fixed_power_reaper_fixture(profile, budget_ms);
                     let frontend = FrontendRuntimeId(1);
                     let old = reaper.reserve_replacement(frontend, kind, 0).unwrap();
                     let authority = runtime
@@ -10183,6 +10242,8 @@ mod scan_contract_tests {
                         let (entered_tx, entered_rx) = mpsc::channel();
                         let (proceed_tx, proceed_rx) = mpsc::channel();
                         let release_reaper = reaper.clone();
+                        let (contended_tx, contended_rx) = mpsc::channel();
+                        let started = Instant::now();
                         let caller = scope.spawn(|| {
                             crate::registry::AFTER_LNB_PHYSICAL_IO.with(|slot| {
                                 *slot.borrow_mut() = Some(Box::new(move || {
@@ -10192,7 +10253,12 @@ mod scan_contract_tests {
                             crate::frontend_ops::FIXED_POWER_BEFORE_REVALIDATION.with(|slot| {
                                 *slot.borrow_mut() = Some(Box::new(move || {
                                     entered_tx.send(()).unwrap();
-                                    proceed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                    proceed_rx.recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT).unwrap();
+                                    if !late && lock != 3 {
+                                        maleicacid_tuner_hal2_control_core::on_reaper_wait_contended_for_test(
+                                            move || contended_tx.send(()).unwrap(),
+                                        );
+                                    }
                                 }));
                             });
                             FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
@@ -10202,7 +10268,9 @@ mod scan_contract_tests {
                                 scan.as_ref(),
                             )
                         });
-                        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        entered_rx
+                            .recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT)
+                            .unwrap();
                         if lock == 3 {
                             let newer = reaper.reserve_replacement(frontend, kind, 1).unwrap();
                             proceed_tx.send(()).unwrap();
@@ -10216,7 +10284,9 @@ mod scan_contract_tests {
                         let holder = scope.spawn(|| {
                             let hold = move || {
                                 held_tx.send(()).unwrap();
-                                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                release_rx
+                                    .recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT)
+                                    .unwrap();
                             };
                             match lock {
                                 0 | 4 => reaper
@@ -10235,21 +10305,15 @@ mod scan_contract_tests {
                                     .unwrap(),
                             }
                         });
-                        held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        held_rx.recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT).unwrap();
                         proceed_tx.send(()).unwrap();
-                        if !late {
-                            let release = release_tx.clone();
-                            scope.spawn(move || {
-                                std::thread::sleep(Duration::from_millis(10));
-                                release.send(()).unwrap();
-                            });
-                        }
-                        let result = caller.join().unwrap();
-                        if late {
-                            release_tx.send(()).unwrap();
-                        }
-                        holder.join().unwrap();
-                        result
+                        finish_reaper_contention_test(
+                            caller,
+                            holder,
+                            release_tx,
+                            contended_rx,
+                            (!late).then_some(started + Duration::from_millis(budget_ms)),
+                        )
                     });
                     verify_fixed_power_reaper_result(
                         &runtime,
@@ -10269,8 +10333,15 @@ mod scan_contract_tests {
         use crate::registry::LnbRegistryProfile;
         for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
             for (terminal, late) in [(false, false), (false, true), (true, false), (true, true)] {
-                let (runtime, reaper, object, _) =
-                    fixed_power_reaper_fixture(LnbRegistryProfile::NoPower);
+                let budget_ms = if late {
+                    0
+                } else {
+                    FIXED_POWER_CONTENTION_TEST_BUDGET_MS
+                };
+                let (runtime, reaper, object, _) = fixed_power_reaper_fixture(
+                    LnbRegistryProfile::NoPower,
+                    FIXED_POWER_CONTENTION_TEST_BUDGET_MS,
+                );
                 let frontend = FrontendRuntimeId(1);
                 // 直前の回収が確定済みでも、初回照会が競合している間はその時刻証跡を発行できない。
                 let old = reaper.reserve_replacement(frontend, kind, 0).unwrap();
@@ -10278,7 +10349,7 @@ mod scan_contract_tests {
                 runtime
                     .lock()
                     .unwrap()
-                    .set_worker_reaper_deadline_for_test(if late { 0 } else { 100 });
+                    .set_worker_reaper_deadline_for_test(budget_ms);
                 std::thread::scope(|scope| {
                     let (held_tx, held_rx) = mpsc::channel();
                     let (release_tx, release_rx) = mpsc::channel();
@@ -10287,32 +10358,42 @@ mod scan_contract_tests {
                             .runtime
                             .with_reaper_state_lock_for_test(terminal, move || {
                                 held_tx.send(()).unwrap();
-                                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                release_rx
+                                    .recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT)
+                                    .unwrap();
                             })
                             .unwrap();
                     });
-                    held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                    if !late {
-                        let release = release_tx.clone();
-                        scope.spawn(move || {
-                            std::thread::sleep(Duration::from_millis(10));
-                            release.send(()).unwrap();
-                        });
-                    }
-                    let result = wait_for_frontend_reaper_release(
-                        &runtime,
-                        &reaper,
-                        runtime.lock().unwrap(),
-                        object.object_id(),
-                        object.generation(),
-                        frontend,
+                    held_rx.recv_timeout(FIXED_POWER_TEST_SYNC_TIMEOUT).unwrap();
+                    let (contended_tx, contended_rx) = mpsc::channel();
+                    let started = Instant::now();
+                    let caller = scope.spawn(|| {
+                        if !late {
+                            maleicacid_tuner_hal2_control_core::on_reaper_wait_contended_for_test(
+                                move || contended_tx.send(()).unwrap(),
+                            );
+                        }
+                        wait_for_frontend_reaper_release(
+                            &runtime,
+                            &reaper,
+                            runtime.lock().unwrap(),
+                            object.object_id(),
+                            object.generation(),
+                            frontend,
+                        )
+                        .map(|_| ())
+                    });
+                    let result = finish_reaper_contention_test(
+                        caller,
+                        holder,
+                        release_tx,
+                        contended_rx,
+                        (!late).then_some(started + Duration::from_millis(budget_ms)),
                     );
                     assert_eq!(result.is_ok(), !late);
-                    drop(result);
                     if late {
-                        release_tx.send(()).unwrap();
+                        assert!(matches!(result, Err(HalError::CleanupFailed { .. })));
                     }
-                    holder.join().unwrap();
                 });
                 assert!(!reaper.has_pending_frontend(frontend).unwrap());
                 assert_eq!(

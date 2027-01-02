@@ -1616,11 +1616,21 @@ where
 std::thread_local! {
     static REGISTERED_REAPER_WAIT_CONTENDED_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static REAPER_WAIT_CONTENDED_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(feature = "test-reaper-state-lock")]
 pub fn on_registered_reaper_wait_contended_for_test(action: impl FnOnce() + 'static) {
     REGISTERED_REAPER_WAIT_CONTENDED_FOR_TEST.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(action));
+    });
+}
+
+// 実際に競合を観測してからロックを解放する試験用の一回限りの同期入口。
+#[cfg(feature = "test-reaper-state-lock")]
+pub fn on_reaper_wait_contended_for_test(action: impl FnOnce() + 'static) {
+    REAPER_WAIT_CONTENDED_FOR_TEST.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(action));
     });
 }
@@ -1775,7 +1785,14 @@ impl WorkerRuntime<()> {
                     return Ok(released <= deadline);
                 }
                 WorkerReaperRelease::Pending => pending_observed = true,
-                WorkerReaperRelease::Contended => {}
+                WorkerReaperRelease::Contended => {
+                    #[cfg(feature = "test-reaper-state-lock")]
+                    if let Some(action) =
+                        REAPER_WAIT_CONTENDED_FOR_TEST.with(|slot| slot.borrow_mut().take())
+                    {
+                        action();
+                    }
+                }
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
