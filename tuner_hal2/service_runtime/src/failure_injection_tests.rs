@@ -53,6 +53,18 @@ fn runtime_poison_latches_critical_state_and_keeps_diagnostics_readable() {
         })
     ));
     assert_eq!(failure_state.snapshot().runtime_lock_poison_count, 3);
+    assert!(matches!(
+        TunerServiceRuntime::lock_shared_by(
+            &runtime,
+            std::time::Instant::now(),
+            "deadline retry",
+            "cleanup"
+        ),
+        Err(HalError::ServiceRuntimeLockPoisoned {
+            operation: "deadline retry"
+        })
+    ));
+    assert_eq!(failure_state.snapshot().runtime_lock_poison_count, 4);
 }
 
 #[test]

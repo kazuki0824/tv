@@ -2219,6 +2219,39 @@ impl TunerServiceRuntime {
         }
     }
 
+    /// 回収の共通期限で状態ロックの再取得を試行し、取得待ちで期限を延長しない。
+    /// 既に取得可能なら最終照会後も追加の待機なしで検証できる。
+    pub fn lock_shared_by<'a>(
+        runtime: &'a Mutex<Self>,
+        deadline: std::time::Instant,
+        operation: &'static str,
+        cleanup_operation: &'static str,
+    ) -> Result<std::sync::MutexGuard<'a, Self>, HalError> {
+        if let Some(guard) = Self::try_lock_shared(runtime, operation)? {
+            return Ok(guard);
+        }
+        let mut acquired = None;
+        if !crate::WorkerRuntime::wait_for_reaper_release(deadline, || {
+            acquired = Self::try_lock_shared(runtime, operation)?;
+            Ok(if acquired.is_some() {
+                crate::WorkerReaperRelease::Released(Some(std::time::Instant::now()))
+            } else {
+                crate::WorkerReaperRelease::Contended
+            })
+        })? {
+            return Err(HalError::cleanup_failed(
+                cleanup_operation,
+                "runtimeを期限内に再取得できませんでした",
+            ));
+        }
+        acquired.ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "runtimeの再取得に成功しましたがguardがありません",
+            )
+        })
+    }
+
     fn runtime_lock_poisoned(
         poisoned: std::sync::PoisonError<std::sync::MutexGuard<'_, Self>>,
         operation: &'static str,

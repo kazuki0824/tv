@@ -266,6 +266,8 @@ A/B/Cの分類と`Txn` / `UseCase` / `Context`の命名判定は別である。B
 
 ##### 共通の失敗伝達とワーカー管理の実装位置
 
+回収期限を共有するFrontend再検証と公開DVR closeの通知停止前検証は、状態ロック所有者の`TunerServiceRuntime::lock_shared_by`に接続する。同入口は`try_lock_shared`と既存の`WorkerRuntime::wait_for_reaper_release`を使用し、監督・回収期限の第二正本を持たない。DVR隔離時の停止照会と回収完了票照会は`dvr_callback_delivery.rs::finish_dvr_status_notifier_cleanup`へ接続し、確認不能の競合をSupervisorが引き受けた回収義務とは区別する。
+
 機器要求の開始は`FrontendTxn::prepare_backend_submit`から`FrontendWorkerRegistry::prepare_backend_submit`へ接続し、未完後片付け値は既存`WorkerRuntimeCleanup`へ保持する。実行権限のworkerへの移管・消費、開始阻止条件、移管失敗・結果不明時の扱いは`../TUNER_HAL_DESIGN_JA.md`の`WorkerRuntime`契約を正とする。投入準備時だけ`FrontendWorkerPreparedSubmitTicket`を発行し、worker開始と同期補助経路の`submit_until`をこの型に限定する。準備票は初回発行済みの実行権限を直接保持し、発行失敗は準備の戻り値に返す。通常停止・投入期限超過後は回収専用の`FrontendWorkerStopTicket`を発行し、再投入に使用しない。`backend_worker.rs::FrontendBackendSubmitTicket`は当該実行区間内の非公開実装値としてcrate外へ公開しない。
 
 非同期tuneのsubmit失敗記録は`FrontendTxn::record_frontend_backend_activation_failure_after_commit_context`で世代を照合する。旧世代は`FrontendRuntime::record_completed_backend_submit_failure`へ渡し、現世代のactivation状態変更入口へ渡さない。worker terminal resultは既存`backend_submit_terminal_result`でrollback/記録の実結果とoperation失敗を分離する。論理契約は`../TUNER_HAL_DESIGN_JA.md`の0-S-4を正とする。

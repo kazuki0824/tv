@@ -12,7 +12,7 @@ use crate::cleanup_execution::{
 use crate::diagnostics::WorkerFailureCategory;
 use crate::worker_failure_classifier::WorkerFailureClassifier;
 use crate::worker_runtime::{
-    WorkerReaperRelease, WorkerRuntime, WorkerRuntimeReaperGroupUpdate, WorkerRuntimeReaperQueue,
+    WorkerRuntime, WorkerRuntimeReaperGroupUpdate, WorkerRuntimeReaperQueue,
     WorkerRuntimeReaperReservation,
 };
 use crate::{
@@ -5696,38 +5696,6 @@ fn finish_committed_tune_replacement(
     )
 }
 
-// 予約解放後も同じ期限でruntime再取得を試行し、取得待ちで延長しない。
-fn lock_runtime_by<'a>(
-    runtime: &'a SharedRuntime,
-    deadline: Instant,
-    poison_context: &'static str,
-) -> Result<MutexGuard<'a, TunerServiceRuntime>, HalError> {
-    // 期限内に解放済みの予約を最終照会で確認した後は、待たずに再検証できる。
-    if let Some(guard) = TunerServiceRuntime::try_lock_shared(runtime, poison_context)? {
-        return Ok(guard);
-    }
-    let mut acquired = None;
-    if !WorkerRuntime::wait_for_reaper_release(deadline, || {
-        acquired = TunerServiceRuntime::try_lock_shared(runtime, poison_context)?;
-        Ok(if acquired.is_some() {
-            WorkerReaperRelease::Released(Some(Instant::now()))
-        } else {
-            WorkerReaperRelease::Contended
-        })
-    })? {
-        return Err(HalError::cleanup_failed(
-            "frontend worker reaperの受付",
-            "runtimeを期限内に再取得できませんでした",
-        ));
-    }
-    acquired.ok_or_else(|| {
-        HalError::internal(
-            HalInternalKind::InvariantViolation,
-            "runtimeの再取得に成功しましたがguardがありません",
-        )
-    })
-}
-
 pub(crate) fn wait_for_frontend_reaper_release<'a>(
     runtime: &'a SharedRuntime,
     reaper: &FrontendWorkerReaperHandle,
@@ -5743,10 +5711,11 @@ pub(crate) fn wait_for_frontend_reaper_release<'a>(
         })?;
         drop(guard);
         reaper.wait_until_frontend_released(frontend_id, deadline)?;
-        guard = lock_runtime_by(
+        guard = TunerServiceRuntime::lock_shared_by(
             runtime,
             deadline,
             "frontend reaper受付待機後にservice runtime lockが汚染されています",
+            "frontend worker reaperの受付",
         )?;
         let revalidated_frontend_id =
             resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
@@ -7499,10 +7468,11 @@ fn close_frontend_workers_and_live_data_with_sink(
     reaper.wait_until_frontend_released(frontend_id, deadline)?;
     let sink = cleanup_diagnostic_sink?;
     let (generation, tickets) = {
-        let mut guard = lock_runtime_by(
+        let mut guard = TunerServiceRuntime::lock_shared_by(
             &runtime,
             deadline,
             "service runtime lock poisoned while preparing frontend close reaping",
+            "frontend worker reaperの受付",
         )?;
         let cancel_scan_generation = {
             let query = guard.query();
@@ -9745,12 +9715,23 @@ mod scan_contract_tests {
         let deadline = Instant::now() - Duration::from_millis(1);
         let held = runtime.lock().unwrap();
         assert!(matches!(
-            lock_runtime_by(&runtime, deadline, "再検証期限試験"),
+            TunerServiceRuntime::lock_shared_by(
+                &runtime,
+                deadline,
+                "再検証期限試験",
+                "frontend worker reaperの受付"
+            ),
             Err(HalError::CleanupFailed { .. })
         ));
         drop(held);
         // 最終照会で期限内の完了を確認した後は、再検証のための待機は追加しない。
-        assert!(lock_runtime_by(&runtime, deadline, "再検証期限試験").is_ok());
+        assert!(TunerServiceRuntime::lock_shared_by(
+            &runtime,
+            deadline,
+            "再検証期限試験",
+            "frontend worker reaperの受付"
+        )
+        .is_ok());
     }
 
     #[test]

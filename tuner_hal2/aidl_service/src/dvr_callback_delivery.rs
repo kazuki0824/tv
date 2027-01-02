@@ -1260,40 +1260,50 @@ pub(crate) fn finish_dvr_status_notifier_cleanup(
     command: &ObjectArtifactCleanupCommand,
     wait_deadline: Option<Instant>,
 ) -> Result<(), HalError> {
-    let mut disposition = None;
-    let mut observe = || {
-        disposition = context
+    finish_dvr_status_notifier_cleanup_with(&context.runtime(), command, wait_deadline, || {
+        context
             .dvr_status_notifier_supervisor()
-            .signal_stop(handle, true)?;
-        let Some(observed_disposition) = disposition else {
-            return Ok(WorkerReaperRelease::Contended);
+            .signal_stop(handle, true)
+    })
+}
+
+fn finish_dvr_status_notifier_cleanup_with(
+    runtime: &SharedTunerRuntime,
+    command: &ObjectArtifactCleanupCommand,
+    wait_deadline: Option<Instant>,
+    mut signal_stop: impl FnMut() -> Result<Option<DvrStatusNotifierStopDisposition>, HalError>,
+) -> Result<(), HalError> {
+    let mut observe = || {
+        let Some(disposition) = signal_stop()? else {
+            return Ok((WorkerReaperRelease::Contended, None));
         };
-        let runtime = context.runtime();
         let Some(runtime) =
-            TunerServiceRuntime::try_lock_shared(&runtime, "DVR通知worker回収完了確認")?
+            TunerServiceRuntime::try_lock_shared(runtime, "DVR通知worker回収完了確認")?
         else {
-            return Ok(
-                if observed_disposition == DvrStatusNotifierStopDisposition::Complete {
-                    WorkerReaperRelease::Contended
-                } else {
-                    WorkerReaperRelease::Pending
-                },
-            );
+            let release = if disposition == DvrStatusNotifierStopDisposition::Complete {
+                WorkerReaperRelease::Contended
+            } else {
+                WorkerReaperRelease::Pending
+            };
+            return Ok((release, Some(disposition)));
         };
         let release = command
             .dvr_notifier_cleanup_release(&runtime)
             .map_err(ObjectCloseCleanupFailure::into_error)?;
         // supervisorがjobを取り出した後も、実joinの完了票を受理するまで未完。
-        Ok(
-            if disposition != Some(DvrStatusNotifierStopDisposition::Complete) {
+        Ok((
+            if disposition != DvrStatusNotifierStopDisposition::Complete {
                 WorkerReaperRelease::Pending
             } else {
                 release
             },
-        )
+            Some(disposition),
+        ))
     };
     if let Some(deadline) = wait_deadline {
-        if WorkerRuntime::wait_for_reaper_release(deadline, observe)? {
+        if WorkerRuntime::wait_for_reaper_release(deadline, || {
+            observe().map(|(release, _)| release)
+        })? {
             return Ok(());
         }
         return Err(HalError::cleanup_failed(
@@ -1301,18 +1311,33 @@ pub(crate) fn finish_dvr_status_notifier_cleanup(
             "設定されたワーカー回収期限までに回収完了票を受理できませんでした",
         ));
     }
-    // 自律retry・隔離では自分の回収処理を待機しない。
-    if matches!(observe()?, WorkerReaperRelease::Released(_)) {
-        return Ok(());
-    }
-    match disposition {
-        Some(DvrStatusNotifierStopDisposition::StartPending) => Err(HalError::cleanup_failed(
+    // 自律retry・隔離では同期待機しない。監督への移管、または取得済み回収票の
+    // 実join完了待ちを確認できた場合だけExecutingを返す。
+    match observe()? {
+        (WorkerReaperRelease::Released(_), _) => Ok(()),
+        (WorkerReaperRelease::Contended, _) => Err(HalError::cleanup_failed(
             "DVR状態通知ワーカーの後片付け",
-            "ワーカー開始処理の完了待ちです",
+            "状態ロックの競合により停止または回収完了票を確認できませんでした",
         )),
-        _ => Err(HalError::WorkerCleanupFailed {
+        (WorkerReaperRelease::Pending, Some(DvrStatusNotifierStopDisposition::StartPending)) => {
+            Err(HalError::cleanup_failed(
+                "DVR状態通知ワーカーの後片付け",
+                "ワーカー開始処理の完了待ちです",
+            ))
+        }
+        (
+            WorkerReaperRelease::Pending,
+            Some(
+                DvrStatusNotifierStopDisposition::Complete
+                | DvrStatusNotifierStopDisposition::ReaperPending,
+            ),
+        ) => Err(HalError::WorkerCleanupFailed {
             kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Executing,
         }),
+        (WorkerReaperRelease::Pending, None) => Err(HalError::internal(
+            HalInternalKind::InvariantViolation,
+            "停止状態を確認せずにDVR通知ワーカーの未回収を報告しました",
+        )),
     }
 }
 
@@ -1352,6 +1377,13 @@ mod tests {
         AidlApi, AidlMethodCall, AidlObjectKind, DvrConfigureKind, DvrConfigureRequest,
         DvrDataFormat, DvrOpenKind, OpenDvrRequest,
     };
+    use maleicacid_tuner_hal2_service_runtime::{
+        quarantine_object_drop_leak_use_case, AidlObjectCleanupDisposition,
+        ObjectArtifactCleanupCommand, ObjectArtifactCleanupExecutor, ObjectCloseCleanupFailure,
+        ObjectCloseRuntimeExecutor, ObjectDomainCleanupCommand, ObjectDomainCleanupExecutor,
+        ObjectRuntimeCleanupCommand,
+    };
+
     use maleicacid_tuner_hal2_service_runtime::ObjectMethodUseCase;
     use maleicacid_tuner_hal2_service_runtime::RootOpenRequest;
     use std::sync::{
@@ -1625,71 +1657,151 @@ mod tests {
         assert!(!failure_state.snapshot().service_critical);
     }
 
+    struct RuntimeExecutor<'a>(&'a SharedTunerRuntime);
+    impl ObjectCloseRuntimeExecutor for RuntimeExecutor<'_> {
+        fn execute_runtime_cleanup(
+            &mut self,
+            command: ObjectRuntimeCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            command.execute(&mut self.0.lock().unwrap())
+        }
+    }
+    struct NoDomainCleanup;
+    impl ObjectDomainCleanupExecutor for NoDomainCleanup {
+        fn execute_frontend_cleanup(
+            &mut self,
+            _: ObjectDomainCleanupCommand,
+        ) -> Result<(), HalError> {
+            panic!("Frontendを使用していません")
+        }
+
+        fn execute_lnb_cleanup(&mut self, _: ObjectDomainCleanupCommand) -> Result<(), HalError> {
+            panic!("LNBを使用していません")
+        }
+
+        fn execute_lnb_drop_leak_record(
+            &mut self,
+            _: ObjectDomainCleanupCommand,
+        ) -> Result<(), HalError> {
+            panic!("LNBを使用していません")
+        }
+    }
+
+    struct TestNotifierExecutor<F>(F);
+    impl<F: FnMut(ObjectArtifactCleanupCommand) -> Result<(), ObjectCloseCleanupFailure>>
+        ObjectArtifactCleanupExecutor for TestNotifierExecutor<F>
+    {
+        fn execute_callback_cleanup(
+            &mut self,
+            _: ObjectArtifactCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            panic!("callbackを登録していません")
+        }
+
+        fn execute_dvr_status_notifier_cleanup(
+            &mut self,
+            command: ObjectArtifactCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            (self.0)(command)
+        }
+    }
+
+    #[test]
+    fn zero_notifier_registration_is_not_supervisor_transfer_on_contention() {
+        use maleicacid_tuner_hal2_service_runtime::drop_leak_cleanup_supervised_targets;
+        use std::sync::mpsc::channel;
+        for kind in [DvrOpenKind::Playback, DvrOpenKind::Record] {
+            for parent in [false, true] {
+                for contention in [0, 1, 2] {
+                    let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                    let entry = runtime
+                        .lock()
+                        .unwrap()
+                        .root_open_txn()
+                        .open_root_object(RootOpenRequest::Demux)
+                        .unwrap()
+                        .0;
+                    let demux = AidlObjectHandle::new(
+                        AidlObjectKind::Demux,
+                        entry.object_id(),
+                        entry.generation(),
+                    );
+                    let dvr = open_dvr_for_test(&runtime, demux, kind);
+                    let target = if parent { demux } else { dvr };
+                    let maleicacid_tuner_hal2_service_runtime::ObjectDropLeakQuarantineStart::Prepared(plan) =
+                        quarantine_object_drop_leak_use_case(&mut runtime.lock().unwrap(), target.object_id(), target.generation()).unwrap()
+                    else { panic!("隔離planを準備できません") };
+                    let report = plan.execute_terminalization_report_with_executor(
+                        &mut RuntimeExecutor(&runtime),
+                        &mut NoDomainCleanup,
+                        &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
+                            assert!(matches!(
+                                command.dvr_notifier_cleanup_release(&runtime.lock().unwrap()),
+                                Ok(WorkerReaperRelease::Released(_))
+                            ));
+                            let call = || {
+                                finish_dvr_status_notifier_cleanup_with(
+                                    &runtime,
+                                    &command,
+                                    None,
+                                    || {
+                                        Ok(if contention == 1 {
+                                            None
+                                        } else {
+                                            Some(DvrStatusNotifierStopDisposition::Complete)
+                                        })
+                                    },
+                                )
+                            };
+                            let result = if contention == 2 {
+                                std::thread::scope(|scope| {
+                                    let (held_tx, held_rx) = channel();
+                                    let (release_tx, release_rx) = channel();
+                                    let runtime = &runtime;
+                                    let holder = scope.spawn(move || {
+                                        let _guard = runtime.lock().unwrap();
+                                        held_tx.send(()).unwrap();
+                                        release_rx.recv_timeout(Duration::from_secs(2)).is_ok()
+                                    });
+                                    held_rx.recv().unwrap();
+                                    let result = call();
+                                    let _ = release_tx.send(());
+                                    assert!(holder.join().unwrap());
+                                    result
+                                })
+                            } else {
+                                call()
+                            };
+                            result.map_err(|error| {
+                                ObjectCloseCleanupFailure::new(command.step(), error)
+                            })
+                        }),
+                    );
+                    // 登録のない世代から実join完了票が到着することはない。
+                    assert!(drop_leak_cleanup_supervised_targets(report.report()).is_none());
+                    let result = report.finish(&mut runtime.lock().unwrap());
+                    if contention == 0 {
+                        assert!(matches!(result, Ok(false)));
+                    } else {
+                        assert!(result.is_err());
+                    }
+                    assert_ne!(
+                        maleicacid_tuner_hal2_service_runtime::aidl_object_cleanup_disposition(
+                            &runtime.lock().unwrap(),
+                            target.object_id(),
+                            target.generation(),
+                            target.object_kind()
+                        )
+                        .unwrap(),
+                        AidlObjectCleanupDisposition::QuarantineSupervised
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn partial_notifier_join_keeps_quarantine_without_cleanup_failure_diagnostic() {
-        use maleicacid_tuner_hal2_common::WorkerCleanupFailureKind;
-        use maleicacid_tuner_hal2_service_runtime::{
-            quarantine_object_drop_leak_use_case, AidlObjectCleanupDisposition,
-            ObjectArtifactCleanupCommand, ObjectArtifactCleanupExecutor, ObjectCloseCleanupFailure,
-            ObjectCloseRuntimeExecutor, ObjectDomainCleanupCommand, ObjectDomainCleanupExecutor,
-            ObjectRuntimeCleanupCommand,
-        };
-
-        // 物理joinの順序だけを制御し、隔離の正本とjoin後処理は製品入口を使う。
-        struct RuntimeExecutor<'a>(&'a SharedTunerRuntime);
-        impl ObjectCloseRuntimeExecutor for RuntimeExecutor<'_> {
-            fn execute_runtime_cleanup(
-                &mut self,
-                command: ObjectRuntimeCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                command.execute(&mut self.0.lock().unwrap())
-            }
-        }
-        struct PendingNotifiers;
-        impl ObjectArtifactCleanupExecutor for PendingNotifiers {
-            fn execute_callback_cleanup(
-                &mut self,
-                _: ObjectArtifactCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                panic!("callbackを登録していません")
-            }
-
-            fn execute_dvr_status_notifier_cleanup(
-                &mut self,
-                command: ObjectArtifactCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                Err(ObjectCloseCleanupFailure::new(
-                    command.step(),
-                    HalError::WorkerCleanupFailed {
-                        kind: WorkerCleanupFailureKind::Executing,
-                    },
-                ))
-            }
-        }
-        struct NoDomainCleanup;
-        impl ObjectDomainCleanupExecutor for NoDomainCleanup {
-            fn execute_frontend_cleanup(
-                &mut self,
-                _: ObjectDomainCleanupCommand,
-            ) -> Result<(), HalError> {
-                panic!("Frontendを使用していません")
-            }
-
-            fn execute_lnb_cleanup(
-                &mut self,
-                _: ObjectDomainCleanupCommand,
-            ) -> Result<(), HalError> {
-                panic!("LNBを使用していません")
-            }
-
-            fn execute_lnb_drop_leak_record(
-                &mut self,
-                _: ObjectDomainCleanupCommand,
-            ) -> Result<(), HalError> {
-                panic!("LNBを使用していません")
-            }
-        }
-
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         let context = crate::service_context::AidlServiceContext::from_shared_runtime_for_test(
             runtime.clone(),
@@ -1737,7 +1849,15 @@ mod tests {
         let report = plan.execute_terminalization_report_with_executor(
             &mut RuntimeExecutor(&runtime),
             &mut NoDomainCleanup,
-            &mut PendingNotifiers,
+            &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
+                let handle = AidlObjectHandle::new(
+                    command.object_kind(),
+                    command.object_id(),
+                    command.generation(),
+                );
+                finish_dvr_status_notifier_cleanup(&context, handle, &command, None)
+                    .map_err(|error| ObjectCloseCleanupFailure::new(command.step(), error))
+            }),
         );
         assert!(report.finish(&mut runtime.lock().unwrap()).unwrap());
 
