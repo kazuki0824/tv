@@ -2624,11 +2624,16 @@ pub(crate) fn close_empty_demux_for_frontend_test(
     .unwrap();
     assert!(attempt.artifact_cleanup_commands.is_empty());
     assert!(attempt.domain_cleanup_command.is_none());
-    unregister_public_runtime_entries(
-        runtime,
-        &attempt.cascade_entries,
-        ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister,
+    ObjectRuntimeCleanupCommand::new(
+        attempt.cascade_entries.clone(),
+        ObjectCleanupExecutionFence::new(
+            runtime.object_table(),
+            attempt.completion.object_id,
+            attempt.completion.generation,
+            Some(attempt.completion.key),
+        ),
     )
+    .execute(runtime)
     .unwrap();
     finish_simulated_close(runtime, attempt.completion, Ok(())).unwrap();
 }
