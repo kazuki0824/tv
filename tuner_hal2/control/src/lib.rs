@@ -1528,9 +1528,12 @@ where
     pub fn begin_release_wait<const N: usize>(
         &self,
         keys: [&K; N],
-    ) -> Result<WorkerReaperReleaseWait<'_, K, V, N>, maleicacid_tuner_hal2_common::HalError> {
+    ) -> Result<WorkerReaperReleaseWait<K, V, N>, maleicacid_tuner_hal2_common::HalError> {
         let mut wait = WorkerReaperReleaseWait {
-            pending: self,
+            pending: Self {
+                group_id: None,
+                ..self.clone()
+            },
             keys: keys.map(Clone::clone),
             active: std::sync::Arc::new(()),
             registered: false,
@@ -1611,15 +1614,15 @@ where
 
 /// 最初に保留を確認した呼出しの解放観測票。予約変更権限は持たない。
 #[must_use]
-pub struct WorkerReaperReleaseWait<'a, K, V, const N: usize> {
-    pending: &'a WorkerRuntimeReaperPending<K, V>,
+pub struct WorkerReaperReleaseWait<K, V, const N: usize> {
+    pending: WorkerRuntimeReaperPending<K, V>,
     keys: [K; N],
     active: std::sync::Arc<()>,
     registered: bool,
     initial: WorkerReaperRelease,
 }
 
-impl<K: Ord + Clone, V: Clone, const N: usize> WorkerReaperReleaseWait<'_, K, V, N> {
+impl<K: Ord + Clone, V: Clone, const N: usize> WorkerReaperReleaseWait<K, V, N> {
     fn observe(&mut self) -> Result<WorkerReaperRelease, maleicacid_tuner_hal2_common::HalError> {
         let Some(mut state) = self.pending.try_lock_state()? else {
             return Ok(WorkerReaperRelease::Contended);
@@ -2326,10 +2329,19 @@ where
         self.pending.try_any_pending(keys)
     }
 
+    #[cfg(feature = "test-reaper-state-lock")]
+    pub fn with_pending_state_lock_for_test<T>(
+        &self,
+        action: impl FnOnce() -> T,
+    ) -> Result<T, maleicacid_tuner_hal2_common::HalError> {
+        let _guard = self.pending.lock_state()?;
+        Ok(action())
+    }
+
     pub fn begin_release_wait<const N: usize>(
         &self,
         keys: [&K; N],
-    ) -> Result<WorkerReaperReleaseWait<'_, K, V, N>, maleicacid_tuner_hal2_common::HalError> {
+    ) -> Result<WorkerReaperReleaseWait<K, V, N>, maleicacid_tuner_hal2_common::HalError> {
         self.pending.begin_release_wait(keys)
     }
 

@@ -4,7 +4,7 @@ use crate::frontend_worker_termination_use_case::FrontendWorkerTerminationUseCas
 use crate::frontend_worker_txn::{
     record_deferred_fixed_power_release, record_frontend_worker_terminal_failure,
     start_frontend_backend_scan_session_worker, start_frontend_backend_tune_worker,
-    stop_frontend_scan_object, stop_frontend_tune_object, wait_for_frontend_reaper_release,
+    stop_frontend_scan_object, stop_frontend_tune_object, FrontendReaperReleaseWait,
     FrontendScanNotification, FrontendScanNotifier, FrontendTuneNotification, FrontendTuneNotifier,
     SharedFrontendWorkerCleanupDiagnostics,
 };
@@ -38,6 +38,8 @@ thread_local! {
     pub(crate) static FIXED_POWER_AFTER_BEGIN_SETTLEMENT: std::cell::RefCell<
         Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
+    pub(crate) static FIXED_POWER_BEFORE_REVALIDATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
 }
 
 pub type SharedFrontendRuntime = std::sync::Arc<std::sync::Mutex<TunerServiceRuntime>>;
@@ -280,6 +282,15 @@ impl FrontendFixedPowerPreparation {
             reservation,
         })
     }
+}
+
+enum FrontendFixedPowerAttempt {
+    Ready(FrontendFixedPowerPreparation, std::time::Instant),
+    Waiting {
+        wait: FrontendReaperReleaseWait,
+        deadline: std::time::Instant,
+    },
+    Contended,
 }
 
 enum FixedPowerRelease {
@@ -747,12 +758,25 @@ impl FrontendTuneScanTxn {
             (frontend_id, lnb_id, authority)
         };
 
-        let attempt = |permit: crate::registry::LnbPhysicalIoPermit<'_>| {
-            let (prepared, newly_retained) = {
-                let mut guard = TunerServiceRuntime::lock_shared(
-                    runtime.as_ref(),
-                    "固定給電の準備中にservice runtimeのロックが汚染されました",
-                )?;
+        let attempt = |permit: crate::registry::LnbPhysicalIoPermit<'_>,
+                       retry: bool,
+                       deadline: Option<std::time::Instant>| {
+            let (prepared, newly_retained, admitted_at) = {
+                let mut guard = if retry {
+                    let Some(guard) = TunerServiceRuntime::try_lock_shared(
+                        runtime.as_ref(),
+                        "固定給電の準備中にservice runtimeのロックが汚染されました",
+                    )?
+                    else {
+                        return Ok(FrontendFixedPowerAttempt::Contended);
+                    };
+                    guard
+                } else {
+                    TunerServiceRuntime::lock_shared(
+                        runtime.as_ref(),
+                        "固定給電の準備中にservice runtimeのロックが汚染されました",
+                    )?
+                };
                 let current = guard
                     .query()
                     .frontend_entry_for_aidl_object(object_id, object_generation)?;
@@ -772,20 +796,45 @@ impl FrontendTuneScanTxn {
                         .frontend_runtime(frontend_id)?
                         .is_locked_scan_continuation(request)
                     {
-                        return Ok(Some(FrontendFixedPowerPreparation::LockedScanContinuation));
+                        let admitted_at = std::time::Instant::now();
+                        if deadline.is_some_and(|deadline| admitted_at > deadline) {
+                            return Ok(FrontendFixedPowerAttempt::Contended);
+                        }
+                        return Ok(FrontendFixedPowerAttempt::Ready(
+                            FrontendFixedPowerPreparation::LockedScanContinuation,
+                            admitted_at,
+                        ));
                     }
                 }
                 // 旧workerの回収待機に先行して新規leaseを取得すると、begin失敗時の
                 // 解放が旧workerの回収義務に阻まれる。既存leaseはその回収元で処理する。
-                if guard
-                    .registry()
-                    .frontend_fixed_power_lnb(frontend_id)
-                    .is_none()
+                if retry
+                    || guard
+                        .registry()
+                        .frontend_fixed_power_lnb(frontend_id)
+                        .is_none()
                 {
                     if let Some(reaper) = guard.frontend_worker_reaper_handle() {
-                        if reaper.try_has_pending_frontend(frontend_id)? != Some(false) {
-                            return Ok(None);
+                        if retry {
+                            match reaper.try_has_pending_frontend(frontend_id)? {
+                                None => return Ok(FrontendFixedPowerAttempt::Contended),
+                                Some(true) => return Err(HalError::cleanup_failed(
+                                    "frontend worker reaperの受付",
+                                    "runtime再取得中に新しいfrontend reaper ownershipが開始されました",
+                                )),
+                                Some(false) => {}
+                            }
+                        } else if let Some((wait, deadline)) = reaper.begin_release_wait(
+                            frontend_id,
+                            guard.capability_snapshot().worker_reaper_deadline_ms,
+                        )? {
+                            return Ok(FrontendFixedPowerAttempt::Waiting { wait, deadline });
                         }
+                    } else if retry {
+                        return Err(HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "frontend worker reaper is missing",
+                        ));
                     }
                 }
                 if guard
@@ -803,6 +852,10 @@ impl FrontendTuneScanTxn {
                         "frontend fixed-power rail changed before lease acquisition",
                     ));
                 }
+                let admitted_at = std::time::Instant::now();
+                if deadline.is_some_and(|deadline| admitted_at > deadline) {
+                    return Ok(FrontendFixedPowerAttempt::Contended);
+                }
                 let newly_retained = guard
                     .registry_mut()
                     .retain_frontend_fixed_power_lease(frontend_id, lnb_id)?;
@@ -818,10 +871,10 @@ impl FrontendTuneScanTxn {
                     let reservation = guard
                         .registry_mut()
                         .reserve_fixed_power_begin(frontend_id)?;
-                    return Ok(Some(FrontendFixedPowerPreparation::reserved(
-                        runtime,
-                        reservation,
-                    )));
+                    return Ok(FrontendFixedPowerAttempt::Ready(
+                        FrontendFixedPowerPreparation::reserved(runtime, reservation),
+                        admitted_at,
+                    ));
                 }
                 if guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
                     lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Closed
@@ -853,7 +906,7 @@ impl FrontendTuneScanTxn {
                         ));
                     }
                 };
-                (prepared, newly_retained)
+                (prepared, newly_retained, admitted_at)
             };
 
             let completed = prepared.execute(&permit);
@@ -871,10 +924,10 @@ impl FrontendTuneScanTxn {
                     let reservation = guard
                         .registry_mut()
                         .reserve_fixed_power_begin(frontend_id)?;
-                    Ok(Some(FrontendFixedPowerPreparation::reserved(
-                        runtime,
-                        reservation,
-                    )))
+                    Ok(FrontendFixedPowerAttempt::Ready(
+                        FrontendFixedPowerPreparation::reserved(runtime, reservation),
+                        admitted_at,
+                    ))
                 }
                 Err(error)
                     if matches!(
@@ -891,32 +944,52 @@ impl FrontendTuneScanTxn {
                 Err(error) => Err(error),
             }
         };
-        if let Some(preparation) = authority.execute(attempt)? {
-            return Ok(preparation);
+        let (wait, deadline) = match authority.execute(|permit| attempt(permit, false, None))? {
+            FrontendFixedPowerAttempt::Ready(preparation, _) => return Ok(preparation),
+            FrontendFixedPowerAttempt::Waiting { wait, deadline } => (wait, deadline),
+            FrontendFixedPowerAttempt::Contended => {
+                return Err(HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "固定給電の初回照会は再検証ではありません",
+                ))
+            }
+        };
+        // 回収には物理gateとservice lockが必要となる。初回観測票を両方のロック外へ引き継ぐ。
+        wait.wait(deadline)?;
+        #[cfg(test)]
+        if let Some(hook) = FIXED_POWER_BEFORE_REVALIDATION.with(|slot| slot.borrow_mut().take()) {
+            hook();
         }
-        // 回収には物理gateとservice lockが必要となる。両方を解放して既存の期限で待つ。
-        let guard = TunerServiceRuntime::lock_shared(
-            runtime.as_ref(),
-            "固定給電のworker回収待機中にservice runtimeのロックが汚染されました",
-        )?;
-        let reaper = guard.frontend_worker_reaper_handle().ok_or_else(|| {
+        // 期限内の回収完了後は、即時取得できるgate・runtime・予約状態を検証して開始できる。
+        // 競合した場合だけ既存期限内に再照会し、取得が遅れた場合はlease取得前に拒否する。
+        let mut preparation = None;
+        let mut retry = |bounded: bool| match authority
+            .try_execute(|permit| attempt(permit, true, bounded.then_some(deadline)))?
+        {
+            Some(FrontendFixedPowerAttempt::Ready(ready, admitted_at)) => {
+                preparation = Some(ready);
+                Ok(crate::WorkerReaperRelease::Released(Some(admitted_at)))
+            }
+            None | Some(FrontendFixedPowerAttempt::Contended) => {
+                Ok(crate::WorkerReaperRelease::Contended)
+            }
+            Some(FrontendFixedPowerAttempt::Waiting { .. }) => Err(HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "固定給電の再検証は新しい回収待機を発行しません",
+            )),
+        };
+        if !matches!(retry(false)?, crate::WorkerReaperRelease::Released(_))
+            && !crate::WorkerRuntime::wait_for_reaper_release(deadline, || retry(true))?
+        {
+            return Err(HalError::cleanup_failed(
+                "frontend worker reaperの受付",
+                "固定給電の回収予約を期限内に再検証できませんでした",
+            ));
+        }
+        preparation.ok_or_else(|| {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
-                "frontend worker reaper is missing",
-            )
-        })?;
-        drop(wait_for_frontend_reaper_release(
-            runtime,
-            &reaper,
-            guard,
-            object_id,
-            object_generation,
-            frontend_id,
-        )?);
-        authority.execute(attempt)?.ok_or_else(|| {
-            HalError::cleanup_failed(
-                "frontend worker reaperの受付",
-                "runtime再取得中に新しいfrontend reaper ownershipが開始されました",
+                "固定給電の再検証で準備票がありません",
             )
         })
     }

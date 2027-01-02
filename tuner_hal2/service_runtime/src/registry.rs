@@ -263,12 +263,33 @@ impl LnbPhysicalIoAuthority {
         &self,
         execute: impl FnOnce(LnbPhysicalIoPermit<'_>) -> Result<T, HalError>,
     ) -> Result<T, HalError> {
-        let guard = self.gate.lock().map_err(|_| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "physical LNB I/O authority lock poisoned",
-            )
-        })?;
+        let guard = self.gate.lock().map_err(|_| Self::poison_error())?;
+        self.execute_with_guard(guard, execute)
+    }
+
+    pub(crate) fn try_execute<T>(
+        &self,
+        execute: impl FnOnce(LnbPhysicalIoPermit<'_>) -> Result<T, HalError>,
+    ) -> Result<Option<T>, HalError> {
+        match self.gate.try_lock() {
+            Ok(guard) => self.execute_with_guard(guard, execute).map(Some),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => Err(Self::poison_error()),
+        }
+    }
+
+    fn poison_error() -> HalError {
+        HalError::internal(
+            HalInternalKind::InvariantViolation,
+            "physical LNB I/O authority lock poisoned",
+        )
+    }
+
+    fn execute_with_guard<T>(
+        &self,
+        guard: MutexGuard<'_, ()>,
+        execute: impl FnOnce(LnbPhysicalIoPermit<'_>) -> Result<T, HalError>,
+    ) -> Result<T, HalError> {
         let result = execute(LnbPhysicalIoPermit {
             gate: self.gate.as_ref(),
             _guard: guard,
