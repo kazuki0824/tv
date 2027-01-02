@@ -1,3 +1,12 @@
+# 2027-01-02 join監視の通知・期限受理と試験準備の整理（#346・#352）
+
+- worker本体終了時に同じWorkerHandleの物理joinを自動開始する。先頭票の待機中にも後続workerを回収し、TLS破棄中の票は未完のままとする。監視thread生成・移管の失敗を実終了結果と区別し、poll・待機・直接join・DVR監督・live pumpの既存ownerの診断へ型付きで伝える。同期submitの待機失敗と期限超過は別結果とし、いずれも同じ回収票を保持する。
+- 受付監督ownerのDropは既存join回収へ実終端の通知を移管し、生存runtimeへ異常を伝える。正常完了、異常、TLS破棄保留を区別する。期限試験はOS上のthread消滅を独立に観測し、試験側からjoinを先行させない。TLS解放前の状態照会は一時的なロック競合だけを有界に再試行し、汚染と区別する。
+- Filter/DVR子の公開確定を共通AIDL試験準備に追加し、試験用ID差替え後の実runtime ID、Live状態、親保持を検査する。製品状態検査は変更しない。
+- Descrambler PIDの4操作で変換、結合Demux・指定Filter照合、失敗診断を共用し、追加の競合判定と削除の旧世代判定の順を維持する。Filterなし公開add/removeはPID 200を保持して0/0x1ffe、重複、最後の解除を実登録集合で検査する。Filter有無・結合有無・追加/削除・PID境界24条件を共通試験で診断phase/ID/結果まで照合する。
+- 11箇所のPES Filter確保・登録・設定、8箇所のDescrambler確保・結合・PID200登録を試験内helperへ集約する。別Demux、未結合・競合、Filter開始・再設定、鍵登録と期待値は維持する。
+- 未実行検証：製品Soong、Android Binder、atest、実機VTS、実受信、loom。
+
 # 2027-01-02 DVR通知回収と物理joinの期限判定（#346・#352）
 
 - 公開DVR closeは既存Supervisorで停止を要求し、同一世代の実join回収票を既存期限内で待つ。自律再試行は非blockingのままとし、期限超過・join失敗を成功と混同しない。子DVRの公開確定を実試験準備に追加し、初回close成功と二重close拒否を検査する。
