@@ -813,6 +813,14 @@ enum CleanupObligationProgress {
     AwaitingJoins(BTreeMap<(AidlObjectId, AidlObjectGeneration), DvrNotifierStopConfirmation>),
 }
 
+// 隔離義務の既存進行から導出する読取り専用分類。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QuarantineCleanupStatus {
+    AwaitingReport,
+    AwaitingStopConfirmation,
+    Supervised,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 struct CloseCleanupObligation {
     generation: AidlObjectGeneration,
@@ -1181,8 +1189,8 @@ impl QuarantineCleanupReport {
         if result.is_err()
             && runtime
                 .object_table()
-                .quarantine_cleanup_is_supervised(self.object_id, self.generation)
-                == Some(false)
+                .quarantine_cleanup_status(self.object_id, self.generation)
+                == Some(QuarantineCleanupStatus::AwaitingReport)
         {
             runtime.mark_service_critical();
         }
@@ -1630,39 +1638,32 @@ impl ObjectCloseTxn {
             .is_some_and(|obligation| obligation.generation == generation)
     }
 
-    /// Noneは隔離義務なし。報告未受理とSupervisor移管済みを区別する。
-    pub(crate) fn quarantine_cleanup_is_supervised(
+    /// Noneは隔離義務なし。既存義務の状態から隔離の進行を導出する。
+    pub(crate) fn quarantine_cleanup_status(
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-    ) -> Option<bool> {
+    ) -> Option<QuarantineCleanupStatus> {
         let obligation = self.obligations.get(&object_id)?;
         if obligation.generation != generation {
             return None;
         }
         match &obligation.progress {
-            CleanupObligationProgress::AwaitingReport(_) => Some(false),
+            CleanupObligationProgress::AwaitingReport(_) => {
+                Some(QuarantineCleanupStatus::AwaitingReport)
+            }
             CleanupObligationProgress::AwaitingJoins(targets) => Some(
-                targets
+                if targets
                     .values()
-                    .all(|confirmed| *confirmed == DvrNotifierStopConfirmation::Confirmed),
+                    .all(|confirmed| *confirmed == DvrNotifierStopConfirmation::Confirmed)
+                {
+                    QuarantineCleanupStatus::Supervised
+                } else {
+                    QuarantineCleanupStatus::AwaitingStopConfirmation
+                },
             ),
             CleanupObligationProgress::Pending | CleanupObligationProgress::Executing(_) => None,
         }
-    }
-
-    pub(crate) fn quarantine_cleanup_is_awaiting_report(
-        &self,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-    ) -> bool {
-        self.obligations.get(&object_id).is_some_and(|obligation| {
-            obligation.generation == generation
-                && matches!(
-                    obligation.progress,
-                    CleanupObligationProgress::AwaitingReport(_)
-                )
-        })
     }
 
     pub(crate) fn quarantine_unconfirmed_notifiers(
@@ -3931,8 +3932,8 @@ mod tests {
         assert!(txn.notifier_joined(first).is_empty());
         assert!(txn.has_outstanding_obligation(root, generation));
         assert_eq!(
-            txn.quarantine_cleanup_is_supervised(root, generation),
-            Some(true)
+            txn.quarantine_cleanup_status(root, generation),
+            Some(QuarantineCleanupStatus::Supervised)
         );
         assert!(txn.notifier_joined(first).is_empty());
         assert_eq!(txn.notifier_joined(second), vec![(root, generation)]);
@@ -9369,8 +9370,8 @@ mod frontend_root_reopen_tests {
             assert_eq!(
                 guard
                     .object_table()
-                    .quarantine_cleanup_is_supervised(a_entry.object_id(), a_entry.generation()),
-                Some(false)
+                    .quarantine_cleanup_status(a_entry.object_id(), a_entry.generation()),
+                Some(QuarantineCleanupStatus::AwaitingReport)
             );
         }
         // 未報告であっても別tableの報告を確定してはいけない。
@@ -9450,7 +9451,7 @@ mod frontend_root_reopen_tests {
         assert_eq!(
             runtime
                 .object_table()
-                .quarantine_cleanup_is_supervised(first.object_id(), first.generation()),
+                .quarantine_cleanup_status(first.object_id(), first.generation()),
             None
         );
         let command = ObjectDomainCleanupCommand::new(

@@ -1,6 +1,6 @@
 use crate::{
-    error_mapping::object_table_error_to_hal, RuntimeObjectEntry, RuntimeObjectLifecycle,
-    TunerServiceRuntime,
+    error_mapping::object_table_error_to_hal, object_close_txn::QuarantineCleanupStatus,
+    RuntimeObjectEntry, RuntimeObjectLifecycle, TunerServiceRuntime,
 };
 use maleicacid_tuner_hal2_common::{HalError, HalInternalKind, HalInvalidStateKind};
 use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
@@ -113,18 +113,19 @@ pub fn aidl_object_cleanup_disposition(
     Ok(match entry.lifecycle {
         RuntimeObjectLifecycle::Closed => AidlObjectCleanupDisposition::Closed,
         RuntimeObjectLifecycle::Quarantined => {
-            if runtime
-                .object_table()
-                .quarantine_cleanup_needs_stop_confirmation(object_id, generation)
-            {
-                return Ok(AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation);
-            }
             match runtime
                 .object_table()
-                .quarantine_cleanup_is_supervised(object_id, generation)
+                .quarantine_cleanup_status(object_id, generation)
             {
-                Some(false) => AidlObjectCleanupDisposition::QuarantineAwaitingReport,
-                Some(true) => AidlObjectCleanupDisposition::QuarantineSupervised,
+                Some(QuarantineCleanupStatus::AwaitingReport) => {
+                    AidlObjectCleanupDisposition::QuarantineAwaitingReport
+                }
+                Some(QuarantineCleanupStatus::AwaitingStopConfirmation) => {
+                    AidlObjectCleanupDisposition::QuarantineAwaitingStopConfirmation
+                }
+                Some(QuarantineCleanupStatus::Supervised) => {
+                    AidlObjectCleanupDisposition::QuarantineSupervised
+                }
                 None => AidlObjectCleanupDisposition::Quarantined,
             }
         }

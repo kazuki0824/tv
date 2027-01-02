@@ -7,7 +7,7 @@ use maleicacid_tuner_hal2_resource_ledger::{CleanupStep, LedgerGeneration, Ledge
 
 use crate::object_close_txn::{
     CloseCleanupAttemptKey, CloseCleanupAttemptOutcome, CloseCleanupAuthorityKey, DvrNotifierStart,
-    ObjectCleanupExecutionFence, ObjectCloseTxn, ObjectCloseTxnStateError,
+    ObjectCleanupExecutionFence, ObjectCloseTxn, ObjectCloseTxnStateError, QuarantineCleanupStatus,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -896,7 +896,7 @@ impl RuntimeObjectTable {
                 .has_active_cleanup_attempt(entry.object_id, entry.generation)
             && self
                 .object_close_txn
-                .quarantine_cleanup_is_supervised(entry.object_id, entry.generation)
+                .quarantine_cleanup_status(entry.object_id, entry.generation)
                 .is_none()
     }
 
@@ -1336,35 +1336,8 @@ impl RuntimeObjectTable {
         self.entry_checked_any(object_id, generation).is_ok()
             && self
                 .object_close_txn
-                .quarantine_cleanup_is_awaiting_report(object_id, generation)
-    }
-
-    pub(crate) fn quarantine_cleanup_needs_stop_confirmation(
-        &self,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-    ) -> bool {
-        let Ok(mut entry) = self.entry_checked_any(object_id, generation) else {
-            return false;
-        };
-        loop {
-            if let Some(supervised) = self
-                .object_close_txn
-                .quarantine_cleanup_is_supervised(entry.object_id, entry.generation)
-            {
-                return !supervised
-                    && !self
-                        .object_close_txn
-                        .quarantine_cleanup_is_awaiting_report(entry.object_id, entry.generation);
-            }
-            let Some((_, id, gen)) = entry.owner.referenced_object() else {
-                return false;
-            };
-            let Ok(owner) = self.entry_checked_any(id, gen) else {
-                return false;
-            };
-            entry = owner;
-        }
+                .quarantine_cleanup_status(object_id, generation)
+                == Some(QuarantineCleanupStatus::AwaitingReport)
     }
 
     pub(crate) fn quarantine_unconfirmed_notifiers(
@@ -1396,16 +1369,16 @@ impl RuntimeObjectTable {
             .confirm_quarantine_notifier_stop(object_id, generation, notifier);
     }
 
-    pub(crate) fn quarantine_cleanup_is_supervised(
+    pub(crate) fn quarantine_cleanup_status(
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-    ) -> Option<bool> {
+    ) -> Option<QuarantineCleanupStatus> {
         let mut entry = self.entry_checked_any(object_id, generation).ok()?;
         loop {
             if let Some(supervised) = self
                 .object_close_txn
-                .quarantine_cleanup_is_supervised(entry.object_id, entry.generation)
+                .quarantine_cleanup_status(entry.object_id, entry.generation)
             {
                 return Some(supervised);
             }
